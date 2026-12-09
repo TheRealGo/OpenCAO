@@ -19,6 +19,35 @@ def _load(value: str, fallback: Any) -> Any:
         return fallback
 
 
+def _captured_output_facts(
+    connection: sqlite3.Connection, stream_id: str, terminal: sqlite3.Row,
+) -> dict[str, Any]:
+    outputs = connection.execute(
+        "SELECT phase,capture_state,content_digest FROM worker_output_receipts "
+        "WHERE stream_id=? AND event_kind='message' ORDER BY sequence", (stream_id,),
+    ).fetchall()
+    finals = [row for row in outputs if row["phase"] == "final"]
+    # Some providers deliver their final text on the result envelope. An
+    # unphased assistant message may already contain the very same bytes.
+    result_digest = ""
+    if terminal["turn_status"] == "completed" and terminal["capture_state"] != "empty":
+        result_digest = terminal["content_digest"]
+        if not result_digest or all(row["content_digest"] != result_digest for row in finals):
+            finals.append(terminal)
+    final_state = next((state for state in (
+        "available", "partial", "withheld", "unavailable", "empty"
+    ) if any(row["capture_state"] == state for row in finals)), "absent")
+    return {
+        "final_output_state": final_state,
+        "readable_final_items": sum(bool(row["content_digest"]) for row in finals),
+        "readable_commentary_items": sum(
+            row["phase"] != "final" and bool(row["content_digest"])
+            and not (row["phase"] == "unspecified" and row["content_digest"] == result_digest)
+            for row in outputs
+        ),
+    }
+
+
 def response_snapshot_tx(
     connection: sqlite3.Connection, stream: sqlite3.Row, terminal: sqlite3.Row,
     *, legacy: bool = False,
@@ -29,25 +58,13 @@ def response_snapshot_tx(
         "JOIN message_deliveries d ON d.message_id=m.id WHERE m.id=? "
         "AND d.runtime_session_id=?", (stream["source_message_id"], stream["runtime_session_id"]),
     ).fetchone()
-    outputs = connection.execute(
-        "SELECT phase,capture_state,content_digest,byte_count FROM worker_output_receipts "
-        "WHERE stream_id=? AND event_kind='message' ORDER BY sequence", (stream["id"],),
-    ).fetchall()
-    finals = [row for row in outputs if row["phase"] == "final"]
-    final_state = next((state for state in (
-        "available", "partial", "withheld", "unavailable", "empty"
-    ) if any(row["capture_state"] == state for row in finals)), "absent")
     result: dict[str, Any] = {
         "record_availability": "legacy_unavailable" if legacy else "recorded",
         "source_message_id": str(stream["source_message_id"]),
         "output_id": str(terminal["id"]),
         "input_kind": str(source["kind"]) if source is not None else "unknown",
         "turn_status": str(terminal["turn_status"]),
-        "final_output_state": final_state,
-        "readable_final_items": sum(bool(row["content_digest"]) for row in finals),
-        "readable_commentary_items": sum(
-            row["phase"] != "final" and bool(row["content_digest"]) for row in outputs
-        ),
+        **_captured_output_facts(connection, stream["id"], terminal),
         "worker_reports": None,
         "new_artifact_records_since_previous_response": None,
         "acknowledgment_observed": None,
@@ -112,11 +129,15 @@ def response_evidence_tx(
             (attempt_id, terminal["id"]),
         ).fetchone()
         snapshot = _load(event["data_json"], {}).get("response_evidence") if event else None
-        exact = (isinstance(snapshot, dict) and snapshot.get("source_message_id") == stream["source_message_id"]
-                 and snapshot.get("output_id") == terminal["id"])
-        snapshots.append(snapshot if isinstance(snapshot, dict) and exact else response_snapshot_tx(
-            connection, stream, terminal, legacy=True
-        ))
+        if not (isinstance(snapshot, dict) and snapshot.get("source_message_id") == stream["source_message_id"]
+                and snapshot.get("output_id") == terminal["id"]):
+            snapshots.append(response_snapshot_tx(connection, stream, terminal, legacy=True))
+            continue
+        if terminal["turn_status"] == "completed" and terminal["capture_state"] != "empty":
+            # Older settlement events omitted text carried by the result envelope.
+            # Only output availability is derived again. The report counts stay frozen.
+            snapshot.update(_captured_output_facts(connection, stream["id"], terminal))
+        snapshots.append(snapshot)
     return {"current": snapshots[0], "previous": snapshots[1] if len(snapshots) > 1 else None} if snapshots else None
 
 

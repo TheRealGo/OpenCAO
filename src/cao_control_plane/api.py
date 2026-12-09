@@ -69,6 +69,7 @@ from .models import (
     ReviewInput,
     RuntimeHeartbeat,
     RuntimeRegistration,
+    TimedObservationHandoffInput,
     WorkAssignment,
     WorkHistoryReadInput,
     WorkResumeInput,
@@ -1224,6 +1225,17 @@ def create_app(
         current: dict[str, Any] = Depends(actor),
     ) -> dict[str, Any]:
         return await asyncio.to_thread(service.assign_work, current, body)
+
+    @app.post("/api/v1/cao-session-attachments:handoff-observations", tags=["admin"])
+    def owner_observation_handoff(
+        request: Request, body: TimedObservationHandoffInput, current: dict[str, Any] = Depends(actor),
+    ) -> dict[str, list[str]]:
+        from .purpose_continuation import handoff_observations
+
+        if not request.client or request.client.host not in {"127.0.0.1", "::1"}:
+            raise HTTPException(status_code=403, detail="Observation handoff requires local owner access")
+        return handoff_observations(service, current, body.predecessor, body.successor,
+                                    continuation_id=body.continuation_id)
 
     @app.post("/api/v1/cao-session-attachments", tags=["runtime"])
     async def cao_session_attach(

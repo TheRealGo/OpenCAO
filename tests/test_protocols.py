@@ -185,7 +185,12 @@ def test_mcp_assignment_and_worker_context(system):
             2,
         ),
     )
-    assert context["result"]["structuredContent"]["work"]["id"] == work["id"]
+    worker_work = context["result"]["structuredContent"]["work"]
+    assert worker_work["id"] == work["id"]
+    assert worker_work["instruction"] == "Use MCP"
+    delivery = worker_work["report_delivery"]
+    assert "this Work" in delivery and "cao_report.artifacts" in delivery
+    assert "git push" in delivery and "action and destination" in delivery
 
 
 @pytest.mark.parametrize("surface", ["service", "mcp", "http"])

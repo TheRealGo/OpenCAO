@@ -10,6 +10,7 @@ from contextlib import closing
 from pathlib import Path
 from typing import Any, cast
 
+import httpx
 import uvicorn
 
 from . import __version__
@@ -110,6 +111,9 @@ def build_parser() -> argparse.ArgumentParser:
     commands.add_parser("run-local", help="run the Control Plane and Dashboard until stopped")
     commands.add_parser("dashboard-link", help="print a one-use local Dashboard sign-in link")
 
+    shell_hook = commands.add_parser("supervisor-shell", help="Handle the project Codex shell hook")
+    shell_hook.add_argument("--project-root", type=Path, required=True)
+
     commands.add_parser("init", help="Initialize the database and bootstrap CAO/user principals")
     serve = commands.add_parser("serve", help="Run the HTTP MCP/A2A/API server")
     serve.add_argument("--host")
@@ -140,6 +144,10 @@ def build_parser() -> argparse.ArgumentParser:
     commands.add_parser("doctor", help="Run integrity, permission, lease, and queue diagnostics")
     backup = commands.add_parser("backup", help="Create a consistent SQLite backup")
     backup.add_argument("destination", type=Path, nargs="?")
+    handoff = commands.add_parser("handoff-observations", help="Register the formal successor and carry timed observations")
+    handoff.add_argument("predecessor", help="Formally closed CAO attachment ID")
+    handoff.add_argument("successor", help="Active successor CAO attachment ID")
+    handoff.add_argument("--continuation-id", help="Transfer only this recorded observation")
     prune = commands.add_parser("prune", help="Prune acknowledged messages and retained events")
     prune.add_argument("--event-days", type=int)
     prune.add_argument("--message-days", type=int)
@@ -473,6 +481,11 @@ def run(args: argparse.Namespace) -> int:
             )
         )
         return 0
+
+    if args.command == "supervisor-shell":
+        from .supervisor_shell import run_hook
+
+        return run_hook(args.project_root, args.config)
     settings = _settings(args)
     if args.command == "run-local":
         from .local_setup import default_config_path, run_local
@@ -491,6 +504,9 @@ def run(args: argparse.Namespace) -> int:
             port=args.port or settings.port,
             reload=bool(args.reload),
             access_log=False,
+            # Open event streams must release before the service manager's
+            # stop deadline so lifespan shutdown can reap dispatcher children.
+            timeout_graceful_shutdown=2,
         )
         return 0
     if args.command == "backup":
@@ -549,6 +565,20 @@ def run(args: argparse.Namespace) -> int:
         result = _doctor(settings)
         _print(result)
         return 0 if result["ok"] else 1
+
+    if args.command == "handoff-observations":
+        # The serving process owns migrations and startup reconciliation.
+        host = "[::1]" if ":" in settings.host else "127.0.0.1"
+        with httpx.Client(trust_env=False, timeout=settings.runtime_timeout_seconds) as client:
+            response = client.post(
+                f"http://{host}:{settings.port}/api/v1/cao-session-attachments:handoff-observations",
+                headers={"Authorization": f"Bearer {args.token or _token_from_bootstrap(settings)}"},
+                json={"predecessor": args.predecessor, "successor": args.successor,
+                      "continuation_id": args.continuation_id},
+            )
+        response.raise_for_status()
+        _print(response.json())
+        return 0
 
     service = ControlPlane(Database(settings), settings)
     if args.command == "init":

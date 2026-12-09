@@ -259,9 +259,10 @@
         appendKnown(current, "相談通知の配送", recoveryNotificationLabel(item.requester_escalation.notification_state));
       }
       if (item.system_recovery) {
-        appendKnown(current, "復旧担当", "CAO（利用者の判断は不要）");
-        appendKnown(current, "復旧を待っている理由", item.system_recovery.reason);
-        appendKnown(current, "復旧の条件", item.system_recovery.resume_condition);
+        const reportedHold = ["none", "input_correlation"].includes(item.system_recovery.watch_kind);
+        appendKnown(current, reportedHold ? "待機中の担当" : "復旧担当", "CAO（利用者の判断は不要）");
+        appendKnown(current, reportedHold ? "待機の理由" : "復旧を待っている理由", item.system_recovery.reason);
+        appendKnown(current, reportedHold ? "再開条件" : "復旧の条件", item.system_recovery.resume_condition);
       }
     }
     if (["ready", "delivery_missing"].includes(item.delivery_state)) {
@@ -557,6 +558,9 @@
   async function selectHistoryWork(reference, older = false) {
     if (!reference) return;
     const request = ++state.readerRequest;
+    const sessionLink = byId("reader-session");
+    sessionLink.hidden = true;
+    sessionLink.removeAttribute("href");
     const previousSelection = state.readerSelection;
     state.readerSelection = reference;
     renderWorkIndex();
@@ -598,6 +602,32 @@
         content.append(heading, timeline);
       }
       byId("reader-status").textContent = `${state.readerEntries.length}件の記録 · 古い順`;
+      if (navigator.platform.startsWith("Mac") && !(navigator.maxTouchPoints > 1)
+          && body.work.history_reference === reference && /^[a-f0-9]{64}$/.test(reference)) {
+        const labels = new Map([
+          ["ready", "このセッションを開く"],
+          ["assigned", "担当Workerの会話を開く"],
+          ["worker_busy", "回答後にこのセッションを開く"],
+          ["assigned_busy", "回答後に担当Workerの会話を開く"],
+        ]);
+        // The preceding server version serves the same local link without an availability field.
+        const availability = body.session_availability === undefined ? "ready" : body.session_availability;
+        if (labels.has(availability)) {
+          sessionLink.textContent = labels.get(availability);
+          if (availability.startsWith("assigned")) {
+            byId("reader-status").textContent += " · この指示の回答はまだありません";
+          }
+          sessionLink.setAttribute("href", `cao-session://work/${reference}`);
+          sessionLink.hidden = false;
+        } else {
+          const reason = {
+            pending: "この作業の会話はまだ記録されていません",
+            missing: "このMacに元の会話履歴がありません",
+            other_terminal: "別のターミナルで会話を使用中です",
+          }[body.session_availability] || "この作業の元の会話を特定できません";
+          byId("reader-status").textContent += ` · ${reason}`;
+        }
+      }
       byId("reader-older").hidden = !state.readerBefore;
       reader.scrollTop = older ? previousTop + reader.scrollHeight - previousHeight
         : (previousSelection === reference ? previousTop : 0);

@@ -23,12 +23,12 @@ def _list(value: str) -> tuple[str, ...]:
 
 
 ManagedWorkerAdapter = Literal["codex-app-server", "claude"]
-ManagedWorkerReasoningEffort = Literal["low", "medium", "high", "xhigh", "max", "ultra"]
+ManagedWorkerReasoningEffort = Literal["default", "low", "medium", "high", "xhigh", "max", "ultra"]
 _MANAGED_WORKER_ADAPTERS = frozenset({"codex-app-server", "claude"})
-_MANAGED_REASONING_EFFORTS = frozenset({"low", "medium", "high", "xhigh", "max", "ultra"})
+_MANAGED_REASONING_EFFORTS = frozenset({"default", "low", "medium", "high", "xhigh", "max", "ultra"})
 _ADAPTER_REASONING_EFFORTS: dict[str, frozenset[str]] = {
     "codex-app-server": _MANAGED_REASONING_EFFORTS,
-    "claude": frozenset({"low", "medium", "high", "xhigh", "max"}),
+    "claude": frozenset({"default", "low", "medium", "high", "xhigh", "max"}),
 }
 _MANAGED_WORKER_PROFILE_ID = re.compile(r"^[a-z][a-z0-9_-]{0,63}$")
 
@@ -143,14 +143,14 @@ DEFAULT_MANAGED_WORKER_PROFILES: tuple[ManagedWorkerProfile, ...] = (
     ManagedWorkerProfile(
         profile_id="codex",
         adapter="codex-app-server",
-        default_model="gpt-5.6-terra",
-        reasoning_efforts=("low", "medium", "high", "xhigh", "max", "ultra"),
+        default_model="default",
+        reasoning_efforts=("default", "low", "medium", "high", "xhigh", "max", "ultra"),
     ),
     ManagedWorkerProfile(
         profile_id="claude",
         adapter="claude",
-        default_model="opus",
-        reasoning_efforts=("low", "medium", "high", "xhigh", "max"),
+        default_model="default",
+        reasoning_efforts=("default", "low", "medium", "high", "xhigh", "max"),
     ),
 )
 

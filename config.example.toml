@@ -71,13 +71,13 @@ require_cao_attachment_for_work = true
 # required here. Profiles never carry commands, paths, tokens, or credentials.
 [runtime.managed_worker_profiles.codex]
 adapter = "codex-app-server"
-default_model = "gpt-5.6-terra"
-reasoning_efforts = ["low", "medium", "high", "xhigh", "max", "ultra"]
+default_model = "default"
+reasoning_efforts = ["default", "low", "medium", "high", "xhigh", "max", "ultra"]
 
 [runtime.managed_worker_profiles.claude]
 adapter = "claude"
-default_model = "opus"
-reasoning_efforts = ["low", "medium", "high", "xhigh", "max"]
+default_model = "default"
+reasoning_efforts = ["default", "low", "medium", "high", "xhigh", "max"]
 
 [retention]
 event_retention_days = 30

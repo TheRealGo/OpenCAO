@@ -2,15 +2,22 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from dataclasses import dataclass
+from time import time
 from typing import TYPE_CHECKING, Any, Literal
 
 from .connection_contract import cao_automatic_wake_ready_tx
 from .database import _exact_assignment_not_submitted_is_proven, utc_after, utc_now
 from .models import BoundaryInput, BoundaryKind, MessageKind, RuntimeState
-from .requester_escalation import system_recovery_boundary_tx
+from .requester_escalation import (
+    UNWATCHED_REPORTED_HOLD_SQL,
+    due_inherited_capacity_checks_tx,
+    latest_capacity_refusal_tx,
+    system_recovery_boundary_tx,
+)
 
 if TYPE_CHECKING:
     import sqlite3
@@ -27,10 +34,17 @@ class RuntimeRecoveryObservation:
     other_pending_input: bool = False
     history_complete: bool = False
     probe_stage: str = ""
+    retry_at: int = 0
+
+    @classmethod
+    def capacity(cls, key: str, code: str, retry_at: int = 0) -> RuntimeRecoveryObservation:
+        fingerprint = hashlib.sha256(f"{key}:{code}:{retry_at}".encode()).hexdigest()
+        return cls("ready" if code == "runtime_provider_capacity_available" else "unavailable",
+                   code, fingerprint, probe_stage="provider_capacity", retry_at=retry_at)
 
 
 DIAGNOSTIC_STAGES = frozenset({
-    "", "spawn", "initialize", "thread_read", "queue_read", "turns_read", "input_correlation",
+    "", "spawn", "initialize", "thread_read", "queue_read", "turns_read", "input_correlation", "provider_capacity",
 })
 
 
@@ -39,7 +53,8 @@ DIAGNOSTIC_CODES = frozenset({
     "runtime_thread_source_unsettled", "runtime_thread_not_found", "runtime_thread_not_loaded", "runtime_thread_archived",
     "runtime_recovery_probe_unavailable", "runtime_recovery_adapter_unavailable",
     "runtime_recovery_launch_unavailable", "runtime_recovery_rpc_rejected", "runtime_recovery_timeout",
-    "runtime_recovery_transport_unavailable",
+    "runtime_recovery_transport_unavailable", "runtime_provider_capacity_available",
+    "runtime_provider_capacity_limited", "runtime_provider_capacity_check_unavailable",
     "runtime_assignment_pending", "runtime_assignment_running", "runtime_assignment_terminal",
     "runtime_assignment_input_unmatched", "runtime_assignment_evidence_conflict", "runtime_assignment_not_submitted",
 })
@@ -139,8 +154,9 @@ def pending_runtime_recovery_holds(
     if not service.db.is_canonical_authority():
         return []
     with service.db.connection_scope() as connection:
+        inherited = due_inherited_capacity_checks_tx(connection, time())
         rows = connection.execute(
-            """SELECT w.id AS work_item_id, w.generation AS work_generation,
+            f"""SELECT w.id AS work_item_id, w.generation AS work_generation,
                   w.managed_worker_thread_id AS worker_thread_id,
                   b.id AS boundary_id, d.id AS disposition_id,
                   d.recovery_blocker, a.id AS attempt_id, a.worker_id,
@@ -148,19 +164,69 @@ def pending_runtime_recovery_holds(
                      WHERE output.attempt_id = a.id ORDER BY output.created_at DESC, output.id DESC LIMIT 1),
                     (SELECT id FROM messages input WHERE input.attempt_id = a.id
                      AND input.kind = 'assignment' ORDER BY input.sequence DESC LIMIT 1)) AS diagnostic_message_id,
-                  r.id, r.adapter, r.native_session_id, r.metadata_json
-           FROM work_items w JOIN boundaries b ON b.work_item_id = w.id AND b.generation = w.generation
+                  r.id, r.adapter, r.native_session_id, r.metadata_json,
+                  CASE WHEN r.adapter='claude' AND t.state='active' AND s.adapter=r.adapter
+                       AND json_valid(b.metadata_json) AND json_extract(b.metadata_json,'$.runtime_recovery')=1
+                       AND json_extract(b.metadata_json,'$.reason')='runtime_provider_rate_limited'
+                       THEN s.provider_scope_digest END AS capacity_scope, s.effective_model AS capacity_model
+           FROM work_items w JOIN managed_worker_threads t ON t.id=w.managed_worker_thread_id
+           JOIN managed_worker_specs s ON s.id=t.managed_spec_id JOIN boundaries b ON b.work_item_id = w.id
+             AND b.generation = w.generation - (w.id IN (SELECT value FROM json_each(:inherited)))
            JOIN boundary_dispositions d ON d.boundary_id = b.id AND d.kind = 'wait_system'
            JOIN attempts a ON a.id = b.attempt_id AND a.work_item_id = w.id
            JOIN runtime_sessions r ON r.id = a.runtime_session_id
-           WHERE w.state = 'waiting_supervisor' AND w.attention_owner = 'cao'
+           WHERE w.id IN (SELECT id FROM work_items WHERE state='waiting_supervisor' AND attention_owner='cao'
+                          UNION ALL SELECT value FROM json_each(:inherited))
              AND w.managed_worker_thread_id IS NOT NULL
-             AND d.id > ?
-           ORDER BY d.id LIMIT ?""", (after_disposition_id, limit),
+             AND NOT {UNWATCHED_REPORTED_HOLD_SQL}
+             AND d.id > :after
+           ORDER BY d.id LIMIT :limit""", {"inherited": json.dumps(list(inherited)), "after": after_disposition_id, "limit": limit},
         )
         result = []
         for row in rows:
             value = dict(row)
+            if scope := value["capacity_scope"]:
+                work = connection.execute("SELECT * FROM work_items WHERE id=?", (row["work_item_id"],)).fetchone()
+                held = inherited.get(row["work_item_id"]) or system_recovery_boundary_tx(connection, work)
+                if held is None or held["disposition_id"] != row["disposition_id"]:
+                    continue
+                if row["work_item_id"] in inherited:
+                    value["successor_attachment_id"] = held["successor_attachment_id"]
+                refusal = connection.execute(
+                    """SELECT sequence FROM messages WHERE attempt_id=? AND kind='system' AND json_valid(payload_json)
+                       AND json_extract(payload_json,'$.action')='recover_terminal_worker_attempt'
+                       AND json_extract(payload_json,'$.reason')='runtime_provider_rate_limited'
+                       ORDER BY sequence DESC LIMIT 1""", (row["attempt_id"],),
+                ).fetchone()
+                if not refusal:
+                    continue
+                latest = latest_capacity_refusal_tx(connection, scope, int(refusal[0]))
+                value["capacity_refusal"] = latest
+                prior = connection.execute(
+                    """SELECT e.data_json FROM events e
+                       JOIN boundaries previous ON previous.id=json_extract(e.data_json,'$.boundary_id')
+                       WHERE e.aggregate_type='managed_worker_thread' AND e.aggregate_id=?
+                         AND e.event_type='system_recovery.observed' AND previous.work_item_id=?
+                         AND previous.attempt_id=? AND json_extract(e.data_json,'$.capacity_refusal')=?
+                       ORDER BY e.sequence DESC LIMIT 1""",
+                    (row["worker_thread_id"], row["work_item_id"], row["attempt_id"], latest),
+                ).fetchone()
+                if prior:
+                    due = json.loads(prior[0]).get("retry_at", 0)
+                    if not due or due > time():
+                        continue
+                    value["capacity_due"] = due
+                    value["capacity_deadline_elapsed"] = True
+                else:
+                    fence = connection.execute(
+                        """SELECT json_extract(e.data_json,'$.provider_reset_at') FROM messages m JOIN events e
+                           ON e.aggregate_type='message' AND e.aggregate_id=m.id
+                           WHERE m.attempt_id=? AND e.event_type IN
+                             ('runtime.message_delivery_unknown','runtime.provider_rate_limit_delivery_fenced')
+                             AND json_extract(e.data_json,'$.failure_code')='runtime_provider_rate_limited'
+                           ORDER BY e.sequence DESC LIMIT 1""", (row["attempt_id"],),
+                    ).fetchone()
+                    value["capacity_due"] = int(fence[0] or 0) if fence else 0
             value["assignment_not_submitted_proven"] = _exact_assignment_not_submitted_is_proven(
                 connection, {"attempt_id": row["attempt_id"], "worker_id": row["worker_id"],
                              "runtime_session_id": row["id"]},
@@ -266,11 +332,51 @@ def _publish_start_diagnosis_tx(
             "history_complete": observation.history_complete, "probe_stage": observation.probe_stage}
     sequence = service._event(connection, "attempt.provider_start_diagnosed", "attempt", candidate["attempt_id"], "", data)
     if notify:
+        successor = candidate.get("successor_attachment_id")
         service._message(connection, sender_id=work["supervisor_id"], recipient_id=work["supervisor_id"],
-            kind=MessageKind.SYSTEM, payload={"action": "worker_start_diagnosed", "generation": work["generation"]},
-            work_item_id=work["id"], attempt_id=candidate["attempt_id"], goal_version=work["goal_version"],
+            kind=MessageKind.SYSTEM, payload={"action": "worker_start_diagnosed", "generation": work["generation"],
+                **({"worker_thread_id": candidate["worker_thread_id"]} if successor else {}),
+                **({"provider_capacity": observation.code} if observation.probe_stage == "provider_capacity" else {})},
+            recipient_cao_attachment_id=successor, work_item_id=None if successor else work["id"],
+            attempt_id=None if successor else candidate["attempt_id"], goal_version=None if successor else work["goal_version"],
             idempotency_key=f"worker-start-diagnosed:{candidate['attempt_id']}:{sequence}")
     return notify
+
+
+def _terminal_already_reported_tx(
+    connection: sqlite3.Connection, held: sqlite3.Row, candidate: dict[str, Any],
+    observation: RuntimeRecoveryObservation,
+) -> bool:
+    if (observation.state != "ready"
+            or observation.code != "runtime_assignment_terminal" or observation.input_state != "terminal"
+            or observation.other_pending_input or not observation.history_complete):
+        return False
+    # A completed input already tied to an adjudicated Worker report adds no
+    # new evidence. Only a changed condition for this same input warrants a
+    # decision. Older holds can retain a probe from a previous input on the Attempt.
+    return connection.execute(
+        """SELECT 1 FROM worker_output_streams s
+           JOIN worker_output_receipts o ON o.id = s.terminal_output_id AND o.stream_id = s.id
+           JOIN messages report ON report.id = o.notification_message_id
+           JOIN boundary_dispositions d ON d.boundary_id = o.boundary_id AND d.kind = 'wait_system'
+           WHERE s.work_item_id = ? AND s.attempt_id = ? AND s.runtime_session_id = ?
+             AND s.source_message_id = ? AND s.settled_at <> '' AND s.settled_at <= d.created_at
+             AND o.event_kind = 'turn_end' AND o.turn_status = 'completed' AND d.created_at <= ?
+             AND report.sender_id = ? AND (report.kind IN ('question', 'blocker', 'completion_claim')
+               OR (report.kind = 'system' AND json_extract(report.payload_json, '$.action') = 'worker_output'
+                   AND json_extract(report.payload_json, '$.boundary_id') = o.boundary_id))
+             AND (? = '' OR EXISTS (
+                 SELECT 1 FROM events e WHERE e.aggregate_type = 'attempt' AND e.aggregate_id = s.attempt_id
+                   AND e.event_type = 'attempt.provider_start_diagnosed'
+                   AND json_extract(e.data_json, '$.fingerprint') = ?
+                   AND (json_extract(e.data_json, '$.message_id') <> s.source_message_id
+                       OR (json_extract(e.data_json, '$.message_id') = s.source_message_id
+                           AND json_extract(e.data_json, '$.reason_code') = 'runtime_assignment_terminal'
+                           AND json_extract(e.data_json, '$.other_pending_input') = 0))))
+           LIMIT 1""",
+        (held["work_item_id"], held["attempt_id"], candidate["id"], candidate["diagnostic_message_id"],
+         held["waiting_since"], candidate["worker_id"], held["recovery_probe_digest"], held["recovery_probe_digest"]),
+    ).fetchone() is not None
 
 
 def record_runtime_recovery_observation(
@@ -294,8 +400,19 @@ def record_runtime_recovery_observation(
         work = connection.execute("SELECT * FROM work_items WHERE id = ?", (candidate["work_item_id"],)).fetchone()
         if work is None or work["generation"] != candidate["work_generation"]:
             return False
-        held = system_recovery_boundary_tx(connection, work)
-        if (held is None or held["id"] != candidate["boundary_id"]
+        if successor := candidate.get("successor_attachment_id"):
+            check = due_inherited_capacity_checks_tx(connection, time()).get(work["id"])
+            if (not check or observation.probe_stage != "provider_capacity" or check["successor_attachment_id"] != successor
+                    or check["scope"] != candidate["capacity_scope"] or check["provider_reset_at"] != candidate["capacity_due"]):
+                return False
+            held = connection.execute(
+                """SELECT b.*, d.id AS disposition_id, d.recovery_blocker, 0 AS unwatched_report
+                   FROM boundaries b JOIN boundary_dispositions d ON d.boundary_id = b.id
+                   WHERE b.id = ? AND d.id = ?""", (check["boundary_id"], check["disposition_id"]),
+            ).fetchone()
+        else:
+            held = system_recovery_boundary_tx(connection, work)
+        if (held is None or held["unwatched_report"] or held["id"] != candidate["boundary_id"]
                 or held["disposition_id"] != candidate["disposition_id"]
                 or held["recovery_blocker"] != candidate.get("recovery_blocker", "")):
             return False
@@ -312,6 +429,10 @@ def record_runtime_recovery_observation(
             "AND b.work_item_id = ? AND b.attempt_id = ? ORDER BY e.sequence DESC LIMIT 1",
             (candidate["worker_thread_id"], candidate["work_item_id"], held["attempt_id"]),
         ).fetchone()
+        capacity = observation.probe_stage == "provider_capacity"
+        if capacity and latest_capacity_refusal_tx(connection, candidate["capacity_scope"],
+                                                candidate["capacity_refusal"]) != candidate["capacity_refusal"]:
+            return False
         prior_digest = json.loads(prior["data_json"]).get("fingerprint") if prior else None
         if prior_digest != observation.fingerprint:
             service._event(connection, "system_recovery.observed", "managed_worker_thread",
@@ -320,7 +441,13 @@ def record_runtime_recovery_observation(
                     "state": observation.state, "reason_code": observation.code,
                     "input_state": observation.input_state, "other_pending_input": observation.other_pending_input,
                     "history_complete": observation.history_complete, "probe_stage": observation.probe_stage,
+                    **({"capacity_refusal": candidate["capacity_refusal"], "retry_at": observation.retry_at}
+                       if capacity else {}),
                 })
+        if capacity:
+            # Capacity says nothing about the original input. Only wake the owning CAO.
+            return _publish_start_diagnosis_tx(service, connection, work, candidate, observation,
+                                              notify=not observation.retry_at)
         # A failed observation does not establish a newly usable route. Keep
         # its bounded diagnosis visible without manufacturing a new Boundary
         # and waking the same decision again. Real blocked/ready observations
@@ -330,15 +457,18 @@ def record_runtime_recovery_observation(
             return False
         if held["recovery_probe_digest"] == observation.fingerprint:
             return False
-        if service._system_recovery_blocker_tx(connection, work):
+        reported_terminal = _terminal_already_reported_tx(connection, held, candidate, observation)
+        if service._system_recovery_blocker_tx(connection, work, rearming=held):
             # Admission forbids this exact Worker command, not CAO diagnosis
             # or a separately authorized lifecycle/handoff decision. Keep the
             # held Boundary, Work generation and unknown input/effects intact.
-            return _publish_start_diagnosis_tx(service, connection, work, candidate, observation)
+            return _publish_start_diagnosis_tx(service, connection, work, candidate, observation,
+                                              notify=not reported_terminal)
         if not cao_automatic_wake_ready_tx(connection, str(work["supervisor_attachment_id"] or "")):
             return False
         _publish_start_diagnosis_tx(service, connection, work, candidate, observation, notify=False)
-        service._rearm_system_recovery_hold_tx(
-            connection, work=work, held=held, diagnostic_changed=True, diagnostic_code=observation.code,
+        if reported_terminal and not held["recovery_blocker"]:
+            return False
+        return service._automatically_rearm_system_recovery_tx(
+            connection, work=work, held=held, diagnostic_code=observation.code,
         )
-        return True

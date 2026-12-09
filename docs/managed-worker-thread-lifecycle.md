@@ -193,10 +193,15 @@ There is no intermediate Next notification for a decision already made in that
 transaction. Requester acceptance remains separate from both checkpoint review
 and purpose achievement.
 
-`cao_dispose_boundary(kind=accept)` carries this decision when a completion
-Boundary exists. An OK `cao_review` carries it when that review directly accepts
-the Work without a separate Boundary. A review recorded ahead of Boundary
-acceptance does not prematurely assign a successor.
+When a Worker completion claim or provider-captured final output has an open
+Boundary, first record the evidence with `cao_review(verdict=ok)`. Then call
+`cao_dispose_boundary(kind=accept)` with the reasoner turn for that Boundary.
+Only this second call takes the checkpoint's `next_action`. If the review
+fails, the Boundary and its decision lease stay open. CAO can record
+`needs_work` and send a correction on the same Work.
+
+For a checkpoint accepted directly by a review, with no separate Boundary,
+include `next_action` in the OK `cao_review` call.
 
 Pre-upgrade accepted checkpoints retain their durable purpose-continuation
 obligations in the existing event ledger. `cao_get_work.purpose_continuations`
@@ -289,24 +294,44 @@ the original idle window. A superseded or expired lease cannot be revived.
 
 The independent Codex reviewer checks one responsibility: whether the effective
 Worker instruction aligns with CAO's registered purpose and structured contract.
-It receives only that purpose and the task/message fields to be sent. It checks
-outcome, scope, fixed criteria, completion boundary and authority against the
-purpose as given. A bounded prerequisite need not complete the whole purpose.
-Read the retained task and its corrective message together. A correction may
-inspect existing execution records, clarify provenance or repair a report to
-resolve one unmet acceptance condition without repeating completed execution.
-This does not replace the purpose with documentation or waive the remaining
-criteria. A correction label grants no exemption: instructions that cancel
-required work, claim purpose completion from paperwork or exceed authority still
-contradict the purpose.
+For an assignment the reviewer evaluates the full proposed task and message.
+For a follow-up instruction or status request it evaluates the new message
+against the purpose and the existing task's objective, acceptance and exclusions.
+When the instruction follows review of a completion or Worker output boundary,
+the reviewer also receives the supervisor's verdict, summary and criterion
+findings for that exact boundary, separate from the task requirements.
+These describe the previous output so the next instruction can correct a
+reported error and preserve the verified parts.
+The review receipt references the existing assessment. Its text stays private.
+A correction can link saved results to their source and resolve one missing
+condition while preserving the other criteria. The reviewer applies a usage limit
+to the operation it governs and distinguishes earlier results from newly requested
+calls. A limit on extra attempts permits each remaining planned run to finish
+in the requested order when that order meets the task's timing requirements.
+An instruction that waives a criterion, skips required work or exceeds
+authority still conflicts with the purpose.
+
+The reviewer reads each directive together with its conditions. A shared
+direction to defer several actions applies to the whole list. For a refusal
+the receipt identifies the operative clause and the requirement it conflicts
+with, or the missing fact that would change the decision. Identical assignment
+text is shown once to the reviewer. Distinct conditions in the task and its
+sealed message remain visible. If review rejects a status request for an active
+attempt, CAO can correct the request within that Work.
+
+Worker results return to the sender through the task's reporting channel by
+default. When an instruction specifies another audience, destination or delivery
+method, the reviewer applies the authority for that operation. Updating a
+technical record in an authorized change and sending a separate message to
+the people who read it use their respective permissions.
 
 CAO owns defining and updating precise purposes, judging the user's actual intent,
 permissions and approved content, reviewing Worker evidence, and choosing next
 actions. Purpose registration/revision and a CAO-only checkpoint/next-action
 decision do not invoke another AI. An actual next Worker instruction still passes
-alignment review. The checker does not audit original requester conversations,
-approval records, previous results or artifacts, and does not judge purpose quality
-or invent new criteria. It has no evidence MCP, search, shell, browser or other tools.
+alignment review. The checker takes the supervisor's assessment and the registered
+criteria as given. It has no access to original requester conversations, approval
+records or artifacts, and has no evidence MCP, search, shell, browser or other tools.
 
 The normal command prepares its effective instruction and rolls back before the
 model call; no SQLite writer lock is held while waiting. A private approval admits

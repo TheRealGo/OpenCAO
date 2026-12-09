@@ -92,11 +92,19 @@ conversation or an interrupt chain blocks the entire operation. Completed Work
 and its existing acceptance, artifact and cleanup evidence are retained. A Work
 close receipt is not a prerequisite for conversation close, which neither performs
 nor claims Work cleanup. Work or runtime state belonging
-only to another same-project conversation does not block it. A Worker Delivery
-on an exclusively retired route with a terminal or `waiting_supervisor` Attempt
-is preserved as unknown history and does not block conversation close. This
-does not settle or replay it; ambiguous Deliveries on current routes and
-unresolved effects still block close.
+only to another same-project conversation does not block it. Close preserves
+an unknown Worker Delivery when its Attempt is terminal or `waiting_supervisor`
+and its route is exclusively retired. The same applies to the current route
+when the Delivery matches the exact Work, Attempt, Worker and runtime, and both
+the runtime and its enrollment have failed. In either case the original
+Delivery and its dispatch count remain available to the successor. Ambiguity on
+a live route and unresolved external effects still block close.
+If a controlled restart stops the Dispatcher during Desktop queue admission,
+its offline retirement step stops the exact busy wake route. An autonomous CAO
+ticket or credential that is still live keeps its route. Normal reconciliation
+binds future notifications to the same conversation on a fresh route. An
+explicit close preserves an uncertain incoming notification on the stopped
+route, including its full Delivery record and original dispatch count.
 Queued or otherwise known non-dispatched Deliveries are terminalized,
 nonterminal Work is canceled,
 open Boundaries receive an explicit cancel disposition, the conversation wake

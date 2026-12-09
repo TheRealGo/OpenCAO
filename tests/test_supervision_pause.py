@@ -23,6 +23,7 @@ from test_worker_output_delivery import (
 
 from cao_control_plane.database import Database, utc_after, utc_now
 from cao_control_plane.errors import ConflictError, ControlPlaneError
+from cao_control_plane.mcp import MCPServer
 from cao_control_plane.models import (
     AckInput,
     BoundaryDispositionInput,
@@ -488,6 +489,18 @@ def _present_pause_notice(scenario) -> None:
         scenario["actor"], notice["message_id"],
         evidence="The requester was told the pause reason and condition for continuation.",
     )
+
+
+def test_pause_receipt_assigns_communication_to_its_notice(scenario) -> None:
+    observed = _observe(scenario)
+    request = _decision_request(scenario, observed, kind="pause")
+    result = MCPServer(scenario["service"]).call_tool(scenario["actor"], "cao_dispose_boundary", {
+        **request.model_dump(exclude_none=True), "work_item_id": scenario["work_id"],
+        "boundary_id": observed["boundary"]["id"],
+    })
+    assert result["kind"] == "pause"
+    assert "separate notification" in result["processing_instructions"]
+    _assert_paused(scenario, observed)
 
 
 def test_cao_actor_can_read_prior_attempts_and_explicitly_choose_pause(scenario) -> None:
@@ -1091,6 +1104,61 @@ def test_concurrent_resumes_consume_one_pause_and_create_one_successor(scenario,
         )["n"]
         == 2
     )
+
+
+@pytest.mark.parametrize("case", ["current", "stale", "target_input_pending"])
+def test_pause_while_another_work_uses_the_same_runtime(scenario, case) -> None:
+    service = scenario["service"]
+    observed = _observe(scenario)
+    runtime_id = scenario["binding"]["runtime_id"]
+    other = service.assign_work(
+        scenario["actor"],
+        WorkAssignment(
+            worker_id=scenario["worker"]["id"],
+            runtime_session_id=runtime_id,
+            title="Separate task on the same Worker",
+            objective="Produce an independently reviewable result.",
+            acceptance=["The result can be reviewed independently."],
+            idempotency_key="sibling-executing-during-pause",
+        ),
+    )
+    sibling = {**scenario, "work_id": other["id"]}
+    _advance_capture(sibling)
+    service.heartbeat_runtime(
+        sibling["worker"],
+        runtime_id,
+        RuntimeHeartbeat(
+            state="busy",
+            expected_enrollment_generation=sibling["binding"]["enrollment_generation"],
+            sequence=2,
+        ),
+    )
+    if case == "stale":
+        service.db.execute(
+            "UPDATE worker_enrollments SET generation = generation + 1 WHERE runtime_session_id = ?",
+            (runtime_id,),
+        )
+    if case == "target_input_pending":
+        pending = _seed_worker_input(scenario, "instruction")
+        service.db.execute(
+            "UPDATE message_deliveries SET state = 'dispatched' WHERE message_id = ?", (pending,)
+        )
+    before = service.get_work(other["id"])
+    request = _decision_request(scenario, observed, kind="pause")
+    if case == "current":
+        service.dispose_boundary(scenario["actor"], observed["boundary"]["id"], request)
+        _assert_paused(scenario, observed)
+    else:
+        with pytest.raises(ConflictError) as refused:
+            service.dispose_boundary(scenario["actor"], observed["boundary"]["id"], request)
+        assert refused.value.details["reason_code"] == "work_pause_execution_unsettled"
+    assert service.get_work(other["id"]) == before
+    runtime = service.db.fetchone("SELECT state FROM runtime_sessions WHERE id = ?", (runtime_id,))
+    assert runtime["state"] == "busy"
+    assert service.db.fetchone(
+        "SELECT settled_at FROM worker_output_streams WHERE source_message_id = ?",
+        (sibling["binding"]["delivery_message_id"],),
+    )["settled_at"] == ""
 
 
 @pytest.mark.parametrize(

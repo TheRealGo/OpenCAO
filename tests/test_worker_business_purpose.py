@@ -179,7 +179,7 @@ def test_purpose_definition_requires_current_cao_authority_and_safe_business_tex
         _purpose(service, cao, ids)
 
 
-def _reported(system, *, kind="completion_claim"):
+def _reported(system, *, kind="completion_claim", completion_contract="no_artifact_expected"):
     service, cao, ids = _worker(system)
     _purpose(service, cao, ids)
     worker = _connect_seeded_managed_runtime(service, ids)
@@ -188,7 +188,7 @@ def _reported(system, *, kind="completion_claim"):
         cao,
         ids,
         "Measure service availability.",
-        completion_contract="no_artifact_expected",
+        completion_contract=completion_contract,
         acceptance=["Return the measured availability in a concise answer."],
     )
     attempt = work["current_attempt"]
@@ -227,6 +227,61 @@ def _disposition(work, turn, *, version=1, kind="accept"):
         kind=kind,
         reason="The result serves the continuing business purpose.",
     )
+
+
+def test_failed_review_keeps_checkpoint_and_next_instruction_uncommitted(system):
+    service, cao, ids, _, work = _reported(system, completion_contract="completion_required")
+    server = MCPServer(service)
+    attempt_id = work["current_attempt"]["id"]
+    boundary_id = work["open_boundaries"][0]["id"]
+    turn = _turn(service, cao, work)
+    review = {
+        "attempt_id": attempt_id, "expected_purpose_version": 1, "verdict": "ok",
+        "summary": "Check the reported measurement against its required deliverable.",
+        "criterion_assessments": [
+            {"criterion_id": "task_1", "verdict": "met", "evidence": "The Worker reported the measurement."}
+        ],
+        "idempotency_key": "review-measurement",
+    }
+    with pytest.raises(ConflictError, match="no verified artifact delivery"):
+        server.call_tool(cao, "cao_review", review)
+
+    disposition = {
+        **_disposition(work, turn).model_dump(mode="json", exclude_none=True),
+        "boundary_id": boundary_id, "work_item_id": work["id"],
+    }
+    action = {
+        "kind": "continue", "reason": "Investigate the remaining reliability question.",
+        "evidence": "The measurement informs the next check.",
+        "next_instruction": {
+            "worker_thread_id": ids["thread_id"], "expected_purpose_version": 1,
+            "instruction": "Compare the measured result with the next interval.",
+            "idempotency_key": "next-measurement",
+        },
+    }
+    with pytest.raises(ConflictError) as denied:
+        server.call_tool(cao, "cao_dispose_boundary", {**disposition, "next_action": action})
+    assert denied.value.details["reason_code"] == "checkpoint_review_required"
+    retained = service.get_work(work["id"], cao)
+    assert retained["state"] == "waiting_supervisor"
+    assert [item["id"] for item in retained["open_boundaries"]] == [boundary_id]
+    assert retained["reviews"] == retained["purpose_continuations"] == []
+    assert service.db.fetchone(
+        "SELECT count(*) FROM work_items WHERE managed_worker_thread_id=?", (ids["thread_id"],)
+    )[0] == 1
+
+    server.call_tool(cao, "cao_review", {
+        **review, "verdict": "needs_work", "idempotency_key": "review-missing-delivery",
+        "criterion_assessments": [
+            {"criterion_id": "task_1", "verdict": "unmet", "evidence": "The required record is missing."}
+        ],
+    })
+    server.call_tool(cao, "cao_dispose_boundary", {
+        **disposition, "kind": "correct", "instruction": "Supply the missing measurement record.",
+    })
+    corrected = service.get_work(work["id"], cao)
+    assert corrected["state"] == "active"
+    assert corrected["current_attempt"]["id"] == attempt_id
 
 
 def test_allocation_judgment_reaches_worker_work_and_next_decision_context(system):

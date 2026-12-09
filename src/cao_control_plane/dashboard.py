@@ -28,6 +28,7 @@ from .projection import (
 )
 from .provider_models import model_identifier
 from .service import ControlPlane
+from .session_opener import session_availability
 from .worker_purpose import purpose_display_text
 
 DASHBOARD_FORMAT = "cao-dashboard-read-model/v1"
@@ -333,6 +334,7 @@ class DashboardReadModel:
                 display_label="Work item 1",
                 worker_label=sanitize_operator_text(record["operator_label"]) or "Worker",
             )
+            response["session_availability"] = session_availability(connection, record["id"], raw["state"])
             entries = work_exchanges(connection, str(raw["id"]))
             end = len(entries)
             if before:
@@ -820,7 +822,7 @@ def _system_recovery_view(value: Any) -> dict[str, Any] | None:
         "notification_state": _enum(
             value.get("notification_state"), _RECOVERY_NOTIFICATION_STATES | {"unavailable"}
         ),
-        "watch_kind": _enum(value.get("watch_kind"), frozenset({"runtime_admission", "runtime_diagnostics"})),
+        "watch_kind": _enum(value.get("watch_kind"), frozenset({"none", "input_correlation", "runtime_admission", "runtime_diagnostics"})),
         "diagnostic_state": _enum(value.get("diagnostic_state"), frozenset({"ready", "blocked", "unavailable", "pending"})),
     }
 

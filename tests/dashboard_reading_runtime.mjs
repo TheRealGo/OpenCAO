@@ -16,6 +16,7 @@ class Element {
   append(...nodes) { this.children.push(...nodes); }
   replaceChildren(...nodes) { this.children = nodes; }
   setAttribute(key, value) { this.attributes.set(key, value); }
+  removeAttribute(key) { this.attributes.delete(key); }
   getAttribute(key) { return this.attributes.get(key); }
   set innerHTML(_) { throw new Error("Untrusted text must never become HTML"); }
 }
@@ -46,7 +47,7 @@ function advance(milliseconds) {
   }
 }
 const source = fs.readFileSync(process.argv[2], "utf8");
-const sandbox = { document, fetch, AbortController, URLSearchParams, Intl,
+const sandbox = { navigator: { platform: "MacIntel", maxTouchPoints: 0 }, document, fetch, AbortController, URLSearchParams, Intl,
   window: clock, testAPI: null };
 vm.runInNewContext(source.slice(0, source.lastIndexOf("  (async () => {")) +
   "globalThis.testAPI = { state, appendWork, workerCard, renderSnapshot, selectHistoryWork, loadWorkIndex, renderWorkIndex, fetchWithDeadline }; })();", sandbox);
@@ -101,9 +102,10 @@ api.appendWork(replacement, work);
 assert.equal(find(replacement, (node) => node.getAttribute("data-reading-key") === `${work.history_reference}:report`).open, true);
 
 const respond = (request, body, ok = true) => request.resolve({ ok, async json() { return body; } });
-const body = (item, entries = []) => ({ work: item, entries, has_more: false });
+const body = (item, entries = [], availability = "ready") =>
+  ({ work: item, entries, has_more: false, session_availability: availability });
 const first = api.selectHistoryWork(work.history_reference);
-const secondWork = { ...work, history_reference: "b".repeat(64), work_title: "B work" };
+const secondWork = { ...work, history_reference: "b".repeat(64), work_title: "B work", state: "completed" };
 const second = api.selectHistoryWork(secondWork.history_reference);
 respond(requests[1], body(secondWork));
 await second;
@@ -112,6 +114,9 @@ await first;
 assert.match(text(elements.get("reader-content")), /B work/);
 assert.doesNotMatch(text(elements.get("reader-content")), /A work/);
 assert.equal(api.state.readerSelection, secondWork.history_reference);
+const link = elements.get("reader-session");
+assert.equal(link.hidden, false);
+assert.equal(link.getAttribute("href"), `cao-session://work/${secondWork.history_reference}`);
 
 api.state.readerLoaded = true;
 const readingNode = elements.get("reader-content").children[0];
@@ -129,6 +134,8 @@ await older;
 assert.deepEqual(Array.from(api.state.readerEntries, (entry) => entry.text), ["Earlier report", "Latest report"]);
 
 const failure = api.selectHistoryWork("f".repeat(64));
+assert.equal(link.hidden, true);
+assert.equal(link.getAttribute("href"), undefined);
 assert.equal(elements.get("reader-content").children.length, 0, "a different selection cannot retain the preceding work's content");
 respond(requests[3], {}, false);
 await failure;
@@ -138,6 +145,8 @@ advance(12000);
 assert.equal(requests[4].signal.aborted, false, "retained history can finish beyond the live-update deadline");
 respond(requests[4], body(work, [entry]));
 await slowRead;
+assert.equal(link.hidden, false, "a nonterminal Work can open its original conversation");
+assert.equal(link.getAttribute("href"), `cao-session://work/${work.history_reference}`);
 assert.match(text(elements.get("reader-content")), /Earlier report/);
 const stalledRead = api.selectHistoryWork(work.history_reference);
 advance(30001);
@@ -148,4 +157,25 @@ const liveRead = api.fetchWithDeadline("/dashboard/api/snapshot").catch(() => {}
 advance(10001);
 await liveRead;
 assert.equal(requests[6].signal.aborted, true, "live update deadlines remain unchanged");
-console.log("Full reading, contextual status, retained disclosure/scroll, pagination, selection races and failures passed.");
+for (const platform of [{ platform: "iPhone", maxTouchPoints: 5 }, { platform: "MacIntel", maxTouchPoints: 5 }]) {
+  sandbox.navigator = platform;
+  const read = api.selectHistoryWork(secondWork.history_reference);
+  respond(requests.at(-1), body(secondWork));
+  await read;
+  assert.equal(link.hidden, true);
+  assert.equal(link.getAttribute("href"), undefined);
+}
+sandbox.navigator = { platform: "MacIntel", maxTouchPoints: 0 };
+for (const status of ["worker_busy", "ready", "assigned", "assigned_busy", "pending", "missing", "other_terminal", "unavailable"]) {
+  const read = api.selectHistoryWork(work.history_reference);
+  respond(requests.at(-1), body(work, [], status));
+  await read;
+  const labels = { ready: "このセッションを開く", worker_busy: "回答後にこのセッションを開く",
+    assigned: "担当Workerの会話を開く", assigned_busy: "回答後に担当Workerの会話を開く" };
+  const available = Boolean(labels[status]);
+  assert.equal(link.hidden, !available);
+  assert.equal(link.getAttribute("href"), available ? `cao-session://work/${work.history_reference}` : undefined);
+  if (available) assert.equal(link.textContent, labels[status]);
+  else assert.ok(elements.get("reader-status").textContent.includes(" · ", "0件の記録 · 古い順".length));
+}
+console.log("Reading, pagination, selection races and native session availability passed.");

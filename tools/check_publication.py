@@ -16,6 +16,9 @@ ROOT = Path(__file__).resolve().parents[1]
 ROOT_FILES = frozenset(
     {
         ".gitignore",
+        ".codex/config.example.toml",
+        ".codex/hooks.json",
+        "src/cao_control_plane/macos/session-opener.applescript",
         "AGENTS.md",
         "LICENSE",
         "README.md",
@@ -31,6 +34,8 @@ SOURCE_EXTENSIONS = frozenset(
 RUNTIME_HOOKS = frozenset(
     {
         'src/cao_control_plane/runtime_hooks/bin/gh',
+        'src/cao_control_plane/runtime_hooks/worker-claude/claude',
+        'src/cao_control_plane/runtime_hooks/worker-codex/codex',
         'src/cao_control_plane/runtime_hooks/git/applypatch-msg',
         'src/cao_control_plane/runtime_hooks/git/commit-msg',
         'src/cao_control_plane/runtime_hooks/git/fsmonitor-watchman',

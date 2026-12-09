@@ -1,3 +1,5 @@
+import os
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -9,6 +11,53 @@ from cao_control_plane.dashboard_edge import _model_label as edge_model_label
 from cao_control_plane.models import NewWorkerThreadInput
 from cao_control_plane.projection import _operator_model
 from cao_control_plane.service import ControlPlane
+from cao_control_plane.worker_model_cli import codex_default_args, worker_cli_environment
+
+
+@pytest.mark.parametrize("runner", ["claude", "codex"])
+def test_managed_worker_uses_native_defaults_unless_explicit(runner):
+    service = ControlPlane.__new__(ControlPlane)
+    service.settings = Settings()
+    for model, effort in ((None, None), ("default", "default")):
+        _, selected_model, selected_effort = service._resolve_new_worker_profile(
+            runner=runner, model=model, reasoning_effort=effort,
+        )
+        assert (selected_model, selected_effort) == ("default", "default")
+    for model, effort, expected in (
+        ("provider-next", None, ("provider-next", "default")),
+        (None, "high", ("default", "high")),
+    ):
+        assert service._resolve_new_worker_profile(
+            runner=runner, model=model, reasoning_effort=effort,
+        )[1:] == expected
+
+
+def test_unqualified_nested_claude_uses_default_on_start_and_resume(tmp_path):
+    binary = tmp_path / "claude"
+    binary.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
+    binary.chmod(0o755)
+    outside = {**os.environ, "PATH": str(tmp_path), "CLAUDE_CODE_EFFORT_LEVEL": "xhigh"}
+    env = worker_cli_environment(outside.copy())
+    for args in (["-p", "prompt"], ["-p", "--resume", "chat"], ["--model", "sonnet", "--effort", "high"]):
+        actual = subprocess.check_output(["claude", *args], env=env, cwd=tmp_path, text=True)
+        assert actual.splitlines() == ["--model", "default", *args]
+    assert "CLAUDE_CODE_EFFORT_LEVEL" not in env
+    assert outside["CLAUDE_CODE_EFFORT_LEVEL"] == "xhigh"
+    assert subprocess.check_output(["claude", "-p"], env=outside, text=True).splitlines() == ["-p"]
+
+
+def test_nested_codex_uses_catalog_and_preserves_explicit_options(monkeypatch):
+    async def catalog(binary, model, effort):
+        return ("runner-current" if model == "default" else model, "low" if effort == "default" else effort)
+
+    monkeypatch.setattr("cao_control_plane.worker_model_cli._native_codex_selection", catalog)
+    defaults = ['-c', 'model="runner-current"', '-c', 'model_reasoning_effort="low"']
+    for args in (["exec", "prompt"], ["exec", "resume", "thread"], ["resume", "thread"]):
+        assert codex_default_args("codex", args) == defaults
+    assert codex_default_args("codex", ["-m", "other", "exec"]) == defaults[2:]
+    assert codex_default_args("codex", ["-c", 'model_reasoning_effort="high"', "exec"]) == defaults[:2]
+    for args in (["exec", "-m", "other", "-c", 'model_reasoning_effort="high"'], ["--version"], ["app-server"]):
+        assert codex_default_args("codex", args) == []
 
 
 @pytest.mark.parametrize("legacy", [False, True])

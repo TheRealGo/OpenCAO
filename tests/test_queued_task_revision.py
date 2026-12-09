@@ -9,7 +9,8 @@ from test_managed_worker_command_admission import (
     _thread_route,
 )
 
-from cao_control_plane.errors import ConflictError
+from cao_control_plane.errors import AuthorizationError, ConflictError
+from cao_control_plane.mcp import _conversation_worker_instruction_result
 from cao_control_plane.models import GoalRevision
 
 
@@ -36,8 +37,20 @@ def _revision():
         reason="The requester clarified the unstarted checkpoint.", idempotency_key="queued-revision")
 
 
-def test_unclaimed_queued_task_can_change_without_replaying_or_rotating_busy_work(system, tmp_path):
+def test_instruction_receipt_distinguishes_queueing_behind_a_running_turn(system, tmp_path):
+    service, actor, thread, first_id, _, _ = _busy_with_queued_task(system, tmp_path)
+    queued = _instruct(service, actor, thread, suffix="save-checkpoint")
+    receipt = _conversation_worker_instruction_result(queued)
+    assert receipt["delivery_state"] == "queued"
+    assert receipt["waiting_for_current_turn"] is True
+    assert "cao_cancel" in receipt["delivery_guidance"]
+    assert service.get_work(first_id, actor)["state"] == "active"
+
+
+@pytest.mark.parametrize("enrollment_state", ["ready", "failed"])
+def test_unclaimed_queued_task_can_change_without_replaying_or_rotating_busy_work(system, tmp_path, enrollment_state):
     service, actor, thread, first_id, second_id, route = _busy_with_queued_task(system, tmp_path)
+    service.db.execute("UPDATE worker_enrollments SET state=? WHERE id=?", (enrollment_state, route["enrollment_id"]))
     first = service.get_work(first_id, actor)
     before_delivery = dict(service.db.fetchone("SELECT d.* FROM message_deliveries d JOIN messages m ON m.id=d.message_id WHERE m.work_item_id=?", (first_id,)))
     second = service.get_work(second_id, actor)
@@ -52,9 +65,11 @@ def test_unclaimed_queued_task_can_change_without_replaying_or_rotating_busy_wor
     assert revised["current_attempt"]["assignment_delivery"]["state"] == "queued"
 
 
+@pytest.mark.parametrize("enrollment_state", ["ready", "failed"])
 @pytest.mark.parametrize("state,owner", [("leased", "claimed"), ("dispatched", ""), ("queued", "claimed")])
-def test_claimed_or_uncertain_task_cannot_use_queue_only_revision(system, tmp_path, state, owner):
+def test_claimed_or_uncertain_task_cannot_use_queue_only_revision(system, tmp_path, state, owner, enrollment_state):
     service, actor, thread, _first_id, second_id, route = _busy_with_queued_task(system, tmp_path)
+    service.db.execute("UPDATE worker_enrollments SET state=? WHERE id=?", (enrollment_state, route["enrollment_id"]))
     service.db.execute("UPDATE message_deliveries SET state=?, owner_token=? WHERE message_id IN (SELECT id FROM messages WHERE work_item_id=?)", (state, owner, second_id))
     with pytest.raises(ConflictError) as raised:
         service.revise_goal(actor, second_id, _revision())
@@ -107,3 +122,12 @@ def test_worker_context_stays_on_executing_assignment_when_later_work_is_queued(
     context = service.get_worker_context(worker)
     assert context["work"]["id"] == first_work["id"]
     assert context["attempt"]["id"] == first_work["current_attempt"]["id"]
+
+
+def test_revoked_enrollment_is_not_admitted_by_queue_only_revision(system, tmp_path):
+    service, actor, thread, _first_id, second_id, route = _busy_with_queued_task(system, tmp_path)
+    service.db.execute("UPDATE worker_enrollments SET state='revoked' WHERE id=?", (route["enrollment_id"],))
+    with pytest.raises(AuthorizationError):
+        service.revise_goal(actor, second_id, _revision())
+    assert service.get_work(second_id, actor)["goal_version"] == 1
+    assert _thread_route(service, thread) == route

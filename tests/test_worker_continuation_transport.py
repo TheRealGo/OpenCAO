@@ -176,6 +176,11 @@ def test_real_worker_second_assignment_across_processes(tmp_path, monkeypatch, c
                 assert len(source["data"]) == 1
             else:
                 assert second.native_session_id == original
+                # A new turn for another input leaves the first one's evidence intact.
+                again = await adapter.probe_worker_recovery(
+                    {**runtime, "diagnostic_message_id": "msg-first"}, release_id="fixture-release")
+                assert again == terminal
+                assert len(model.requests) == 2
         finally:
             if process is not None:
                 await _terminate_runtime_process(process)

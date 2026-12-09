@@ -51,7 +51,12 @@ from .goal_packets import (
 from .provider_models import model_identifier
 from .purpose_continuation import worker_summary_tx
 from .requester_escalation import requester_escalation_tx, system_recovery_tx
-from .security import canonical_json, matches, redact_control_plane_secrets
+from .security import (
+    canonical_json,
+    matches,
+    redact_control_plane_secrets,
+    split_label_comparisons,
+)
 from .supervision_control import pause_view_tx
 from .worker_purpose import (
     purpose_display_text,
@@ -2503,7 +2508,10 @@ def sanitize_operator_text(
         normalized = " ".join(normalized.split())
     normalized = str(redact_control_plane_secrets(normalized))
     normalized = _OPERATOR_URL.sub("[uri-redacted]", normalized)
-    normalized = _OPERATOR_PATH.sub("[path-redacted]", normalized)
+    normalized = "/".join(
+        _OPERATOR_PATH.sub("[path-redacted]", part)
+        for part in split_label_comparisons(normalized)
+    )
     normalized = _OPERATOR_SECRET.sub("[secret-redacted]", normalized)
     normalized = _OPERATOR_GITHUB_TOKEN.sub("[secret-redacted]", normalized)
     normalized = _OPERATOR_INTERNAL_ID.sub("[internal-id-redacted]", normalized)
@@ -4849,17 +4857,28 @@ def _delivery_violations(
           ON attachment.id = delivery.recipient_attachment_id
         WHERE (
             delivery.recipient_attachment_id IS NOT NULL
-            AND (
-                recipient.role <> 'cao'
-                OR attachment.id IS NULL
-                OR attachment.principal_id <> delivery.recipient_id
-                OR message.work_item_id IS NULL
-                OR delivery.recipient_attachment_id IS NOT work.supervisor_attachment_id
-            )
-        ) OR (
-            recipient.role = 'cao'
-            AND work.supervisor_attachment_id IS NOT NULL
-            AND delivery.recipient_attachment_id IS NOT work.supervisor_attachment_id
+            AND (recipient.role <> 'cao' OR attachment.principal_id IS NOT delivery.recipient_id)
+        ) OR (recipient.role = 'cao' AND CASE
+            WHEN message.work_item_id IS NOT NULL THEN
+                delivery.recipient_attachment_id IS NOT work.supervisor_attachment_id
+            WHEN message.kind = 'system' AND json_valid(message.payload_json) THEN
+                CASE json_extract(message.payload_json, '$.action')
+                WHEN 'purpose_observation_due' THEN NOT EXISTS (
+                    SELECT 1 FROM events h
+                    WHERE h.id = message.causation_id AND h.event_type = 'cao.timed_observation_handed_over'
+                      AND h.aggregate_type = 'purpose_observation'
+                      AND h.aggregate_id = json_extract(message.payload_json, '$.observation_id')
+                      AND h.actor_id = message.sender_id AND h.actor_id = delivery.recipient_id
+                      AND json_extract(h.data_json, '$.to_attachment_id') = delivery.recipient_attachment_id
+                )
+                WHEN 'cao_command_result_available' THEN
+                    message.sender_id <> delivery.recipient_id OR delivery.recipient_attachment_id IS NULL
+                    OR message.idempotency_key IS NOT (
+                        'lost-command-result:' || delivery.recipient_attachment_id || ':'
+                        || json_extract(message.payload_json, '$.command_digest')
+                    )
+                ELSE delivery.recipient_attachment_id IS NOT NULL END
+            ELSE delivery.recipient_attachment_id IS NOT NULL END
         )
         """,
     )

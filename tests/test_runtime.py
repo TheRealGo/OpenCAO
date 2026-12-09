@@ -34,6 +34,7 @@ from cao_control_plane.runtime import (
     RuntimeAdapterError,
     _ManagedWorkerActivityMonitor,
     render_message,
+    render_message_details,
 )
 from cao_control_plane.worker_output import WorkerOutputEvent
 
@@ -430,6 +431,42 @@ def test_managed_worker_activity_renews_on_heartbeat_and_progress_then_times_out
     asyncio.run(exercise())
 
 
+def test_cancellation_ends_only_the_managed_turn_for_the_canceled_work(system):
+    async def exercise():
+        service = system["service"]
+        runtime_id = system["runtime"]["id"]
+        works = [
+            service.assign_work(system["cao"], WorkAssignment(
+                worker_id=system["worker"]["id"], runtime_session_id=runtime_id,
+                title=title, objective=title, acceptance=["Return the saved result."],
+            ))
+            for title in ("Run the operation", "Collect the existing result")
+        ]
+        monitors = [
+            _ManagedWorkerActivityMonitor(
+                service.db, runtime_id=runtime_id, attempt_id=work["current_attempt"]["id"],
+                expected_generation=system["worker"]["_enrollment_generation"],
+                startup_timeout_seconds=1, inactivity_timeout_seconds=10,
+            )
+            for work in works
+        ]
+        waiting = [asyncio.create_task(monitor.wait_for_failure()) for monitor in monitors]
+        try:
+            await asyncio.sleep(0)
+            service.cancel_work(system["cao"], works[0]["id"], "The saved operation can be collected.")
+            assert await asyncio.wait_for(waiting[0], timeout=0.6) == "work_canceled"
+            assert not waiting[1].done()
+            assert service.get_work(works[1]["id"])["state"] == "active"
+        finally:
+            for monitor in monitors:
+                monitor.close()
+            for task in waiting:
+                task.cancel()
+            await asyncio.gather(*waiting, return_exceptions=True)
+
+    asyncio.run(exercise())
+
+
 def test_managed_worker_activity_renews_on_exact_bound_codex_turn_events(system):
     async def exercise() -> None:
         service = system["service"]
@@ -578,6 +615,8 @@ def test_worker_turn_guidance_reaches_assignment_and_correction_lanes(kind: str)
     assert "commentary or nonterminal progress" in rendered
     assert "A final answer ends this execution turn and returns your result to me" in rendered
     assert "continue tool execution" in rendered
+    assert "terminal input handles can expire when this runner exits" in rendered
+    assert "resume the same operation" in rendered
 
 
 def test_assignment_render_uses_provider_owned_output_and_optional_structured_reports() -> None:
@@ -676,6 +715,25 @@ def test_normal_completion_boundary_render_requires_supervisor_disposition() -> 
     assert "dispose this boundary exactly once" in rendered
     assert "system-owned recovery Boundary" not in rendered
     assert "do not acquire or dispose this Boundary" not in rendered
+
+
+@pytest.mark.parametrize(("kind", "payload", "acceptance_expected"), [
+    ("completion_claim", {}, True),
+    ("system", {"action": "worker_output"}, True),
+    ("system", {"action": "recover_expired_reasoner_turn", "boundary_kind": "completion"}, True),
+    ("question", {"boundary_kind": "question"}, False),
+    ("system", {"action": "recover_terminal_worker_attempt"}, False),
+])
+def test_completion_inbox_instructions_place_next_action_on_disposition(kind, payload, acceptance_expected):
+    instructions = render_message_details({"kind": kind, "payload": {"boundary_id": "bnd_example", **payload}})
+    review = "cao_review(verdict=ok)"
+    accept = "cao_dispose_boundary(kind=accept)"
+    if acceptance_expected:
+        before_accept, operation, after_accept = instructions.partition(accept)
+        assert operation and review in before_accept
+        assert "next_action" in after_accept
+    else:
+        assert review not in instructions and accept not in instructions
 
 
 @pytest.mark.parametrize(

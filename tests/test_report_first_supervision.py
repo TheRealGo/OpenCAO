@@ -124,8 +124,13 @@ def test_unverified_artifact_receipt_never_claims_content_registration(system):
 
 def test_structured_report_is_reviewable_without_raw_record_reads(system):
     actor, work, artifact = _registered(system)
-    current = _structured_claim(system, actor, work, _report(record_artifact_ids=[artifact["id"]]))
+    evidence = "Compared Trial1(baseline)/Trial2 and Sheet(manual)/CSV(imported)."
+    assessment = {"criterion_id": "task_1", "verdict": "met", "evidence": evidence}
+    current = _structured_claim(system, actor, work, _report(
+        criterion_assessments=[assessment], record_artifact_ids=[artifact["id"]],
+    ))
     claim = current["current_attempt"]["completion_claim"]
+    assert claim["decision_report"]["criterion_assessments"][0]["evidence"] == evidence
     assert claim["decision_report"]["outcome"].startswith("The bounded result is complete")
     assert claim["report_checks"]["criteria_coverage"] == "matched"
     assert claim["report_checks"]["verification_provenance"] == "worker_reported"

@@ -560,7 +560,7 @@ async def recover_initial_input(event: Mapping[str, Any], config: Path | None) -
         cursor = None
         seen: set[str] = set()
         prompts: list[str] = []
-        saw_user_input = False
+        saw_turn_item = False
         while True:
             params = {"threadId": session, "turnId": turn, "limit": 50, "sortDirection": "asc"}
             if cursor is not None:
@@ -573,11 +573,11 @@ async def recover_initial_input(event: Mapping[str, Any], config: Path | None) -
                 if not isinstance(entry, dict) or entry.get("turnId") != turn:
                     raise ValueError("native input turn binding is unavailable")
                 item = entry.get("item")
-                if not isinstance(item, dict) or not isinstance(item.get("type"), str):
+                if not isinstance(item, dict) or not isinstance(item.get("type"), str) or not item["type"]:
                     raise ValueError("native input item is unavailable")
+                saw_turn_item = True
                 if item.get("type") != "userMessage":
                     continue
-                saw_user_input = True
                 content = item.get("content")
                 if not isinstance(content, list):
                     raise ValueError("native input is unavailable")
@@ -594,7 +594,7 @@ async def recover_initial_input(event: Mapping[str, Any], config: Path | None) -
                     prompts.append(text)
             cursor = page.get("nextCursor")
             if cursor is None:
-                if not saw_user_input:
+                if not saw_turn_item:
                     raise ValueError("native user input is unavailable")
                 return prompts
             if not isinstance(cursor, str) or not cursor or cursor in seen:

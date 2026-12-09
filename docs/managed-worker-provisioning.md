@@ -44,7 +44,16 @@ an explicitly selected model to recover from a rejection.
 Runner profiles select the adapter, permitted reasoning efforts, and
 `default_model` used only when model is omitted. A legacy `models` array loads
 its first entry as that default; its remaining entries do not restrict model
-selection. Omitted display names use the bounded `Codex Worker` or
+selection. Built-in profiles use the provider's `default` model and effort.
+Claude Code receives `--model default` and chooses its native effort. Codex
+uses the default model and its reasoning effort advertised by App Server
+on each launch or resume. Managed Workers also apply these defaults to ordinary
+`claude` and `codex` invocations in their shell, including nested print and
+exec sessions. Explicit model and effort selections retain precedence.
+The recorded `default` identifies this selection policy. The provider's
+session records identify the actual model used for a turn.
+
+Omitted display names use the bounded `Codex Worker` or
 `Claude Worker` label and never leak the Directory basename. The result exposes
 only the opaque Worker identifier, lifecycle state, generation, and safe labels.
 

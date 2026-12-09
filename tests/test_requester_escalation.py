@@ -64,18 +64,27 @@ def test_notice_creation_and_escalation_are_atomic(escalation, monkeypatch):
 
 
 def test_inbox_and_wake_require_visible_current_requester_communication(escalation):
-    service, actor, _work, _boundary, request = escalation
-    message = _dispose(escalation)
-    public = MCPServer(service).call_tool(actor, "cao_get_inbox", {})
+    service, actor, work, boundary, request = escalation
+    server = MCPServer(service)
+    result = server.call_tool(actor, "cao_dispose_boundary", {
+        **request.model_dump(exclude_none=True), "work_item_id": work["id"], "boundary_id": boundary["id"],
+    })
+    assert result["kind"] == "wait_user"
+    assert "Leave the requester-facing message to the separate notification" in result["processing_instructions"]
+    message_id = service.get_work(work["id"])["requester_escalation"]["message_id"]
+    message = next(item for item in service.get_inbox(actor)["items"] if item["id"] == message_id)
+    public = server.call_tool(actor, "cao_get_inbox", {})
     notice = next(item for item in public["items"] if item["id"] == message["id"])
     assert notice["payload"]["action"] == "requester_escalation"
     assert notice["payload"]["decision"] == request.instruction
     assert notice["payload"]["resume_condition"] == request.resume_condition
     rendered = render_message(message)
     assert "依頼者への相談" in rendered
+    assert "まだ伝えていない" in rendered
     [exact] = MCPServer(service).call_tool(actor, "cao_get_inbox", {"message_id": message["id"]})["items"]
     rendered = exact["processing_instructions"]
     assert "tell the requester the unmet objective" in rendered
+    assert "already communicated" in rendered and "without another requester message" in rendered
     assert "unknown solution, or system failure" in rendered
     assert "newer requester guidance already resolved" in rendered
     assert "Handling the notification never resolves" in rendered
@@ -89,6 +98,49 @@ def test_inbox_and_wake_require_visible_current_requester_communication(escalati
     assert consultation["reason"] == request.reason
     assert consultation["notification_state"] == "queued"
     assert "boundary_id" not in consultation and "message_id" not in consultation
+    server.call_tool(actor, "cao_ack", {"message_ids": [message["id"]]})
+    handling = {"message_id": message["id"], "expected_purpose_version": 1,
+                "evidence": "The requester has the current question and alternatives."}
+    for _ in range(2):
+        receipt = server.call_tool(actor, "cao_mark_handled", handling)
+        assert "without repeating the question" in receipt["processing_instructions"]
+    assert service.get_work(work["id"])["state"] == "user_needed"
+
+
+@pytest.mark.parametrize("requested_kind", ["wait_system", "wait_user"])
+def test_technical_impact_is_communicated_once_by_its_notice(escalation, requested_kind):
+    service, actor, work, boundary, request = escalation
+    values = request.model_dump(exclude={"requester_input_kind", "instruction"}, exclude_none=True)
+    values.update(kind=requested_kind, work_item_id=work["id"], boundary_id=boundary["id"],
+                  reason="The compute allocation is unavailable.")
+    if requested_kind == "wait_user":
+        values["instruction"] = "Approve reconnecting to the existing allocation."
+    server = MCPServer(service)
+    result = server.call_tool(actor, "cao_dispose_boundary", values)
+    assert result["kind"] == "wait_system"
+    assert "Leave the requester-facing message to the separate notification" in result["processing_instructions"]
+    recovery = service.get_work(work["id"])["system_recovery"]
+    assert recovery["requester_action_required"] is False
+    notices = [m for m in service.get_inbox(actor)["items"]
+               if m["payload"].get("disposition_id") == result["id"]]
+    [notice] = notices
+    message_id = notice["id"]
+    assert message_id == recovery["message_id"]
+    assert "まだ伝えていない" in render_message(notice)
+    [exact] = server.call_tool(actor, "cao_get_inbox", {"message_id": message_id})["items"]
+    guidance = exact["processing_instructions"]
+    assert "already communicated" in guidance and "without another requester message" in guidance
+    assert "Execute the stored recovery_plan" in guidance
+    server.call_tool(actor, "cao_ack", {"message_ids": [message_id]})
+    for _ in range(2):
+        receipt = server.call_tool(actor, "cao_mark_handled", {
+            "message_id": message_id, "expected_purpose_version": 1,
+            "evidence": "The requester already has the current impact and recovery condition.",
+        })
+        assert "outstanding impact" in receipt["processing_instructions"]
+        assert "without repeating" in receipt["processing_instructions"]
+    assert service.get_work(work["id"])["current_attempt"]["id"] == work["current_attempt"]["id"]
+    assert service.get_work(work["id"])["system_recovery"]["message_id"] == message_id
 
 
 @pytest.mark.parametrize("terminal_status", ["completed", "failed", "interrupted"])

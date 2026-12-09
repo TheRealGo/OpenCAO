@@ -90,6 +90,9 @@ background Dispatcher retains those active jobs and immediately refills free
 slots after a database commit, so a milestone report or later assignment does
 not wait for an unrelated model turn to exit. The administrative one-shot
 cycle still waits for every job it claimed before returning.
+Purpose reconciliation visits active owners. It reconsiders an assigned
+successor only if the Work failed or was canceled before its own accepted
+checkpoint. Historical receipts stay available for handoff and review.
 
 A meaningful Worker progress, question, blocker, or completion report queues a
 wake for the exact attached CAO conversation. Each queue submission and resumed
@@ -210,7 +213,10 @@ server. Only a current `connected` runtime with a usable tool catalog and no
 discovery error establishes readiness. A cached catalog with null runtime state,
 another server, an empty catalog, or a Control Plane heartbeat is insufficient.
 The read shares the existing startup deadline and does not poll or reset it.
-Unavailable status reads retain the notification path. Failure diagnostics keep
+The adapter reads the status reply and startup notifications from the same
+stream until the startup deadline. A ready notification can admit the turn
+while the status request is pending, and a matching usable reply can admit it
+when the ready transition was missed. Failure diagnostics keep
 only fixed probe status/catalog enums; successful retained dispatch records its readiness
 source. Release E2E must cover later inputs on the same retained Worker and native
 history across new process/broker launches, as well as initial activation.
@@ -224,6 +230,11 @@ boundary without retrying the outcome-unknown assignment. A terminal or
 revoked enrollment fails immediately. Operators may configure the bounded
 server-owned `managed_worker_hard_timeout_seconds` emergency ceiling, but task
 or Worker metadata cannot set it.
+The managed Codex assignment or correction carries the effective runner limit.
+For an already running authorized job, the Worker retains its handle, waits on
+the same operation in the same turn, and saves intermediate checkpoints as
+progress. A tool returning after a bounded read leaves the Worker free to make
+the next read. A lost handle calls for reconciliation with the original job.
 
 One managed launch is one credential epoch. While its runtime is `busy`, later
 messages remain in the durable ordered inbox for that already-connected Worker;
@@ -242,6 +253,12 @@ Work or rewriting its sealed packets. Its next launch performs normal MCP
 enrollment. Current execution failures and typed provider capacity limits
 retain their usual recovery paths; a stale enrollment generation cannot
 overwrite a newer launch.
+
+Claude can finish the assigned input and continue processing background tasks
+in the same CLI process. If that process exits unsuccessfully after a typed
+provider quota rejection, use the existing provider-capacity recovery path.
+Keep the original input's terminal result and delivery state. A later
+notification's text does not establish a quota or a new Worker report.
 Output capture still rejects a retired Work or dispatch generation. If that
 rejection also prevents recording the provider's failure terminal, continue
 with the exact dispatch result settlement; do not leave the ended launch
@@ -338,6 +355,14 @@ never executed and not permission to resume it while diagnosing. A diagnosis
 that remains unavailable updates bounded evidence quietly; it never re-arms a
 Worker decision or changes the held Work/Boundary generation. Changed usable
 provider observations still allow the existing generation-fenced CAO decision.
+When CAO holds a Worker report after the provider has already recorded that
+input's completion, the recorded terminal diagnosis stays quiet, including
+while a sibling Work occupies the Worker. An exact-input probe follows the
+matched input and the current queue. A thread-wide probe also checks the latest
+turn. A changed queue or a change from an earlier runtime blocker can wake CAO.
+When command admission clears, automatic recovery notifies CAO once. An
+explicit `cao_reply` to the hold creates and decides its exact successor Boundary
+in one transaction, so only the Worker receives a new instruction.
 
 Only fixed codes and an opaque fingerprint of release, exact client identity,
 provider, queue and terminal-turn evidence are durable. The fingerprint and

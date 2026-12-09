@@ -49,6 +49,29 @@ _GENERIC_CREDENTIAL_PATTERN = re.compile(
 _GENERIC_CREDENTIAL_HTTP_URL_PATTERN = re.compile(
     r"\bhttps?://[^\s<>\"']+", re.IGNORECASE
 )
+_LABEL_ANNOTATION = r"\([^()\r\n]*\)"
+_ANNOTATED_LABEL = rf"[^\W\d_][^\W_]*{_LABEL_ANNOTATION}"
+_COMPARISON_SEPARATOR = re.compile(
+    rf"(?<![A-Za-z0-9_])(?P<series>[A-Za-z]+)[0-9]+{_LABEL_ANNOTATION}/"
+    rf"(?=(?P=series)[0-9]+(?:{_LABEL_ANNOTATION}(?!\.\w|\\)|$|[\s),;、。・]|\.(?=\s|$)))"
+    # A slash after the peer annotation can introduce a further annotated alternative.
+    # A filename extension or ordinary path component belongs to the locator scanner.
+    rf"|(?<!\w){_ANNOTATED_LABEL}/(?={_ANNOTATED_LABEL}"
+    rf"(?!\.\w|\\|/(?!{_ANNOTATED_LABEL})))"
+)
+
+
+def split_label_comparisons(text: str) -> list[str]:
+    """Split at a comparison slash, leaving label annotations available for scanning."""
+    if ")/" not in text:
+        return [text]
+    parts = []
+    start = 0
+    for match in _COMPARISON_SEPARATOR.finditer(text):
+        parts.append(text[start:match.end() - 1])
+        start = match.end()
+    parts.append(text[start:])
+    return parts
 
 
 def contains_control_plane_secret(value: Any) -> bool:

@@ -8,7 +8,7 @@ from test_worker_output_delivery import _capture_fixture, _dispose, _event, _ter
 
 from cao_control_plane.errors import AuthorizationError, NotFoundError
 from cao_control_plane.mcp import CAO_TOOLS, COMMON_TOOLS, MCPServer
-from cao_control_plane.models import AckInput
+from cao_control_plane.models import AckInput, ReportInput
 from cao_control_plane.notifications import notification_message_id
 from cao_control_plane.runtime import render_message, render_message_details
 
@@ -40,6 +40,32 @@ def test_compact_wake_identifies_worker_task_and_requested_decision(system):
     assert service.db.fetchone("SELECT COUNT(*) FROM boundary_dispositions")[0] == 0
 
 
+def test_blocker_after_handoff_routes_existing_access_back_to_worker(system):
+    service = system["service"]
+    actor, work, _ = _capture_fixture(system)
+    attempt = work["current_attempt"]
+    service.report(system["worker"], attempt["id"], ReportInput(
+        kind="blocker", summary="My default configuration cannot reach the existing resource.",
+        expected_goal_version=work["goal_version"], expected_generation=work["generation"],
+        expected_goal_packet_digest=attempt["goal_packet_digest"],
+        expected_task_packet_digest=attempt["task_packet_digest"], idempotency_key="access-blocker",
+    ))
+    [notice] = service.get_inbox(actor)["items"]
+    [report] = MCPServer(service).call_tool(
+        actor, "cao_get_inbox", {"message_id": notice["id"]}
+    )["items"]
+    instructions = report["processing_instructions"]
+    assert "predecessor's last successful operation" in instructions
+    assert "Ask the Worker to check that same authorized route" in instructions
+    assert "input only the requester can supply" in instructions
+    assert "system failure prevents continuation, escalate to the requester" not in instructions
+
+    assert _dispose(service, actor, work, kind="correct")["kind"] == "correct"
+    current = service.get_work(work["id"])
+    assert current["attention_owner"] == "worker"
+    assert current["requester_escalation"] is None
+
+
 def test_exact_lookup_cannot_select_another_attachment_or_bypass_worker_fifo(system):
     service = system["service"]
     attachment = _attach(system, thread_id="notification-owner")
@@ -53,6 +79,21 @@ def test_exact_lookup_cannot_select_another_attachment_or_bypass_worker_fifo(sys
         service.get_inbox(system["worker"], message_id=notice["id"])
     assert "message_id" in CAO_TOOLS["cao_get_inbox"]["inputSchema"]["properties"]
     assert "message_id" not in COMMON_TOOLS["cao_get_inbox"]["inputSchema"]["properties"]
+
+
+def test_capacity_refusal_does_not_recommend_using_a_continuation_as_a_probe():
+    message = {
+        "kind": "system", "id": "msg_refusal", "work_item_id": "wrk_held",
+        "recovery_action": "system_reconciliation",
+        "payload": {"action": "recover_terminal_worker_attempt", "reason": "runtime_provider_rate_limited",
+                    "boundary_id": "bnd_refusal", "generation": 2},
+    }
+    instructions = render_message_details(message)
+    assert "record wait_system while capacity evidence is unchanged" in instructions
+    assert "independent model result in the same provider scope" in instructions
+    assert "and use Continue/Correct for a safe inspect-first" not in instructions
+    message["recovery_action"] = "dispose_continue_or_correct"
+    assert "fresh fenced epoch" in render_message_details(message)
 
 
 def test_exact_lookup_retains_old_report_after_later_delivery_and_handling(system):

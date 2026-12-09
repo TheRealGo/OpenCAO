@@ -356,7 +356,7 @@ import os
 import sys
 from pathlib import Path
 
-server_name, marker, record_path = sys.argv[1:]
+server_name, marker, record_path, *catalog_delay = sys.argv[1:]
 record = Path(record_path)
 methods = []
 tool_name = f"probe_{server_name}"
@@ -379,6 +379,9 @@ for raw in sys.stdin:
             "serverInfo": {"name": server_name, "version": "1"},
         }
     elif method == "tools/list":
+        if catalog_delay:
+            import time
+            time.sleep(float(catalog_delay[0]))
         result = {
             "tools": [{
                 "name": tool_name,
@@ -838,6 +841,19 @@ async def _exercise_fresh_cao_attachment(
     codex_home = settings.state_dir / "codex-fresh-attachment"
     codex_home.mkdir(mode=0o700)
     environment["CODEX_HOME"] = str(codex_home)
+    project = (settings.state_dir / "supervisor-project").resolve()
+    project_config = project / ".codex"
+    project_config.mkdir(parents=True)
+    bridge_args = [
+        "--directory", str(cwd), "run", "cao-a2a", "mcp-stdio", "--url", f"{settings.public_base_url}/mcp",
+    ]
+    (project_config / "config.toml").write_text(
+        (cwd / ".codex/config.example.toml").read_text(encoding="utf-8")
+        + "\n[mcp_servers.cao_control_plane]\n"
+        + f"command = {json.dumps(uv)}\nargs = {json.dumps(bridge_args)}\n"
+        + 'env_vars = ["CAO_A2A_STATE_DIR"]\n',
+        encoding="utf-8",
+    )
     model_server = _CatalogTurnModelServer()
     model_server.start()
     (codex_home / "config.toml").write_text(
@@ -853,6 +869,8 @@ async def _exercise_fresh_cao_attachment(
             "request_max_retries = 0\n"
             "stream_max_retries = 0\n"
             "supports_websockets = false\n"
+            "[features]\nmcp_connection_sharing = true\nmcp_2026_07_28 = true\n"
+            f"[projects.{json.dumps(str(project))}]\ntrust_level = \"trusted\"\n"
         ),
         encoding="utf-8",
     )
@@ -866,7 +884,7 @@ async def _exercise_fresh_cao_attachment(
         codex,
         "app-server",
         "--stdio",
-        cwd=str(cwd),
+        cwd=str(project),
         env=environment,
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
@@ -896,31 +914,8 @@ async def _exercise_fresh_cao_attachment(
             },
         )
         await rpc.send({"method": "initialized", "params": {}})
-        _, started = await rpc.request(
-            "thread/start",
-            {
-                "cwd": str(cwd),
-                "approvalPolicy": "on-request",
-                "sandbox": "read-only",
-                "config": {
-                    "mcp_servers": {
-                        "cao_control_plane": {
-                            "command": uv,
-                            "args": [
-                                "--directory",
-                                str(cwd),
-                                "run",
-                                "cao-a2a",
-                                "mcp-stdio",
-                                "--url",
-                                f"{settings.public_base_url}/mcp",
-                            ],
-                            "env_vars": ["CAO_A2A_STATE_DIR"],
-                        }
-                    }
-                },
-            },
-        )
+        start_params = {"cwd": str(project), "approvalPolicy": "on-request", "sandbox": "read-only"}
+        _, started = await rpc.request("thread/start", start_params)
         thread = started.get("thread", started)
         if not isinstance(thread, dict):
             raise AssertionError(f"app-server returned non-object thread: {thread!r}")
@@ -1033,6 +1028,22 @@ async def _exercise_fresh_cao_attachment(
                 "arguments": {},
             },
         )
+        _, other = await rpc.request("thread/start", start_params)
+        other_id = other["thread"]["id"]
+        _, other_start = await rpc.request("mcpServer/tool/call", {
+            "threadId": other_id, "server": "cao_control_plane", "tool": "cao_start",
+            "arguments": {"native_thread_id": other_id},
+        })
+        assert not other_start.get("isError"), other_start
+        other_content = other_start["structuredContent"]
+        assert other_content["attachment_verification"] == "verified"
+        assert other_content["attachment"]["id"] != attached_content["attachment"]["id"]
+        for native_id in (other_id, thread_id):
+            _, own_list = await rpc.request("mcpServer/tool/call", {
+                "threadId": native_id, "server": "cao_control_plane",
+                "tool": "cao_list_managed_workers", "arguments": {},
+            })
+            assert own_list["structuredContent"]["workers"] == []
         result = (
             attached,
             repeated,
@@ -1174,15 +1185,15 @@ def test_fresh_real_app_server_model_turns_keep_full_cao_catalog_after_start(
     )
     work_read_output = _function_call_output(model_requests[7], "call-work-read")
     assert "not found" in work_read_output.lower() or "not available" in work_read_output.lower()
-    assert attachment_posts == 1
+    assert attachment_posts == 2
     bootstrap_events = app.state.service.db.fetchall(
         "SELECT id FROM events WHERE event_type = 'cao.attachment_bootstrap_issued'"
     )
-    assert len(bootstrap_events) == 1
+    assert len(bootstrap_events) == 2
     credential_events = app.state.service.db.fetchall(
         "SELECT id FROM events WHERE event_type = 'cao.conversation_credential_issued'"
     )
-    assert len(credential_events) == 1
+    assert len(credential_events) == 2
     assert "CAO conversation attachment failed" not in stderr
     assert "cao.cab_" not in stderr
     assert "cao.csc_" not in stderr

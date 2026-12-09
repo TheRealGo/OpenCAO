@@ -62,9 +62,14 @@ sensitive stream before writing its body, while retaining its byte count and
 digest. Verified artifact reads scan the full text before returning any chunk;
 descriptive credential words alone remain valid.
 
-Task packets reject concrete private locators. An explicit HTTP method and
-application route remain ordinary business text when they follow Japanese prose
-directly; private filesystem roots remain locators even after an HTTP method.
+Task packets and Worker reports reject concrete private locators. They preserve
+numbered comparisons such as `Run1(baseline)/Run2` and annotated alternatives
+such as `Sheet(manual)/CSV(imported)` through submission and readback.
+Annotations, filename extensions and following path components remain subject
+to the private locator check.
+An explicit HTTP method and application route remain ordinary business text
+when they follow Japanese prose directly. Private filesystem roots remain
+locators even after an HTTP method.
 
 ## Goal and evidence integrity
 

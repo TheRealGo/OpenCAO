@@ -1515,7 +1515,7 @@ def _edge_work_history(body: Mapping[str, Any]) -> dict[str, Any]:
             }
         )
     work = _work_items([body["work"]]) if isinstance(body.get("work"), Mapping) else []
-    return {
+    result = {
         "format": _DASHBOARD_FORMAT,
         "items": items,
         "entries": entries,
@@ -1523,6 +1523,12 @@ def _edge_work_history(body: Mapping[str, Any]) -> dict[str, Any]:
         "has_more": body.get("has_more") is True,
         "next_before": _safe_digest(body.get("next_before")),
     }
+    if work:
+        availability = body.get("session_availability")
+        result["session_availability"] = availability if availability in (
+            "ready", "assigned", "worker_busy", "assigned_busy", "other_terminal", "pending", "missing",
+        ) else "unavailable"
+    return result
 
 
 def _edge_snapshot(body: Mapping[str, Any]) -> dict[str, Any]:

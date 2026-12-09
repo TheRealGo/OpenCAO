@@ -1050,6 +1050,7 @@ def test_get_work_exposes_crossed_mcp_boundary_as_unsafe_to_redeliver(system) ->
 
     evidence = service.get_work(work["id"])["current_attempt"]["assignment_delivery"]
     assert evidence == {
+        "message_id": delivery["message_id"],
         "state": "dispatched",
         "outcome": "unknown",
         "mcp_authority_boundary": "crossed",
