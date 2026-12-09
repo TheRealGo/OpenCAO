@@ -97,6 +97,48 @@ def test_claude_captures_only_exact_main_session_text_and_deduplicates_envelopes
     assert "private-" not in str(events)
 
 
+def test_claude_routes_only_results_of_tasks_started_by_the_bound_input():
+    events = []
+    parser = _ClaudeOutputParser(
+        _WorkerOutputSink(events.append, 4096, native_thread_id="native-session", turn_id="input-id"),
+        "input-id",
+    )
+    use = _assistant("", user_id="input-id")
+    use["message"]["content"] = [{"type": "tool_use", "id": "owned-tool"}]
+    parser.observe(use)
+    for run_id, tool_id in (("run-one", "owned-tool"), ("run-two", "owned-tool"),
+                            ("run-three", "owned-tool"), ("foreign", "another-tool")):
+        parser.observe({"type": "system", "subtype": "task_started", "session_id": "native-session",
+                        "tool_use_id": tool_id, "run_id": run_id, "is_backgrounded": True})
+    parser.observe(_result())
+
+    def reply(run_id, item_id, text, **fields):
+        return {**_result(user_id=None), "origin": {"kind": "task-notification",
+                "producer": "session-task", "runId": run_id}, "num_turns": 1,
+                "uuid": item_id, "result": text, **fields}
+
+    parser.observe(reply("foreign", "foreign-result", "Unrelated output"))
+    parser.observe(reply("run-one", "wrong-session", "Foreign session", session_id="elsewhere"))
+    parser.observe(reply("run-one", "wrong-input", "Different input", user_message_uuid="another"))
+    parser.observe(reply("run-one", "scheduled", "Scheduled output",
+                         origin={"kind": "task-notification", "subkind": "scheduled-trigger",
+                                 "runId": "run-one"}))
+    # A combined turn can contain an unrelated notification's answer.
+    parser.observe(reply("foreign", "empty", "", num_turns=0))
+    parser.observe(reply("run-three", "combined", "Mixed response"))
+    for run_id in ("run-one", "run-two"):
+        frame = reply(run_id, "result-" + run_id, "Completed " + run_id)
+        parser.observe(frame)
+        parser.observe(frame)
+    parser.observe(_assistant("unbound text after the first turn", item_id="stray"))
+
+    assert [(e.kind, e.text) for e in events] == [
+        ("turn_end", "Result available for review."),
+        ("message", "Completed run-one"), ("message", "Completed run-two"),
+    ]
+    assert all(e.phase == "final" and e.parent_result_id == "result-item" for e in events[1:])
+
+
 @pytest.mark.parametrize("is_error", [True, False])
 def test_claude_terminal_result_is_observed_even_without_assistant_text(is_error):
     events = []
@@ -108,6 +150,86 @@ def test_claude_terminal_result_is_observed_even_without_assistant_text(is_error
     assert events[0].kind == "turn_end"
     assert events[0].status == ("failed" if is_error else "completed")
     assert events[0].text == ("" if is_error else "Result available for review.")
+
+
+@pytest.mark.parametrize(("late_frames", "exit_code", "error", "reset_at"), [
+    ([{"type": "assistant", "error": "rate_limit"}], 1, "runtime_provider_rate_limited", 0),
+    ([{"type": "result", "api_error_status": 429, "origin": {"kind": "task-notification"}}],
+     1, "runtime_provider_rate_limited", 0),
+    ([{"type": "rate_limit_event", "rate_limit_info": {"status": "rejected", "resetsAt": 345}}],
+     1, "runtime_provider_rate_limited", 345),
+    ([{"type": "rate_limit_event", "rate_limit_info": {"status": "rejected", "resetsAt": 345}},
+      {"type": "rate_limit_event", "rate_limit_info": {"status": "allowed"}}],
+     1, "runtime_turn_failed", 0),
+    ([{"type": "rate_limit_event", "rate_limit_info": {"status": "allowed_warning"}},
+      {"type": "result", "result": "HTTP 429"},
+      {"type": "assistant", "error": "rate_limit", "session_id": "other"},
+      {"type": "assistant", "parent_tool_use_id": "child", "error": "rate_limit"},
+      {"type": "rate_limit_event", "parent_tool_use_id": "child", "rate_limit_info": {"status": "rejected"}},
+      {"type": "assistant", "user_message_uuid": "other-input", "error": "rate_limit"},
+      {"type": "result", "api_error_status": 429}],
+     1, "runtime_turn_failed", 0),
+    ([{"type": "rate_limit_event", "rate_limit_info": {"status": "rejected", "resetsAt": 345}}],
+     0, "", 0),
+])
+def test_claude_late_capacity_evidence_preserves_the_completed_input(late_frames, exit_code, error, reset_at):
+    program = """
+import json,sys
+request=json.loads(sys.stdin.readline())
+def emit(frame):
+    print(json.dumps({"session_id": "native", **frame}))
+emit({"type":"system", "subtype":"init"})
+emit({"type":"result","uuid":"final","user_message_uuid":request["uuid"],
+      "subtype":"success","is_error":False,"result":"original reply"})
+for frame in json.loads(sys.argv[1]):
+    emit({"uuid":"later", "message":{"content":[{"type":"text","text":"later output"}]}, **frame})
+sys.exit(int(sys.argv[2]))
+"""
+    events = []
+    result = asyncio.run(ClaudeAdapter(Settings(runtime_timeout_seconds=5)).dispatch(
+        {"metadata": {"command": [sys.executable, "-c", program, json.dumps(late_frames), str(exit_code)]},
+         "_worker_output_observer": events.append},
+        {"id": "original-input", "kind": "instruction", "payload": {"message": "sample"}},
+    ))
+    assert result.success is (exit_code == 0)
+    assert result.error == error
+    assert result.metadata.get("provider_reset_at", 0) == reset_at
+    assert [(e.kind, e.status, e.text) for e in events] == [("turn_end", "completed", "original reply")]
+
+
+def test_claude_carries_only_the_rejected_reset_for_the_bound_session():
+    program = """
+import json,sys
+request=json.loads(sys.stdin.readline())
+def emit(frame, session="native"):
+    print(json.dumps(dict(frame, session_id=session)))
+emit(dict(type="system", subtype="init"))
+emit(dict(type="rate_limit_event",rate_limit_info={"status":"allowed_warning","resetsAt":123}))
+emit(dict(type="assistant",uuid="msg",user_message_uuid=request["uuid"],error="rate_limit",message={"content":[]}))
+emit(dict(type="result",uuid="end",subtype="success",is_error=True,api_error_status=429))
+emit(dict(type="rate_limit_event",rate_limit_info={"status":"rejected","resetsAt":345}))
+emit(dict(type="rate_limit_event",rate_limit_info={"status":"rejected","resetsAt":678}),"other")
+"""
+    observed = []
+    result = asyncio.run(ClaudeAdapter(Settings(runtime_timeout_seconds=2)).dispatch(
+        {"metadata": {"command": [sys.executable, "-c", program]}, "_worker_output_observer": observed.append},
+        {"id": "held-input", "kind": "instruction", "payload": {"message": "sample"}},
+    ))
+    assert result.error == "runtime_provider_rate_limited" and result.metadata["provider_reset_at"] == 345
+    assert observed[-1].status == "failed"
+
+
+@pytest.mark.parametrize("result", [
+    {"is_error": True, "usage": {"output_tokens": 1}},
+    {"is_error": False, "usage": {"output_tokens": 0}},
+    {"is_error": False, "usage": {"output_tokens": 1}, "api_error_status": 429},
+])
+async def test_capacity_check_requires_an_actual_successful_model_result(result):
+    frame = {"type": "result", "session_id": "fresh", "subtype": "success", "result": "CAO_CAPACITY_OK", **result}
+    candidate = {"capacity_scope": "example-scope", "capacity_model": "opus", "capacity_refusal": 1,
+                 "metadata": {"command": [sys.executable, "-c", f"print({json.dumps(frame)!r})"]}}
+    observation = await ClaudeAdapter(Settings(runtime_timeout_seconds=2)).probe_capacity(candidate)
+    assert observation.state == "unavailable" and observation.retry_at == 0
 
 
 def test_claude_truncated_and_aborted_messages_remain_explicitly_incomplete():

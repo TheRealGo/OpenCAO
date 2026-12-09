@@ -29,7 +29,7 @@ import tempfile
 import tomllib
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import closing
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from time import sleep
 from typing import TYPE_CHECKING, Literal, Protocol
@@ -539,6 +539,8 @@ class CodexAppServerPeerObservation:
     start_signature: str
     executable_path: str | None
     argv: tuple[str, ...] | None
+    parent_pid: int | None = None
+    socket_audit_token: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -2710,9 +2712,13 @@ def _verify_openai_codex_signature(
     executable: Path,
     info: os.stat_result,
     command_runner: BoundedCodexCommandRunner,
+    *,
+    desktop_parent: bool = False,
 ) -> None:
+    identifier = ('(identifier "com.openai.codex" or identifier "com.openai.codex.helper")'
+                  if desktop_parent else 'identifier "codex"')
     requirement = (
-        '=identifier "codex" and anchor apple generic and '
+        f'={identifier} and anchor apple generic and '
         f'certificate leaf[subject.OU] = "{_OPENAI_TEAM_IDENTIFIER}"'
     )
     try:
@@ -2938,7 +2944,11 @@ class DarwinCodexAppServerHostInspector:
             peer.connect(os.fspath(socket_path))
             uid = _peer_uid(peer)
             pid = _peer_pid(peer)
-        except (OSError, AttachmentIssuerError, EnrollmentCapabilityError) as error:
+            # Darwin LOCAL_PEERTOKEN binds the owner, audit session and process
+            # generation to this connected endpoint even without a launchd job.
+            raw_token = peer.getsockopt(0, 0x006, ctypes.sizeof(_DarwinAuditToken))
+            token = tuple(_DarwinAuditToken.from_buffer_copy(raw_token).val)
+        except (OSError, ValueError, AttachmentIssuerError, EnrollmentCapabilityError) as error:
             raise RuntimeError("Codex app-server socket peer identity is unavailable") from error
         finally:
             peer.close()
@@ -2958,6 +2968,8 @@ class DarwinCodexAppServerHostInspector:
             start_signature=identity.start_signature,
             executable_path=None,
             argv=argv,
+            parent_pid=identity.parent_pid,
+            socket_audit_token=token,
         )
 
     def capture_process(
@@ -3434,6 +3446,33 @@ def _preflight_disconnected_codex_desktop(
     )
 
 
+def _desktop_application_session(
+    peer: CodexAppServerPeerObservation,
+    executable: Path,
+    inspector: CodexAppServerHostInspector,
+    command_runner: BoundedCodexCommandRunner,
+) -> int:
+    """Authenticate the app that launched this local listener for a reload."""
+    token = peer.socket_audit_token
+    if (len(token) != _DARWIN_AUDIT_TOKEN_WORDS or token[5] != peer.pid
+            or token[1] != os.geteuid() or token[6] <= 0 or peer.parent_pid is None):
+        raise RuntimeError("Codex Desktop socket audit identity is unavailable")
+    argv = peer.argv or ()
+    if argv[:1] != (os.fspath(executable),) or argv[-4:] != _CODEX_DESKTOP_ARGUMENTS_AFTER_EXECUTABLE[-4:]:
+        raise RuntimeError("Codex Desktop application did not launch the local app-server")
+    bundle = next((p for p in reversed(executable.parents) if p.suffix == ".app"), None)
+    parent = inspector.capture_process(peer.parent_pid, expected_asid=token[6])
+    parent_path = inspector.executable_path(parent)
+    if bundle is None or not parent_path.is_relative_to(bundle):
+        raise RuntimeError("Codex app-server parent is outside the signed Desktop application")
+    info = parent_path.lstat()
+    _verify_openai_codex_signature(parent_path, info, command_runner, desktop_parent=True)
+    if (not _mapped_codex_executable_matches(parent, parent_path, info, command_runner)
+            or inspector.capture_process(parent.pid, expected_asid=token[6]) != parent):
+        raise RuntimeError("Codex Desktop application parent image changed during preflight")
+    return token[6]
+
+
 def preflight_codex_app_server_mcp(
     socket_path: Path,
     *,
@@ -3511,8 +3550,6 @@ def preflight_codex_app_server_mcp(
     backend = payload.get("backend")
     managed_version = _bounded_codex_version(payload.get("managedCodexVersion"))
     if backend is None:
-        if desktop_launchagent is None:
-            raise RuntimeError("Desktop app-server requires a plan-bound owner LaunchAgent")
         inspector = host_inspector or DarwinCodexAppServerHostInspector()
         peer = inspector.inspect(socket_path)
         socket_peer_checked = _checked_codex_socket(socket_path)
@@ -3521,25 +3558,20 @@ def preflight_codex_app_server_mcp(
             socket_after.st_ino,
         ):
             raise RuntimeError("Codex app-server socket changed during peer attestation")
-        asid = _loaded_codex_desktop_launchagent_asid(
-            desktop_launchagent,
-            peer.pid,
-            command_runner,
-        )
+        if desktop_launchagent is None:
+            asid = _desktop_application_session(peer, executable, inspector, command_runner)
+        else:
+            asid = _loaded_codex_desktop_launchagent_asid(desktop_launchagent, peer.pid, command_runner)
         process = inspector.capture_process(peer.pid, expected_asid=asid)
+        if peer.socket_audit_token and peer.socket_audit_token != process.audit_token:
+            raise RuntimeError("Codex Desktop socket peer generation changed during preflight")
         if process.pid != peer.pid or process.uid != os.geteuid():
             raise RuntimeError("Codex Desktop process generation is invalid")
         try:
             process_path = inspector.executable_path(process)
         except RuntimeError:
             process_path = None
-        peer = CodexAppServerPeerObservation(
-            pid=peer.pid,
-            uid=peer.uid,
-            start_signature=peer.start_signature,
-            executable_path=(os.fspath(process_path) if process_path is not None else None),
-            argv=peer.argv,
-        )
+        peer = replace(peer, executable_path=os.fspath(process_path) if process_path is not None else None)
         mapped_executable_current = _mapped_codex_executable_matches(
             process,
             executable,
@@ -3555,9 +3587,11 @@ def preflight_codex_app_server_mcp(
                 raise RuntimeError("Codex app-server argv identity is unavailable")
         attested = (
             process_path == executable
-            and peer.argv == desktop_launchagent.program_arguments
+            and (desktop_launchagent is None or peer.argv == desktop_launchagent.program_arguments)
             and mapped_executable_current
         )
+        if desktop_launchagent is None and not attested:
+            raise RuntimeError("Desktop application app-server image does not match the planned executable")
         bridges = () if attested else inspector.capture_cao_bridges(peer.pid, expected_asid=asid)
         process_rechecked = inspector.capture_process(peer.pid, expected_asid=asid)
         if process_rechecked != process:

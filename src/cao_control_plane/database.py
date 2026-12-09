@@ -5859,6 +5859,72 @@ def _exact_pre_mcp_unknown_event_is_proven(
     )
 
 
+def _assignment_is_unclaimed(
+    connection: sqlite3.Connection, *, work_id: str, attempt_id: str, worker_id: str,
+) -> bool:
+    """Check the retained Worker queue and execution evidence for this Assignment."""
+    deliveries = connection.execute(
+        "SELECT delivery.*, message.kind AS message_kind FROM message_deliveries AS delivery JOIN messages AS message "
+        "ON message.id = delivery.message_id WHERE message.attempt_id = ? "
+        "AND delivery.recipient_id = ?",
+        (attempt_id, worker_id),
+    ).fetchall()
+    if (sum(row["message_kind"] == "assignment" for row in deliveries) != 1
+        or any(row["state"] != "queued" or row["owner_token"] or row["attempts"] != 0 for row in deliveries)):
+        return False
+    if connection.execute(
+        "SELECT 1 FROM runtime_enrollment_tickets WHERE attempt_id = ? AND state IN ('pending', 'consumed') "
+        "UNION ALL SELECT 1 FROM worker_output_receipts WHERE attempt_id = ? "
+        "UNION ALL SELECT 1 FROM artifacts WHERE attempt_id = ? LIMIT 1",
+        (attempt_id, attempt_id, attempt_id),
+    ).fetchone() is not None:
+        return False
+    return connection.execute(
+        "SELECT 1 FROM effect_operations WHERE cleanup_work_item_id = ? AND status IN ('started', 'unknown') LIMIT 1",
+        (work_id,),
+    ).fetchone() is None
+
+
+def _retired_queued_assignment_is_proven(connection: sqlite3.Connection, attempt_id: str) -> bool:
+    """An exact sealed Assignment never left the queue before the controlled stop."""
+    assignment = connection.execute(
+        """
+        SELECT a.worker_id, a.work_item_id
+        FROM attempts a
+        JOIN runtime_sessions r ON r.id=a.runtime_session_id AND r.principal_id=a.worker_id
+        JOIN worker_enrollments e ON e.runtime_session_id=r.id AND e.principal_id=a.worker_id
+        JOIN messages m ON m.attempt_id=a.id AND m.work_item_id=a.work_item_id AND m.kind='assignment'
+        JOIN message_deliveries d ON d.message_id=m.id AND d.recipient_id=a.worker_id
+          AND d.runtime_session_id=r.id AND d.state='queued' AND d.attempts=0 AND d.owner_token=''
+        WHERE a.id=? AND e.managed=1 AND e.state IN ('failed','revoked') AND r.state IN ('failed','stopped')
+          AND r.native_session_id<>'' AND d.last_error='' AND d.lease_until IS NULL
+          AND d.delivered_at IS NULL AND d.acknowledged_at IS NULL AND d.handled_at IS NULL
+          AND json_valid(r.metadata_json) AND COALESCE(json_extract(r.metadata_json,'$.last_dispatch_message_id'),'')<>m.id
+          AND json_valid(m.payload_json) AND json_extract(m.payload_json,'$.attempt_id')=a.id
+          AND json_extract(m.payload_json,'$.work_item_id')=a.work_item_id
+          AND json_extract(m.payload_json,'$.task_packet_digest')=a.task_packet_digest
+          AND json_extract(m.payload_json,'$.goal_packet_digest')=a.goal_packet_digest
+          AND EXISTS (SELECT 1 FROM events WHERE aggregate_type='runtime' AND aggregate_id=r.id
+                      AND event_type='runtime.connection_retired_for_restart')
+          AND NOT EXISTS (SELECT 1 FROM runtime_credentials WHERE enrollment_id=e.id AND state='active')
+          AND NOT EXISTS (SELECT 1 FROM runtime_enrollment_tickets
+                          WHERE attempt_id=a.id OR (enrollment_id=e.id AND state='pending'))
+          AND NOT EXISTS (SELECT 1 FROM worker_output_streams WHERE attempt_id=a.id)
+          AND NOT EXISTS (SELECT 1 FROM effect_operations WHERE cleanup_work_item_id=a.work_item_id)
+          AND NOT EXISTS (SELECT 1 FROM events WHERE aggregate_type='attempt' AND aggregate_id=a.id
+                          AND event_type IN ('attempt.provider_queue_accepted','attempt.provider_turn_started',
+                                             'attempt.execution_started'))
+          AND NOT EXISTS (SELECT 1 FROM messages other WHERE other.attempt_id=a.id AND other.id<>m.id
+                          AND (other.sender_id=a.worker_id AND other.kind IN
+                          ('question','progress','blocker','artifact','completion_claim') OR EXISTS
+                          (SELECT 1 FROM message_deliveries od WHERE od.message_id=other.id AND od.recipient_id=a.worker_id)))
+        """, (attempt_id,),
+    ).fetchone()
+    return assignment is not None and _assignment_is_unclaimed(
+        connection, work_id=assignment["work_item_id"], attempt_id=attempt_id, worker_id=assignment["worker_id"],
+    )
+
+
 def _exact_assignment_not_submitted_is_proven(
     connection: sqlite3.Connection,
     row: Mapping[str, Any],
@@ -6486,13 +6552,14 @@ def _same_thread_recovery_is_executable(
             attempt_id=str(row["attempt_id"]),
         ):
             return False
-    elif not _managed_worker_pre_mcp_lifecycle_is_proven(
-        connection,
-        worker_id=worker_id,
-        runtime_id=runtime_id,
-        reason=reason,
-    ):
-        return False
+    else:
+        retired_queue = reason == "runtime_unavailable" and _retired_queued_assignment_is_proven(
+            connection, str(row["attempt_id"]),
+        )
+        if not retired_queue and not _managed_worker_pre_mcp_lifecycle_is_proven(
+            connection, worker_id=worker_id, runtime_id=runtime_id, reason=reason,
+        ):
+            return False
     unsafe = connection.execute(
         f"""
         SELECT 1

@@ -73,6 +73,17 @@ def test_feedback_has_two_routes_and_no_tracked_generic_improvement_log() -> Non
     assert "Do not execute, repair, continue, or report that task" in runbook_text
 
 
+def test_handoff_scopes_a_wait_to_the_deliverable_that_depends_on_it() -> None:
+    runbook = _normalized_text(RUNBOOK)
+    handoff = runbook.split("### Hand over the requester's current priorities", 1)[1]
+    handoff = handoff.split("### Choose Worker allocation", 1)[0]
+
+    assert "cite the decision or report that establishes the dependency" in handoff
+    assert "the Worker can prepare an authorized draft" in handoff
+    assert "If drafting itself needs that decision, carry the draft as waiting" in handoff
+    assert "a new report, an observed change that satisfies the trigger" in handoff
+
+
 def test_verified_artifact_content_is_required_for_detail_level_review() -> None:
     agent_text = _normalized_text(AGENT_MAP)
     runbook_text = _normalized_text(RUNBOOK)
@@ -118,6 +129,12 @@ def test_task_packets_preserve_outcome_and_actor_responsibility() -> None:
     assert "requested outcome distinct from the proposed method" in agent_text
     assert "inventory, audit, or plan is not completion" in agent_text
     assert "Preserve role boundaries" in agent_text
+    assert "When only Worker execution remains, end the current turn" in agent_text
+    assert "A completion report, question, or blocker resumes supervision" in agent_text
+    assert "do not poll for progress or watch the Worker's files" in agent_text
+    assert "Attribute reported tests and results to the Worker" in agent_text
+    assert "Bounded state reads are repeatable" in runbook_text
+    assert "next report can be processed while other Workers continue executing" in runbook_text
     assert "Keep a task's outcome distinct from its method and constraints" in runbook_text
     assert "bounded instruction and observable task acceptance" in runbook_text
     assert "CAO owns delegation, evidence review, requester-facing synthesis" in runbook_text

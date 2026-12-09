@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 _RELEASE_FORMAT = "cao-release-identity/v1"
-_TRACKED_SUFFIXES = frozenset({".py", ".html", ".css", ".js"})
+_TRACKED_SUFFIXES = frozenset({".py", ".html", ".css", ".js", ".applescript"})
 
 
 @dataclass(frozen=True, slots=True)

@@ -477,7 +477,10 @@ The authorized workflow is fixed:
    jobs are unloaded; wait for every captured execution to exit, escalating
    only those exact audit tokens through bounded `TERM` and `KILL` phases when
    graceful shutdown stalls, then require each process group to be empty and
-   both loopback HTTP surfaces to be unreachable;
+   both loopback HTTP surfaces to be unreachable. During shutdown the Control
+   Plane allows two seconds for active HTTP requests to finish. It then
+   cancels outstanding requests, including open event streams, so the dispatcher
+   can stop its local provider processes.
 5. take the plan-bound, migration-free final backup with replacement disabled;
 6. retire the stopped coordinator's managed Worker transport connections through
    canonical enrollment failure and recovery, then bootstrap Control Plane and
@@ -537,6 +540,12 @@ OpenAI signing requirement. Its file generation is part of the reviewed plan
 digest and is checked again immediately before a host effect. The daemon
 observation must report `running`, the exact canonical socket, and bounded
 CLI/app-server versions.
+
+When Desktop launches App Server itself, the owner LaunchAgent can be dormant.
+The lifecycle verifies the canonical socket's kernel peer audit token, the
+mapped bundled CLI, and its signed Desktop application or helper parent from
+the same app bundle and audit session. A verified running app receives the
+MCP reload directly. Only a plan-bound owner LaunchAgent can restart a host.
 
 A Desktop or owner-LaunchAgent backend may correctly omit `backend` and report
 a null `managedCodexVersion`. The plan binds the unique canonical owner

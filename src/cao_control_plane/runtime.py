@@ -14,6 +14,7 @@ import sqlite3
 import stat
 import struct
 import sys
+import tempfile
 import threading
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -22,7 +23,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from time import monotonic, time
-from typing import Any, Literal, cast
+from typing import Any, Literal, NamedTuple, cast
 from uuid import NAMESPACE_URL, uuid5
 
 import httpx
@@ -79,6 +80,7 @@ from .security import (
 from .service import ControlPlane, worker_mcp_tool_contract_digest
 from .supervision_control import MEMORY_GUIDANCE
 from .worker_dispatch import WorkerDispatchObservation, observe_dispatch
+from .worker_model_cli import worker_cli_environment
 from .worker_output import WorkerOutputEvent
 from .worker_purpose import purpose_display_text
 
@@ -200,12 +202,15 @@ class _WorkerOutputSink:
         text: str,
         phase: Literal["commentary", "final", "unspecified"] = "unspecified",
         complete: bool = True,
+        parent_result_id: str = "",
     ) -> None:
-        if self.terminal or not self.native_thread_id or not self.turn_id or not item_id:
+        if self.terminal and not parent_result_id:
+            return
+        if not self.native_thread_id or not self.turn_id or not item_id:
             return
         self.pending_items.discard(item_id)
         digest = hashlib.sha256(
-            json.dumps([text, phase, complete], ensure_ascii=False).encode("utf-8")
+            json.dumps([text, phase, complete, parent_result_id], ensure_ascii=False).encode("utf-8")
         ).hexdigest()
         prior_digest = self.item_digests.get(item_id)
         if prior_digest is not None:
@@ -228,6 +233,7 @@ class _WorkerOutputSink:
                 text=_bounded_worker_output_text(text, self.limit),
                 phase=phase,
                 complete=item_complete,
+                parent_result_id=parent_result_id,
             )
         )
 
@@ -265,6 +271,16 @@ class _WorkerOutputSink:
         self.terminal = True
 
 
+def _claude_rejected_reset(frame: Mapping[str, Any]) -> int:
+    """Only the CLI's typed rejected window can schedule a later capacity check."""
+    info = frame.get("rate_limit_info")
+    if frame.get("type") == "rate_limit_event" and isinstance(info, Mapping) and info.get("status") == "rejected":
+        timestamp = info.get("resetsAt")
+        if type(timestamp) is int and 0 < timestamp < 253402300800:
+            return timestamp
+    return 0
+
+
 @dataclass(slots=True)
 class _ClaudeOutputParser:
     """Parse the documented CLI stream, bound to one supplied user-message UUID."""
@@ -275,6 +291,11 @@ class _ClaudeOutputParser:
     pending: bytearray = field(default_factory=bytearray)
     bound: bool = False
     failure_code: str = ""
+    provider_reset_at: int = 0
+    tool_use_ids: set[str] = field(default_factory=set)
+    task_tools: dict[str, str] = field(default_factory=dict)
+    input_result_id: str = ""
+    batch_has_foreign_task: bool = False
 
     def consume(self, chunk: bytes) -> None:
         if not chunk:
@@ -306,28 +327,58 @@ class _ClaudeOutputParser:
             self.observe(value)
 
     def observe(self, value: Mapping[str, Any]) -> None:
-        if self.sink.terminal:
-            return
         kind = value.get("type")
         session_id = value.get("session_id")
         if not isinstance(session_id, str) or not session_id:
             return
         if self.sink.native_thread_id and session_id != self.sink.native_thread_id:
             return
+        if value.get("parent_tool_use_id") is not None:
+            return
+        if kind == "rate_limit_event" and self.sink.native_thread_id == session_id:
+            self.provider_reset_at = _claude_rejected_reset(value)
+            info = value.get("rate_limit_info")
+            if self.input_result_id and isinstance(info, Mapping):
+                if info.get("status") == "rejected":
+                    self.failure_code = "runtime_provider_rate_limited"
+                elif info.get("status") in ("allowed", "allowed_warning"):
+                    self.failure_code = ""
+            return
+        if kind == "system" and value.get("subtype") == "task_started":
+            tool_id, run_id = value.get("tool_use_id"), value.get("run_id")
+            if (
+                self.sink.native_thread_id == session_id
+                and isinstance(tool_id, str) and isinstance(run_id, str) and run_id
+            ):
+                self.task_tools[run_id] = tool_id
+            return
+        origin = value.get("origin")
+        quota_error = (kind == "assistant" and value.get("error") == "rate_limit") or (
+            kind == "result" and value.get("api_error_status") == 429
+        )
+        echoed_id = value.get("user_message_uuid")
+        if kind == "user" and value.get("isReplay") is True:
+            echoed_id = value.get("uuid")
+        if self.input_result_id:
+            # The CLI can keep running session tasks after the input's terminal result.
+            # A typed quota error explains a failed process exit without changing that result.
+            if echoed_id is not None:
+                self.bound = echoed_id == self.user_message_uuid
+            if self.bound and not value.get("user_message_uuids") and quota_error:
+                self.failure_code = "runtime_provider_rate_limited"
+        if isinstance(origin, Mapping) and origin.get("kind") == "task-notification":
+            if kind == "result":
+                self._observe_task_result(value, origin)
+            return
+        if self.sink.terminal:
+            return
         if kind == "system" and value.get("subtype") == "init":
             self.sink.native_thread_id = session_id
             return
         if kind not in {"assistant", "result", "user", "stream_event"}:
             return
-        if value.get("parent_tool_use_id") is not None:
-            return
-        origin = value.get("origin")
-        if isinstance(origin, Mapping) and origin.get("kind") == "task-notification":
-            return
-        echoed_id = value.get("user_message_uuid")
-        if kind == "user" and value.get("isReplay") is True:
-            echoed_id = value.get("uuid")
         if echoed_id is not None and echoed_id != self.user_message_uuid:
+            self.bound = False
             return
         if echoed_id == self.user_message_uuid:
             self.bound = True
@@ -346,6 +397,11 @@ class _ClaudeOutputParser:
             if not isinstance(content, list):
                 self.sink.complete = False
                 return
+            self.tool_use_ids.update(
+                block["id"] for block in content
+                if isinstance(block, Mapping) and block.get("type") == "tool_use"
+                and isinstance(block.get("id"), str) and block["id"]
+            )
             texts = [
                 block["text"]
                 for block in content
@@ -353,7 +409,7 @@ class _ClaudeOutputParser:
                 and block.get("type") == "text"
                 and isinstance(block.get("text"), str)
             ]
-            if value.get("error") == "rate_limit":
+            if quota_error:
                 self.failure_code = "runtime_provider_rate_limited"
             if texts:
                 self.sink.message(
@@ -382,13 +438,41 @@ class _ClaudeOutputParser:
             )
             if value.get("terminal_reason") in {"aborted_streaming", "aborted_tools"}:
                 status = "interrupted"
-            if value.get("api_error_status") == 429:
+            if quota_error:
                 self.failure_code = "runtime_provider_rate_limited"
             result_text = value.get("result")
             self.sink.finish(
                 status,
                 item_id=item_id,
                 text=result_text if status == "completed" and isinstance(result_text, str) else "",
+            )
+            if status == "completed":
+                self.input_result_id = item_id
+
+    def _observe_task_result(self, value: Mapping[str, Any], origin: Mapping[str, Any]) -> None:
+        run_id = origin.get("runId")
+        owned = (
+            origin.get("producer") == "session-task" and not origin.get("subkind")
+            and isinstance(run_id, str) and self.task_tools.get(run_id) in self.tool_use_ids
+            and not value.get("user_message_uuid") and not value.get("user_message_uuids")
+        )
+        # In a batched response the empty results precede one shared answer.
+        # Its text cannot be attributed to this input if another task contributed.
+        text = value.get("result")
+        if value.get("num_turns") == 0 and not text:
+            self.batch_has_foreign_task |= not owned
+            return
+        mixed = self.batch_has_foreign_task
+        self.batch_has_foreign_task = False
+        item_id = value.get("uuid")
+        if (
+            owned and not mixed and self.input_result_id and isinstance(item_id, str)
+            and value.get("subtype") == "success" and value.get("is_error") is False
+            and value.get("terminal_reason") not in ("aborted_streaming", "aborted_tools")
+            and isinstance(text, str) and text
+        ):
+            self.sink.message(
+                item_id=item_id, text=text, phase="final", parent_result_id=self.input_result_id
             )
 
 
@@ -674,6 +758,7 @@ _DURABLE_FAILURE_CODES = frozenset(
         "mcp_startup_timeout",
         "mcp_startup_failed",
         "worker_inactive_timeout",
+        "work_canceled",
         "runtime_timeout",
         "runtime_protocol_invalid_json",
         "runtime_process_exited",
@@ -1167,7 +1252,15 @@ _WORKER_TURN_GUIDANCE = (
     "reports, then continue tool execution in this turn. A final answer ends this "
     "execution turn and returns your result to me. Return it when the requested outcome is ready "
     "or a concrete blocker or decision needs my input, rather than merely announcing "
-    "the next permitted step."
+    "the next permitted step. If an operation needs input after this turn, terminal input "
+    "handles can expire when this runner exits. Before requesting the input, verify how "
+    "the next launch can resume the same operation. Preserve any approval already given."
+)
+
+_COMPLETION_BOUNDARY_ACCEPTANCE = (
+    "To accept an open completion Boundary, first record the evidence with cao_review(verdict=ok). "
+    "Then call cao_dispose_boundary(kind=accept) using the acquired reasoner turn. "
+    "For a registered Worker purpose, include next_action only in this disposition."
 )
 
 
@@ -1177,15 +1270,25 @@ def render_message(message: Mapping[str, Any]) -> str:
         from .notifications import render_notification
 
         return render_notification(message, payload)
-    return render_message_details(message)
+    return render_message_details(message, preserve_legacy_frame=True)
 
 
-def render_message_details(message: Mapping[str, Any]) -> str:
+def render_message_details(message: Mapping[str, Any], *, preserve_legacy_frame: bool = False) -> str:
     """Full processing instructions retrieved by an exact inbox lookup."""
     payload = message.get("payload", {})
     if not isinstance(payload, Mapping):
         payload = {"value": payload}
     kind = str(message.get("kind", "system"))
+    if kind == "system" and payload.get("action") == "purpose_observation_due":
+        return "\n".join((
+            "A scheduled observation in your formal handoff is due.",
+            f"Worker: {payload['worker_thread_id']} (purpose version {payload['purpose_version']})",
+            f"Time: {payload['resume_at']}",
+            f"Condition: {payload['resume_condition']}",
+            "Read the handoff and current evidence. Check whether the observation already occurred. "
+            "Record your decision as the current supervisor and acknowledge and handle this notice. "
+            "The timer grants no authority to repeat any previous Work or external effect.",
+        ))
     if kind == "system" and payload.get("action") == "cao_command_result_available":
         return "\n".join((
             "A CAO command response became available after its requesting transport disconnected.",
@@ -1339,6 +1442,21 @@ def render_message_details(message: Mapping[str, Any]) -> str:
             )
         )
     boundary_id = str(payload.get("boundary_id") or "")
+    if kind == "system" and payload.get("action") == "worker_start_diagnosed" and payload.get("provider_capacity"):
+        available = payload["provider_capacity"] == "runtime_provider_capacity_available"
+        worker_thread_id = payload.get("worker_thread_id")
+        return "\n".join((
+            "The independent, tool-free provider check returned a model result." if available else
+            "The independent provider check could not establish capacity or a future reset time.",
+            f"Delivery message ID: {message.get('id', '')}",
+            f"Inherited Worker: {worker_thread_id}. Read its current purpose and the formal handoff."
+            if worker_thread_id else f"Read the current Work, purpose and diagnosis: {message.get('work_item_id', '')}.",
+            "Preserve the original input and uncertain effects.",
+            "Use the verified capacity to choose a safe inspect-first continuation under existing authority. "
+            "Check for a newer refusal or continuation already in flight." if available else
+            "CAO owns technical reconciliation. Identify the missing provider signal and process other reports.",
+            "Handle this exact notice after incorporating the evidence.",
+        ))
     if kind == "system" and payload.get("action") in {"worker_start_unconfirmed", "worker_start_diagnosed"}:
         return "\n".join((
             ("A Worker runtime diagnosis is available; CAO owns diagnosis and recovery."
@@ -1379,14 +1497,35 @@ def render_message_details(message: Mapping[str, Any]) -> str:
             "does not establish recovery or business completion.",
         ))
     if kind == "system" and payload.get("action") == "requester_escalation":
+        presentation = payload.get("notification_presentation")
+        if isinstance(presentation, Mapping) and presentation.get("notice_kind") == "reported_blocker":
+            return "\n".join((
+                "CAO recorded a hold on the Worker's report.",
+                f"Delivery message ID: {message.get('id', '')}",
+                f"Work item: {message.get('work_item_id', '')}",
+                "Read the recorded reason, recovery_plan and resume_condition in cao_get_work. "
+                "For an external response, keep its exact trigger and process other ready reports. "
+                "For a reported tool failure, carry out the authorized diagnosis or correction. "
+                "Communicate a new impact or decision once and handle this notice.",
+            ))
         if payload.get("disposition") == "wait_system":
+            denied_command = (
+                payload.get("origin") == "system_supervision_recovery"
+                and payload.get("reason_code") == "worker_command_outcome_unsettled"
+            )
             return "\n".join((
                 "A technical blocker remains under CAO recovery responsibility.",
                 f"Delivery message ID: {message.get('id', '')}",
                 f"Work item: {message.get('work_item_id', '')}",
                 f"Source boundary: {payload.get('source_boundary_id', '')}",
-                "Read cao_get_work.system_recovery and worker_purpose. If this exact notice "
-                "is current, report the unmet objective, cause, impact and recovery responsibility. "
+                *(("The requested follow-up on this boundary was stopped before dispatch. "
+                   "No Worker instruction was issued. Match last_unissued_followup to this disposition; "
+                   "assignment_delivery describes the original Assignment.",)
+                  if denied_command and not preserve_legacy_frame else ()),
+                "Read cao_get_work.system_recovery, worker_purpose and the current conversation. "
+                "If the hold is current, report any outstanding cause, impact on the objective, "
+                "recovery owner and resume condition once. "
+                "If already communicated, handle the notice without another requester message. "
                 "No requester action or approval for routine diagnosis or recovery is required. "
                 "Do not quote a historical recovery-permission question or invent one. "
                 "The Dispatcher watches exact admission blockers and performs bounded runtime "
@@ -1401,12 +1540,25 @@ def render_message_details(message: Mapping[str, Any]) -> str:
                 "report is not that execution. Do not bypass safety policy or replay unknown effects. "
                 "Preserve unknown Deliveries and effects; never replay them. Allocation for "
                 "distinct authorized scope remains CAO judgment and does not resolve old outcomes. "
-                "If already resolved, communicate only a meaningful new result. Acknowledge and "
+                "Communicate meaningful changes to the impact or recovery result. Acknowledge and "
                 "handle only this exact notice after incorporation. Handling is not recovery. "
                 "Do not poll, repeat unchanged notices or ask the requester to operate CAO.",
                 "If CAO has already verified an admissible route after a supervisor interruption, "
                 "use cao_reply on this exact Work without in_reply_to; it rechecks admission "
                 "and resumes the held decision atomically without needing requester input.",
+            ))
+        if payload.get("disposition") == "pause" and not preserve_legacy_frame:
+            return "\n".join((
+                "CAO paused one Work. Read cao_get_work.supervision_pause and worker_purpose.",
+                f"Delivery message ID: {message.get('id', '')}",
+                f"Work item: {message.get('work_item_id', '')}",
+                f"Source boundary: {payload.get('source_boundary_id', '')}",
+                "If this pause is current, communicate its reason and resume condition once. "
+                "Respect the scope of a requester-directed pause. When the purpose remains unmet, "
+                "use cao_instruct_worker_thread for a distinct task already within requester authority. "
+                "Check existing assignments first. Keep this Work paused until its own condition changes. "
+                "If progress needs a decision or input only the requester can provide, ask for that specific item. "
+                "Preserve unknown effects. Handle this notice after incorporating it.",
             ))
         return "\n".join(
             (
@@ -1414,17 +1566,20 @@ def render_message_details(message: Mapping[str, Any]) -> str:
                 f"Delivery message ID: {message.get('id', '')}",
                 f"Work item: {message.get('work_item_id', '')}",
                 f"Source boundary: {payload.get('source_boundary_id', '')}",
-                "Read cao_get_work and its worker_purpose. If this exact escalation is "
+                "Read cao_get_work and its worker_purpose. If the exact current request or pause "
+                "was already communicated with everything needed to act, acknowledge and handle "
+                "this notice without another requester message. Otherwise, if this escalation is "
                 "still current, tell the requester the unmet objective, the blocker, "
-                "what was tried, and the concrete advice or decision needed. This includes "
+                "what was tried, and the concrete advice or decision needed. Present it once, "
+                "in one visible message or input form. This includes "
                 "missing knowledge, an unknown solution, or system failure, not only "
                 "credentials and permissions. Do not silently stop, merely record a pause, "
                 "or report notification handling as completion. A requester-directed pause "
                 "needs a visible confirmation, not another permission request.",
                 "If newer requester guidance already resolved this escalation, report only "
                 "that new fact; do not ask the obsolete question again. Acknowledge and "
-                "handle this exact notification only after communicating the current "
-                "situation in this conversation. Handling the notification never resolves "
+                "handle this exact notification once the requester has the current "
+                "information. Handling the notification never resolves "
                 "the Work. Incorporate the requester's answer through the exact existing "
                 "reply or pause-resume contract; preserve every unknown-effect fence. "
                 "Do not poll for an answer or handle another notification's queued wake.",
@@ -1455,13 +1610,11 @@ def render_message_details(message: Mapping[str, Any]) -> str:
                 "the decision or handling a progress report. Read cao_get_work.supervision_memory. "
                 + MEMORY_GUIDANCE,
                 "If this message names a Boundary, acquire its generation-fenced reasoner "
-                "turn, judge the report against the Work acceptance, record the Review and its basis, "
-                "and accept with next_action in the same command: next sealed Work or exact existing successor, "
-                "verified purpose achievement, concrete wait or requester-directed pause. "
+                "turn and judge the report against the Work acceptance. "
                 "Return unmet outcomes or evidence gaps for the Worker to resolve. Do not "
                 "perform its research, implementation or tool operations, or turn ordinary "
-                "method choices into approval gates. Dispose the Boundary with the selected "
-                "action. Provider turn completion is not Work completion. "
+                "method choices into approval gates. Provider turn completion is not Work completion.",
+                _COMPLETION_BOUNDARY_ACCEPTANCE,
                 "Acknowledge this exact Delivery after incorporation and mark it handled "
                 "after the required supervision step commits. Each later notification has "
                 "its own queued wake.",
@@ -1485,7 +1638,7 @@ def render_message_details(message: Mapping[str, Any]) -> str:
             # not reinterpret an ordinary completion/question/blocker merely
             # because every supervisor report also carries a Boundary ID.
             recovery_action = "system_reconciliation"
-        boundary_lines = (
+        boundary_lines: tuple[str, ...] = (
             f"Delivery message ID: {message.get('id', '')}",
             f"Work item: {message.get('work_item_id', '')}",
             f"Attempt: {message.get('attempt_id', '')}",
@@ -1544,24 +1697,42 @@ def render_message_details(message: Mapping[str, Any]) -> str:
                 )
             )
         if recovery_action == "system_reconciliation":
+            next_decision = (
+                "Read the exact Work, acquire its generation-fenced reasoner turn, and record wait_system "
+                "while capacity evidence is unchanged. Use an independent model result in the same provider "
+                "scope or an authorized successful provider check to decide an inspect-first continuation. "
+                "Preserve any uncertain delivery and inspect the same Worker's saved state first."
+                if payload.get("reason") == "runtime_provider_rate_limited" else
+                "Read the exact Work, acquire a generation-fenced reasoner turn for this "
+                "Boundary, and use Continue/Correct for a safe inspect-first continuation on "
+                "the same logical Worker."
+            )
+            delivery_scope = (
+                "Treat current_attempt.assignment_delivery as the authoritative delivery safety record."
+                if preserve_legacy_frame else
+                "Match the command to its evidence in current_attempt. The assignment_delivery receipt "
+                "and its message_id cover the original Assignment only. last_unissued_followup identifies "
+                "the disposition stopped before dispatch. A Worker cannot report on that instruction. "
+                "Decide outstanding work using existing results and current admission. Use the Assignment receipt "
+                "when reporting the original input."
+            )
             return "\n".join(
                 (
                     "A system recovery Boundary requires CAO-owned reconciliation.",
                     *boundary_lines,
                     "Do not wait, sleep, or poll cao_start, the MCP catalog, or unchanged "
                     "runtime state, and do not emit periodic no-change updates.",
-                    "Read the exact Work, acquire a generation-fenced reasoner turn for this "
-                    "Boundary, and use Continue/Correct for a safe inspect-first continuation on "
-                    "the same logical Worker. The Control Plane rechecks exact-lane admission; "
+                    next_decision,
+                    "The Control Plane rechecks exact-lane admission; "
                     "an unsettled outcome returns wait_system without issuing a Worker command. "
                     "When the safe route is unavailable, record wait_system with the bounded "
                     "cause and verifiable resume condition. CAO retains responsibility and "
-                    "reports impact; never ask whether routine recovery may proceed. Only a "
+                    "reports impact through the separate impact notification; "
+                    "never ask whether routine recovery may proceed. Only a "
                     "concrete need for new authority, budget, business direction or private "
                     "information admits wait_user with requester_input_kind. Do not fail, "
                     "accept unfinished Work, replay unknown effects or bypass fences with another Worker. "
-                    "Treat current_attempt.assignment_delivery as the authoritative delivery "
-                    "safety record. Report its outcome, mcp_authority_boundary, "
+                    f"{delivery_scope} Report its outcome, mcp_authority_boundary, "
                     "heartbeat_observed, safe_to_redeliver, and safety_reason exactly; do not "
                     "infer their absence from a missing Worker report or native turn. "
                     "Acknowledge this recovery notification only after incorporating it, and "
@@ -1588,6 +1759,14 @@ def render_message_details(message: Mapping[str, Any]) -> str:
                 "A committed wait_system result means recovery remains pending, never successful continuation. "
                 "Do not repeat a non-retryable operation or leave a known blocker to lease expiry.",
             )
+        if kind == "completion_claim" or payload.get("boundary_kind") in ("completion", "worker_output"):
+            boundary_lines += (_COMPLETION_BOUNDARY_ACCEPTANCE,)
+        if kind == "blocker":
+            boundary_lines += (
+                "When only a third party's reply is pending, use pause and record which response "
+                "will resume the Work and how it will reach its owner. Use wait_system for a technical "
+                "failure that needs diagnosis or recovery. Let the next ready report proceed.",
+            )
         return "\n".join(
             (
                 "Supervisor boundary ready for disposition.",
@@ -1596,8 +1775,12 @@ def render_message_details(message: Mapping[str, Any]) -> str:
                 "Read the current work with cao_get_work, acquire a generation-fenced "
                 "reasoner turn, inspect evidence, and dispose this boundary exactly once. "
                 "Acknowledge this message only after incorporating it, then mark it handled "
-                "after the disposition commits. If missing knowledge, an unknown solution, or "
-                "system failure prevents continuation, escalate to the requester. This CAO turn owns only the "
+                "after the disposition commits. CAO owns technical recovery within existing authority. "
+                "If access appears lost after a Worker handoff, compare the new configuration "
+                "with the one used in the predecessor's last successful operation. Ask the Worker "
+                "to check that same authorized route without replaying the operation. Escalate a "
+                "remaining blocker when it needs advice, a decision or input only the requester can supply. "
+                "This CAO turn owns only the "
                 "Delivery message ID above. Do not drain, acknowledge, or handle later inbox "
                 "messages: the Control Plane serializes each durable Delivery into its own "
                 "queued wake. End this turn after the exact disposition and handling commit.",
@@ -1657,8 +1840,7 @@ def render_message_details(message: Mapping[str, Any]) -> str:
                 lines.extend(
                     (
                         f"Delivery message ID: {message.get('id', '')}",
-                        "After applying this instruction, acknowledge this Delivery and "
-                        "describe its result in your automatically delivered answer. If you "
+                        "After applying this instruction, acknowledge this Delivery. If you "
                         "also submit a structured cao_report, include its exact message ID in "
                         "incorporated_message_ids. Do not include an instruction that was "
                         "not incorporated.",
@@ -1699,6 +1881,14 @@ class RuntimeAdapter(ABC):
         raise NotImplementedError
 
 
+class _WorkerActivity(NamedTuple):
+    state: str
+    generation: int
+    heartbeat_sequence: int
+    report_sequence: int
+    work_canceled: bool
+
+
 class _ManagedWorkerActivityMonitor:
     """Observe only authenticated liveness fields for one managed Worker turn.
 
@@ -1717,6 +1907,7 @@ class _ManagedWorkerActivityMonitor:
         expected_generation: int,
         startup_timeout_seconds: float,
         inactivity_timeout_seconds: float,
+        stop_on_work_cancel: bool = True,
     ) -> None:
         self.db = db
         self.runtime_id = runtime_id
@@ -1724,6 +1915,7 @@ class _ManagedWorkerActivityMonitor:
         self.expected_generation = expected_generation
         self.startup_timeout_seconds = startup_timeout_seconds
         self.inactivity_timeout_seconds = inactivity_timeout_seconds
+        self.stop_on_work_cancel = stop_on_work_cancel
         self._cancelled = threading.Event()
         self._turn_activity_lock = threading.Lock()
         self._last_bound_turn_activity_at: float | None = None
@@ -1754,7 +1946,7 @@ class _ManagedWorkerActivityMonitor:
         age = max(0.0, monotonic() - observed_at)
         return loop_now + max(0.0, self.inactivity_timeout_seconds - age)
 
-    def _snapshot(self) -> tuple[str, int, int, int]:
+    def _snapshot(self) -> _WorkerActivity:
         row = self.db.fetchone(
             """
             SELECT enrollment.state, enrollment.generation,
@@ -1767,22 +1959,31 @@ class _ManagedWorkerActivityMonitor:
                              'progress', 'artifact', 'question', 'blocker',
                              'completion_claim'
                          )
-                   ), 0) AS report_sequence
+                   ), 0) AS report_sequence,
+                   (work.state IS 'canceled' AND source.state IS 'canceled') AS work_canceled
             FROM worker_enrollments AS enrollment
+            LEFT JOIN attempts AS source ON source.id = ?
+                AND source.runtime_session_id = enrollment.runtime_session_id
+            LEFT JOIN work_items AS work ON work.id = source.work_item_id
             WHERE enrollment.runtime_session_id = ?
             """,
-            (self.attempt_id or None, self.runtime_id),
+            (
+                self.attempt_id or None,
+                self.attempt_id if self.stop_on_work_cancel else None,
+                self.runtime_id,
+            ),
         )
         if row is None:
-            return ("missing", -1, -1, -1)
-        return (
+            return _WorkerActivity("missing", -1, -1, -1, False)
+        return _WorkerActivity(
             str(row["state"]),
             int(row["generation"]),
             int(row["heartbeat_sequence"]),
             int(row["report_sequence"]),
+            bool(row["work_canceled"]),
         )
 
-    def _authenticated(self, snapshot: tuple[str, int, int, int]) -> bool:
+    def _authenticated(self, snapshot: _WorkerActivity) -> bool:
         # A relaunch begins while the preceding credential generation may
         # still be durably ``ready``.  Treating that stale row as the new
         # process's handshake races ticket exchange: exchange moves the
@@ -1790,7 +1991,8 @@ class _ManagedWorkerActivityMonitor:
         # terminal regression.  The activity lease starts only after the
         # exact ticket generation has discovered tools and heartbeated.
         return (
-            snapshot[0] == "ready" and snapshot[1] == self.expected_generation and snapshot[2] >= 1
+            snapshot.state == "ready" and snapshot.generation == self.expected_generation
+            and snapshot.heartbeat_sequence >= 1
         )
 
     async def _wait_for_commit(self, generation: int, timeout: float) -> int:
@@ -1802,7 +2004,7 @@ class _ManagedWorkerActivityMonitor:
         )
 
     async def wait_for_failure(self) -> str:
-        """Return the fixed failure code for startup or true inactivity."""
+        """Return the exact reason this managed launch should end."""
 
         loop = asyncio.get_running_loop()
         generation = self.db.commit_generation()
@@ -1822,7 +2024,6 @@ class _ManagedWorkerActivityMonitor:
                 break
             generation = await self._wait_for_commit(generation, remaining)
             snapshot = self._snapshot()
-            generation = max(generation, self.db.commit_generation())
 
         activity = snapshot
         bound_turn_activity_at = self._bound_turn_activity_at()
@@ -1830,27 +2031,13 @@ class _ManagedWorkerActivityMonitor:
         while True:
             if self._cancelled.is_set():
                 raise asyncio.CancelledError
+            if activity.work_canceled:
+                return "work_canceled"
             remaining = inactivity_deadline - loop.time()
-            if remaining <= 0:
-                latest = self._snapshot()
-                if latest[0] != "ready" or latest[1] != self.expected_generation:
-                    return "runtime_dispatch_failed"
-                latest_bound_turn_activity_at = self._bound_turn_activity_at()
-                if latest == activity and latest_bound_turn_activity_at == bound_turn_activity_at:
-                    return "worker_inactive_timeout"
-                durable_activity_advanced = latest != activity
-                activity = latest
-                bound_turn_activity_at = latest_bound_turn_activity_at
-                inactivity_deadline = (
-                    loop.time() + self.inactivity_timeout_seconds
-                    if durable_activity_advanced or bound_turn_activity_at is None
-                    else self._bound_turn_activity_deadline(loop.time(), bound_turn_activity_at)
-                )
-                continue
-            generation = await self._wait_for_commit(generation, remaining)
+            if remaining > 0:
+                generation = await self._wait_for_commit(generation, remaining)
             latest = self._snapshot()
-            generation = max(generation, self.db.commit_generation())
-            if latest[0] != "ready" or latest[1] != self.expected_generation:
+            if latest.state != "ready" or latest.generation != self.expected_generation:
                 return "runtime_dispatch_failed"
             latest_bound_turn_activity_at = self._bound_turn_activity_at()
             if latest != activity or latest_bound_turn_activity_at != bound_turn_activity_at:
@@ -1862,6 +2049,8 @@ class _ManagedWorkerActivityMonitor:
                     if durable_activity_advanced or bound_turn_activity_at is None
                     else self._bound_turn_activity_deadline(loop.time(), bound_turn_activity_at)
                 )
+            elif remaining <= 0:
+                return "worker_inactive_timeout"
 
 
 async def _terminate_runtime_process(process: asyncio.subprocess.Process) -> None:
@@ -2071,16 +2260,8 @@ class ClaudeAdapter(RuntimeAdapter):
         prepared["_resolved_claude_command"] = _default_claude_command()
         return prepared
 
-    async def dispatch(
-        self,
-        runtime: Mapping[str, Any],
-        message: Mapping[str, Any],
-    ) -> RuntimeDispatchResult:
-        runtime = self.prepare_launch(runtime)
-        output_callback = _worker_output_callback(runtime)
-        metadata = runtime.get("metadata", {})
-        if not isinstance(metadata, Mapping):
-            metadata = {}
+    @staticmethod
+    def _command(runtime: Mapping[str, Any], metadata: Mapping[str, Any]) -> list[str]:
         command = (
             metadata.get("command")
             if "command" in metadata
@@ -2094,7 +2275,59 @@ class ClaudeAdapter(RuntimeAdapter):
             command = shlex.split(command)
         if not isinstance(command, Sequence) or isinstance(command, (str, bytes, bytearray)):
             raise RuntimeAdapterError("Claude runtime command must be an argument list")
-        argv = [str(value) for value in command]
+        return [str(value) for value in command]
+
+    async def probe_capacity(self, candidate: Mapping[str, Any]) -> RuntimeRecoveryObservation:
+        """Start a fresh tool-free request on the exact owner-local model. No Worker session is resumed."""
+        model = candidate["capacity_model"]
+        metadata = candidate["metadata"]
+        key = f"{candidate['capacity_scope']}:{candidate['capacity_refusal']}"
+        try:
+            argv = self._command(self.prepare_launch(candidate), metadata)
+            argv.extend(["--print", "--safe-mode", "--no-session-persistence", "--strict-mcp-config",
+                         "--tools", "", "--model", model, "--effort", "low", "--output-format", "stream-json",
+                         "--verbose", "--system-prompt", "Return only the requested marker.", "Reply only CAO_CAPACITY_OK."])
+            with tempfile.TemporaryDirectory() as directory:
+                process = await asyncio.create_subprocess_exec(
+                    *argv, cwd=directory, env=_safe_env(metadata), stdin=asyncio.subprocess.DEVNULL,
+                    stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, start_new_session=True,
+                )
+                code, stdout, _ = await _communicate_limited(process, stdin=None,
+                    timeout=self.settings.runtime_timeout_seconds, limit=self.settings.max_runtime_output_bytes)
+            frames = [json.loads(line) for line in stdout.splitlines() if line.strip()]
+            if frames and all(isinstance(frame, dict) for frame in frames):
+                results = [frame for frame in frames if frame.get("type") == "result"]
+                terminal = results[0] if len(results) == 1 else {}
+                session = terminal.get("session_id")
+                if terminal.get("type") == "result" and isinstance(session, str) and session:
+                    bound = [frame for frame in frames if frame.get("session_id") == session]
+                    usage = terminal.get("usage")
+                    if (code == 0 and terminal.get("subtype") == "success" and terminal.get("is_error") is False
+                            and terminal.get("api_error_status") in (None, 200)
+                            and terminal.get("result") == "CAO_CAPACITY_OK" and isinstance(usage, dict)
+                            and type(usage.get("output_tokens")) is int and usage["output_tokens"] > 0):
+                        return RuntimeRecoveryObservation.capacity(key, "runtime_provider_capacity_available")
+                    if (terminal.get("api_error_status") == 429 or any(
+                        f.get("type") == "assistant" and f.get("error") == "rate_limit" for f in bound
+                    )):
+                        reset = max((_claude_rejected_reset(f) for f in bound), default=0)
+                        return RuntimeRecoveryObservation.capacity(key, "runtime_provider_capacity_limited",
+                                                                   reset if reset > time() else 0)
+        except (OSError, RuntimeAdapterError, ValueError):
+            pass
+        return RuntimeRecoveryObservation.capacity(key, "runtime_provider_capacity_check_unavailable")
+
+    async def dispatch(
+        self,
+        runtime: Mapping[str, Any],
+        message: Mapping[str, Any],
+    ) -> RuntimeDispatchResult:
+        runtime = self.prepare_launch(runtime)
+        output_callback = _worker_output_callback(runtime)
+        metadata = runtime.get("metadata", {})
+        if not isinstance(metadata, Mapping):
+            metadata = {}
+        argv = self._command(runtime, metadata)
         argv.extend(["-p", "--output-format", "stream-json" if output_callback else "json"])
         if output_callback is not None:
             argv.extend(["--input-format", "stream-json", "--verbose", "--replay-user-messages"])
@@ -2105,7 +2338,7 @@ class ClaudeAdapter(RuntimeAdapter):
         model = effective_model if effective_model is not None else metadata.get("model")
         if model:
             argv.extend(["--model", str(model)])
-        if effective_effort is not None:
+        if effective_effort is not None and effective_effort != "default":
             # Claude's CLI exposes effort as a constrained named option.  The
             # provisioning profile validates the set before any process exists.
             argv.extend(["--effort", effective_effort])
@@ -2129,6 +2362,7 @@ class ClaudeAdapter(RuntimeAdapter):
         if isinstance(runtime.get("managed_worker_spec"), Mapping):
             from .publication_guard import claude_launch_policy
 
+            launch_env = worker_cli_environment(launch_env)
             publication_settings, launch_env = claude_launch_policy(
                 self.settings.worker_publication_forbidden_terms, launch_env
             )
@@ -2209,7 +2443,8 @@ class ClaudeAdapter(RuntimeAdapter):
             raise
         except Exception:
             if output_parser is not None:
-                output_parser.sink.finish("failed", complete=False)
+                with suppress(ConflictError):
+                    output_parser.sink.finish("failed", complete=False)
             raise
         if output_parser is not None:
             output_parser.sink.finish("failed", complete=False)
@@ -2220,7 +2455,10 @@ class ClaudeAdapter(RuntimeAdapter):
                 state=RuntimeState.READY if success else RuntimeState.FAILED,
                 output="",
                 error="" if success else output_parser.failure_code or "runtime_turn_failed",
-                metadata={"exit_code": code, "turn_status": output_parser.sink.status},
+                metadata={"exit_code": code, "turn_status": output_parser.sink.status,
+                          **({"provider_reset_at": output_parser.provider_reset_at}
+                             if not success and output_parser.failure_code == "runtime_provider_rate_limited"
+                             and output_parser.provider_reset_at else {})},
             )
         parsed = _json_load(stdout, {})
         session_id = ""
@@ -2311,6 +2549,12 @@ class _JsonRpcProcess:
         self.process.stdin.write((json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"))
         await self.process.stdin.drain()
 
+    async def _send_request(self, method: str, params: Mapping[str, Any]) -> int:
+        request_id = self.next_id
+        self.next_id += 1
+        await self.send({"id": request_id, "method": method, "params": dict(params)})
+        return request_id
+
     async def request(
         self,
         method: str,
@@ -2319,9 +2563,7 @@ class _JsonRpcProcess:
         timeout: float = 30.0,
         timeout_error: str | None = None,
     ) -> tuple[int, dict[str, Any]]:
-        request_id = self.next_id
-        self.next_id += 1
-        await self.send({"id": request_id, "method": method, "params": dict(params)})
+        request_id = await self._send_request(method, params)
         return request_id, await self.read_until_response(
             request_id, timeout=timeout, timeout_error=timeout_error
         )
@@ -2458,47 +2700,44 @@ class _JsonRpcProcess:
             else:
                 self.mcp_server_failure_reasons.pop(key, None)
 
+    @staticmethod
+    def _retained_mcp_status(response: Mapping[str, Any], name: str) -> tuple[str, str]:
+        if "error" in response:
+            return "unavailable", "unavailable"
+        result = response.get("result")
+        data = result.get("data") if isinstance(result, Mapping) else None
+        if not (isinstance(data, list) and len(data) == 1
+                and isinstance(data[0], Mapping) and data[0].get("name") == name):
+            return "invalid", "unavailable"
+        current = data[0]
+        status = current.get("runtimeStatus")
+        if not isinstance(status, str) or status not in {
+            "notStarted", "starting", "connected", "authenticationRequired", "failed", "cancelled", "disabled",
+        }:
+            status = "unavailable"
+        tools = current.get("tools")
+        usable = (
+            current.get("toolsError") is None and isinstance(tools, Mapping) and bool(tools)
+            and all(isinstance(tool, Mapping) and isinstance(tool.get("name"), str)
+                    and bool(tool["name"]) and isinstance(tool.get("inputSchema"), Mapping)
+                    for tool in tools.values())
+        )
+        return status, "available" if usable else "unavailable"
+
     async def wait_for_mcp_server_ready(
         self, name: str, timeout: float, *, thread_id: str, query_current_status: bool = False,
     ) -> str:
         deadline = asyncio.get_running_loop().time() + timeout
         probe_status = ""
         probe_catalog = ""
+        probe_id = None
         if query_current_status and self.mcp_server_states.get((thread_id, name)) not in {"ready", "failed"}:
-            # A transition notification is not a level-triggered snapshot.
-            # Reuse only this loaded thread's exact MCP connection, once, in
-            # the existing deadline. Never accept an app-scoped/cached catalog
-            # or a Control Plane heartbeat as native readiness.
-            try:
-                _, inventory = await self.request("mcpServerStatus/list", {
-                    "threadId": thread_id, "serverName": name,
-                    "detail": "toolsAndAuthOnly", "limit": 1,
-                }, timeout=min(3.0, max(0.0, deadline - asyncio.get_running_loop().time())),
-                    timeout_error="mcp_startup_timeout")
-            except RuntimeAdapterError:
-                probe_status, probe_catalog = "unavailable", "unavailable"
-            else:
-                data = inventory.get("data")
-                if (isinstance(data, list) and len(data) == 1 and isinstance(data[0], Mapping)
-                        and data[0].get("name") == name):
-                    current = data[0]
-                    selected = current.get("runtimeStatus")
-                    probe_status = (selected if isinstance(selected, str) and selected in {"notStarted", "starting", "connected",
-                        "authenticationRequired", "failed", "cancelled", "disabled"} else "unavailable")
-                    tools = current.get("tools")
-                    usable = (isinstance(tools, Mapping) and bool(tools)
-                        and all(isinstance(tool, Mapping) and isinstance(tool.get("name"), str)
-                            and bool(tool["name"]) and isinstance(tool.get("inputSchema"), Mapping)
-                            for tool in tools.values())
-                        and current.get("toolsError") is None)
-                    probe_catalog = "available" if usable else "unavailable"
-                    if (probe_status == "connected" and usable
-                            and self.mcp_server_states.get((thread_id, name)) != "failed"
-                            and asyncio.get_running_loop().time() < deadline):
-                        return ("notification" if self.mcp_server_states.get((thread_id, name)) == "ready"
-                                else "thread_status")
-                else:
-                    probe_status, probe_catalog = "invalid", "unavailable"
+            # Status replies and transitions share this stream and the same startup deadline.
+            probe_id = await self._send_request("mcpServerStatus/list", {
+                "threadId": thread_id, "serverName": name,
+                "detail": "toolsAndAuthOnly", "limit": 1,
+            })
+            probe_status, probe_catalog = "unavailable", "unavailable"
         while True:
             # App-server may emit app-scoped and thread-scoped startup events
             # for the same configured name.  A stale app-scoped cancellation
@@ -2514,13 +2753,19 @@ class _JsonRpcProcess:
             if remaining <= 0:
                 raise McpStartupError("mcp_startup_timeout", status=state,
                     probe_status=probe_status, probe_catalog=probe_catalog)
+            if probe_status == "connected" and probe_catalog == "available":
+                return "thread_status"
             try:
                 value = await self.read_line(remaining)
             except TimeoutError as error:
                 raise McpStartupError("mcp_startup_timeout", status=state,
                     probe_status=probe_status, probe_catalog=probe_catalog) from error
-            self._observe_notification(value)
-            await self._handle_server_request(value)
+            if probe_id is not None and "method" not in value and value.get("id") == probe_id:
+                probe_status, probe_catalog = self._retained_mcp_status(value, name)
+                probe_id = None
+            else:
+                self._observe_notification(value)
+                await self._handle_server_request(value)
 
     async def _handle_server_request(self, value: Mapping[str, Any]) -> bool:
         """Resolve every app-server initiated request or fail it closed.
@@ -3090,6 +3335,30 @@ async def read_cao_project_identity(settings: Settings, native_thread_id: str) -
         await rpc.close()
 
 
+async def _codex_worker_defaults(
+    rpc: _JsonRpcProcess, model: str, effort: str, remaining: Callable[[], float],
+) -> tuple[str, str | None]:
+    """Translate the requested Default using this runner's authenticated model catalog."""
+    cursor = None
+    while True:
+        _, page = await rpc.request(
+            "model/list", {"limit": 100, "cursor": cursor, "includeHidden": model != "default"}, timeout=remaining(),
+            timeout_error="mcp_startup_timeout",
+        )
+        for row in page["data"]:
+            matches = row.get("isDefault") if model == "default" else model in (row.get("model"), row.get("id"))
+            if matches:
+                return (row["model"] if model == "default" else model,
+                        row["defaultReasoningEffort"] if effort == "default" else effort)
+        cursor = page.get("nextCursor")
+        if not cursor:
+            break
+    if model == "default":
+        raise RuntimeAdapterError("Codex did not advertise a default model")
+    # An explicit new model or alias remains the provider's to resolve.
+    return model, None
+
+
 class CodexAppServerAdapter(RuntimeAdapter):
     name = "codex-app-server"
 
@@ -3146,20 +3415,6 @@ class CodexAppServerAdapter(RuntimeAdapter):
                 probe_stage = "queue_read"
                 queued = await self._pending_worker_inputs(rpc, native_id, remaining)
                 evidence["queue"] = [(item.get("id"), item.get("clientUserMessageId")) for item in queued]
-                probe_stage = "turns_read"
-                _, history = await rpc.request("thread/turns/list", {
-                    "threadId": native_id, "limit": 1, "sortDirection": "desc", "itemsView": "summary",
-                }, timeout=remaining())
-                turns = history.get("data")
-                if not isinstance(turns, list) or any(not isinstance(turn, Mapping) for turn in turns):
-                    raise RuntimeAdapterError("runtime_recovery_probe_unavailable")
-                evidence["turns"] = [{k: turn.get(k) for k in ("id", "status", "startedAt", "completedAt")}
-                                     for turn in turns]
-                if queued:
-                    state, code = "blocked", "runtime_thread_queue_blocked"
-                elif turns and (turns[0].get("status") not in {"completed", "failed", "interrupted"}
-                                or type(turns[0].get("completedAt")) is not int):
-                    state, code = "blocked", "runtime_thread_source_unsettled"
                 message_id = runtime.get("diagnostic_message_id")
                 if isinstance(message_id, str) and message_id:
                     probe_stage = "input_correlation"
@@ -3177,6 +3432,22 @@ class CodexAppServerAdapter(RuntimeAdapter):
                     state = "ready" if (input_state == "terminal" or (
                         input_state == "not_submitted" and not other_pending_input
                     )) else "blocked"
+                else:
+                    # Only a thread-wide diagnosis depends on its latest turn.
+                    probe_stage = "turns_read"
+                    _, history = await rpc.request("thread/turns/list", {
+                        "threadId": native_id, "limit": 1, "sortDirection": "desc", "itemsView": "summary",
+                    }, timeout=remaining())
+                    turns = history.get("data")
+                    if not isinstance(turns, list) or any(not isinstance(turn, Mapping) for turn in turns):
+                        raise RuntimeAdapterError("runtime_recovery_probe_unavailable")
+                    evidence["turns"] = [{k: turn.get(k) for k in ("id", "status", "startedAt", "completedAt")}
+                                         for turn in turns]
+                    if queued:
+                        state, code = "blocked", "runtime_thread_queue_blocked"
+                    elif turns and (turns[0].get("status") not in {"completed", "failed", "interrupted"}
+                                    or type(turns[0].get("completedAt")) is not int):
+                        state, code = "blocked", "runtime_thread_source_unsettled"
         except CodexRpcError as error:
             if error.failure_code in {"runtime_thread_not_found", "runtime_thread_not_loaded", "runtime_thread_archived"}:
                 state, code = "blocked", error.failure_code
@@ -3728,7 +3999,7 @@ class CodexAppServerAdapter(RuntimeAdapter):
                 raise RuntimeAdapterError("Codex app-server command must be an argument list")
             argv = [str(value) for value in command]
         effective_model, effective_effort = _managed_worker_effective_launch(runtime)
-        if effective_effort is not None:
+        if effective_effort not in (None, "default"):
             argv.extend(["-c", f"model_reasoning_effort={json.dumps(effective_effort)}"])
         enrollment_config = _enrollment_mcp_config(runtime)
         cao_attachment_config = None if desktop_cao_wake else _cao_attachment_mcp_config(runtime)
@@ -3749,8 +4020,6 @@ class CodexAppServerAdapter(RuntimeAdapter):
             if managed_mcp_config is not None
             else None
         )
-        if thread_mcp_config is not None and effective_effort is not None:
-            thread_mcp_config["model_reasoning_effort"] = effective_effort
         process: asyncio.subprocess.Process | None = None
         verified_worker_cwd: str | None = None
         desktop_socket: _JsonRpcDesktopSocket | None = None
@@ -3771,11 +4040,14 @@ class CodexAppServerAdapter(RuntimeAdapter):
             verified_worker_cwd = (str(workspace_lease.private_workspace)
                                    if workspace_lease.private_workspace else workspace_lease.cwd)
             try:
+                environment = _safe_env(metadata)
+                if effective_model is not None:
+                    environment = worker_cli_environment(environment)
                 process = await asyncio.create_subprocess_exec(
                     *workspace_lease.command(argv),
                     cwd=workspace_lease.cwd,
                     pass_fds=workspace_lease.pass_fds,
-                    env=_safe_env(metadata),
+                    env=environment,
                     stdin=asyncio.subprocess.PIPE,
                     stdout=asyncio.subprocess.PIPE,
                     # Provider stderr is not a protocol stream. An unread pipe
@@ -3910,6 +4182,12 @@ class CodexAppServerAdapter(RuntimeAdapter):
                     if await rpc._handle_server_request(value):
                         continue
                     rpc._observe_notification(value)
+            if effective_model and effective_effort and "default" in (effective_model, effective_effort):
+                effective_model, effective_effort = await _codex_worker_defaults(
+                    rpc, effective_model, effective_effort, startup_remaining,
+                )
+            if thread_mcp_config is not None and effective_effort is not None:
+                thread_mcp_config["model_reasoning_effort"] = effective_effort
             dispatch_phase = "thread_binding"
             if native_thread_id:
                 if dispatch_observer is not None and await self._pending_worker_inputs(
@@ -3998,9 +4276,20 @@ class CodexAppServerAdapter(RuntimeAdapter):
                     mcp_readiness_source = await rpc.wait_for_mcp_server_ready(
                         managed_mcp_server_name, startup_remaining(), thread_id=native_thread_id,
                     )
+            input_text = render_message(message)
+            if activity_monitor is not None and message.get("kind") in {"assignment", "instruction"}:
+                ceiling = self.settings.managed_worker_hard_timeout_seconds
+                limit = "none" if ceiling is None else f"{ceiling:g} seconds"
+                input_text += (
+                    f"\nCAO runner wall-clock limit for this turn: {limit}. "
+                    "A tool yielding control or reaching its read timeout can leave the operation running. "
+                    "For an authorized long-running operation, retain its handle and wait on that same "
+                    "operation in this turn. Use bounded blocking waits and save checkpoints as progress. "
+                    "Report a time limit as a blocker only when the actual limit prevents the next step."
+                )
             turn_params: dict[str, Any] = {
                 "threadId": native_thread_id,
-                "input": [{"type": "text", "text": render_message(message)}],
+                "input": [{"type": "text", "text": input_text}],
             }
             if cao_attachment_config is None and (effective_model or metadata.get("model")):
                 turn_params["model"] = effective_model or metadata["model"]
@@ -4230,7 +4519,8 @@ class CodexAppServerAdapter(RuntimeAdapter):
             raise
         except Exception as error:
             if output_sink is not None:
-                output_sink.finish("failed", complete=False, bind_native_thread=delivery_submitted)
+                with suppress(ConflictError):
+                    output_sink.finish("failed", complete=False, bind_native_thread=delivery_submitted)
             if desktop_cao_wake and not delivery_submitted:
                 # Transport/initialize failures and an authoritative unsupported
                 # queue rejection are proven before input acceptance. A lost or
@@ -4508,9 +4798,32 @@ class Dispatcher:
         self, candidates: list[dict[str, Any]] | None = None, *,
         purpose_candidates: list[dict[str, Any]] | None = None,
     ) -> None:
-        for candidate in pending_runtime_recovery_holds(self.service) if candidates is None else candidates:
+        candidates = pending_runtime_recovery_holds(self.service, limit=-1) if candidates is None else candidates
+        def capacity_key(item: dict[str, Any]) -> tuple[str, int, str]:
+            # The durable scope identifies the owner-local model. Keep custom launch/auth overrides isolated.
+            route = {k: item["metadata"].get(k) for k in ("command", "environment")}
+            return item["capacity_scope"], item["capacity_refusal"], json.dumps(route, sort_keys=True)
+
+        capacity_results: dict[tuple[str, int, str], RuntimeRecoveryObservation] = {}
+        capacity_resets: dict[tuple[str, int, str], int] = {}
+        for item in candidates:
+            if item.get("capacity_scope"):
+                key = capacity_key(item)
+                capacity_resets[key] = max(capacity_resets.get(key, 0), item.get("capacity_due", 0))
+        for candidate in candidates:
             adapter = self.registry.get(str(candidate["adapter"]))
-            if isinstance(adapter, CodexAppServerAdapter):
+            if isinstance(adapter, ClaudeAdapter) and (scope := candidate.get("capacity_scope")):
+                key = capacity_key(candidate)
+                if key not in capacity_results:
+                    reset = capacity_resets[key]
+                    if reset > time():
+                        capacity_results[key] = RuntimeRecoveryObservation.capacity(
+                            f"{scope}:{candidate['capacity_refusal']}", "runtime_provider_capacity_limited", reset,
+                        )
+                    else:
+                        capacity_results[key] = await adapter.probe_capacity(candidate)
+                observation = capacity_results[key]
+            elif isinstance(adapter, CodexAppServerAdapter):
                 observation = await adapter.probe_worker_recovery(
                     candidate, release_id=self._runtime_recovery_release_id,
                 )
@@ -4678,6 +4991,9 @@ class Dispatcher:
                 UNION ALL SELECT strftime('%Y-%m-%dT%H:%M:%SZ', lease_expires_at, '+1 second') FROM runtime_sessions WHERE state NOT IN ('stopped','failed','missing')
                 UNION ALL SELECT strftime('%Y-%m-%dT%H:%M:%SZ', lease_expires_at, '+1 second') FROM cao_attachment_connections WHERE state='active'
                 UNION ALL SELECT strftime('%Y-%m-%dT%H:%M:%SZ', lease_expires_at, '+1 second') FROM reasoner_turns WHERE state='leased'
+                UNION ALL SELECT strftime('%Y-%m-%dT%H:%M:%SZ', json_extract(data_json,'$.retry_at'), 'unixepoch')
+                  FROM events WHERE actor_id='' AND event_type='system_recovery.observed'
+                    AND json_extract(data_json,'$.retry_at')>0
                 UNION ALL SELECT json_extract(data_json,'$.resume_at') FROM events
                   WHERE event_type='worker.purpose_next_action_recorded' AND json_extract(data_json,'$.state')='waiting'
                 UNION ALL SELECT strftime('%Y-%m-%dT%H:%M:%SZ', updated_at, '+' || ? || ' seconds')
@@ -5866,6 +6182,7 @@ class Dispatcher:
                 expected_generation=ticket_generation,
                 startup_timeout_seconds=self.settings.runtime_mcp_startup_timeout_seconds,
                 inactivity_timeout_seconds=self.settings.worker_inactivity_timeout_seconds,
+                stop_on_work_cancel=message.get("kind") in {"assignment", "instruction", "user_input"},
             )
             runtime = dict(runtime)
             runtime["_managed_worker_activity_monitor"] = activity_monitor
@@ -6451,6 +6768,7 @@ class Dispatcher:
                     str(runtime["id"]),
                     delivery=delivery,
                     owner_token=self.owner_token,
+                    provider_reset_at=result.metadata.get("provider_reset_at", 0),
                 )
                 return
             self._mark_delivery_unknown(

@@ -22,8 +22,8 @@ from .errors import (
     NotFoundError,
     ValidationError,
 )
-from .models import MessageKind, PurposeNextActionInput
-from .worker_purpose import work_purpose_tx, worker_purpose_tx
+from .models import MessageKind, PrincipalRole, PurposeNextActionInput
+from .worker_purpose import confirm_worker_purpose_tx, work_purpose_tx, worker_purpose_tx
 
 if TYPE_CHECKING:
     from .service import ControlPlane
@@ -33,6 +33,24 @@ _DECIDED = "worker.purpose_next_action_recorded"
 _RECOVERY = "cao.purpose_continuation_recovery_attempted"
 _RECOVERY_WAIT = "cao.purpose_continuation_recovery_waiting"
 _RECOVERY_OBSERVED = "cao.purpose_continuation_source_observed"
+_SUPERVISION_HANDOFF = "cao.supervision_handed_over"
+
+
+def predecessor_attachments_tx(
+    connection: sqlite3.Connection, supervisor_id: str, attachment_id: str,
+) -> set[str]:
+    """Only full owner-confirmed handoffs join a successor to previous CAO attachments."""
+    rows = connection.execute(
+        """WITH RECURSIVE predecessors(id) AS (
+               VALUES (?)
+               UNION
+               SELECT h.aggregate_id FROM events h JOIN predecessors p
+                 ON json_extract(h.data_json,'$.to_attachment_id') = p.id
+               WHERE h.actor_id=? AND h.event_type=? AND h.aggregate_type='cao_session_attachment'
+           ) SELECT id FROM predecessors WHERE id<>?""",
+        (attachment_id, supervisor_id, _SUPERVISION_HANDOFF, attachment_id),
+    )
+    return {str(row[0]) for row in rows}
 
 
 def recovery_condition_tx(
@@ -208,7 +226,8 @@ def require_assignable_tx(connection: sqlite3.Connection, thread_id: str) -> Non
         pause = _latest_purpose_state_tx(connection, thread_id, int(purpose["version"]))
         if pause is not None and json.loads(pause["data_json"])["kind"] == "pause":
             raise ConflictError(
-                "The requester explicitly paused this purpose; record requester-directed resumption first",
+                "The requester explicitly paused this purpose; record requester-directed resumption first. "
+                "When its authorized condition is met, use the resume_decision on cao_list_managed_workers.",
                 reason_code="worker_purpose_paused",
             )
         if pause is not None and json.loads(pause["data_json"])["kind"] == "achieved":
@@ -229,13 +248,12 @@ def get_tx(connection: sqlite3.Connection, continuation_id: str) -> dict[str, An
     value: dict[str, Any] = json.loads(row["data_json"])
     value.update(id=continuation_id, generation=1, state="pending", created_at=row["created_at"])
     decision = connection.execute(
-        "SELECT data_json, sequence FROM events WHERE aggregate_type = 'purpose_continuation' "
+        "SELECT data_json FROM events WHERE aggregate_type = 'purpose_continuation' "
         "AND aggregate_id = ? AND event_type = ? ORDER BY sequence DESC LIMIT 1",
         (continuation_id, _DECIDED),
     ).fetchone()
     if decision is not None:
         value.update(json.loads(decision["data_json"]))
-        value["_decision_sequence"] = int(decision["sequence"])
     if value["state"] in {"assigned", "achieved"}:
         return value
     try:
@@ -327,7 +345,9 @@ def for_work_tx(connection: sqlite3.Connection, work_id: str) -> list[dict[str, 
     return [public_view(get_tx(connection, str(row["aggregate_id"]))) for row in rows]
 
 
-def worker_summary_tx(connection: sqlite3.Connection, thread_id: str) -> dict[str, Any]:
+def worker_summary_tx(
+    connection: sqlite3.Connection, thread_id: str, *, decision_owners: set[str] | None = None,
+) -> dict[str, Any]:
     try:
         purpose = worker_purpose_tx(connection, thread_id)
     except ConflictError:
@@ -351,7 +371,7 @@ def worker_summary_tx(connection: sqlite3.Connection, thread_id: str) -> dict[st
     for state in ("invalid", "paused", "pending", "user_needed", "waiting"):
         matching = [value for value in values if value["state"] == state]
         if matching:
-            return {
+            summary: dict[str, Any] = {
                 "state": state,
                 "count": len(matching),
                 "resume_at": min(
@@ -359,6 +379,15 @@ def worker_summary_tx(connection: sqlite3.Connection, thread_id: str) -> dict[st
                     default=None,
                 ),
             }
+            if state == "paused" and decision_owners and final is not None:
+                pause = next((v for v in matching if v["id"] == final["aggregate_id"]), None)
+                if pause and pause["attachment_id"] in decision_owners:
+                    summary["resume_decision"] = {
+                        "continuation_id": pause["id"], "expected_generation": pause["generation"],
+                        "expected_purpose_version": pause["purpose_version"],
+                        "resume_condition": pause.get("resume_condition", ""), "reason": pause["reason"],
+                    }
+            return summary
     return {"state": values[0]["state"] if values else "none", "count": 0, "resume_at": None}
 
 
@@ -560,15 +589,25 @@ def prepare_tx(
     connection: sqlite3.Connection,
     actor: dict[str, Any],
     request: PurposeNextActionInput,
+    *, inherited_pause: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    value = require_current_tx(
-        service,
-        connection,
-        actor,
-        request.continuation_id,
-        request.expected_generation,
-        request.expected_purpose_version,
-    )
+    if inherited_pause is None:
+        value = require_current_tx(
+            service, connection, actor, request.continuation_id, request.expected_generation,
+            request.expected_purpose_version,
+        )
+    else:
+        value = inherited_pause
+        confirm_worker_purpose_tx(connection, value["worker_thread_id"], request.expected_purpose_version)
+        pause = _latest_purpose_state_tx(connection, value["worker_thread_id"], value["purpose_version"])
+        if (
+            request.kind != "resume" or value["state"] != "paused" or value["generation"] != request.expected_generation
+            or pause is None or pause["aggregate_id"] != value["id"]
+            or not connection.execute("SELECT 1 FROM managed_worker_threads WHERE id=? AND state='active'",
+                                      (value["worker_thread_id"],)).fetchone()
+        ):
+            raise ConflictError("Read the current purpose pause before resuming",
+                                reason_code="purpose_continuation_state_conflict")
     if value["state"] == "paused" and request.kind != "resume":
         raise ConflictError(
             "The purpose requires requester-directed resumption",
@@ -704,35 +743,12 @@ def resolve_tx(
     return apply_tx(service, connection, actor, value, data)
 
 
-def _ended_successor_tx(
-    connection: sqlite3.Connection, value: dict[str, Any]
-) -> sqlite3.Row | None:
-    if value["state"] != "assigned" or not value.get("next_work_item_id"):
-        return None
+def _purpose_allows_reconsideration(connection: sqlite3.Connection, value: dict[str, Any]) -> bool:
     purpose = worker_purpose_tx(connection, value["worker_thread_id"])
     if purpose is None or purpose["version"] != value["purpose_version"]:
-        return None
-    final = _latest_purpose_state_tx(
-        connection, value["worker_thread_id"], value["purpose_version"]
-    )
-    if final is not None and json.loads(final["data_json"])["kind"] in {"pause", "achieved"}:
-        return None
-    attachment = connection.execute(
-        "SELECT state FROM cao_session_attachments WHERE id=?", (value["attachment_id"],)
-    ).fetchone()
-    if attachment is None or attachment["state"] != "active":
-        return None
-    # An accepted successor already owns its own next decision. Only a successor
-    # that ended before that handoff returns responsibility to the predecessor.
-    row: sqlite3.Row | None = connection.execute(
-        "SELECT work.id,work.state FROM work_items AS work WHERE work.id=? "
-        "AND work.state IN ('canceled','failed') AND NOT EXISTS ("
-        "SELECT 1 FROM events WHERE aggregate_type='purpose_continuation' AND event_type=? "
-        "AND json_extract(data_json,'$.source_work_item_id')=work.id "
-        "AND sequence>? AND causation_id=json_extract(data_json,'$.source_review_id'))",
-        (value["next_work_item_id"], _REQUIRED, value["_decision_sequence"]),
-    ).fetchone()
-    return row
+        return False
+    final = _latest_purpose_state_tx(connection, value["worker_thread_id"], value["purpose_version"])
+    return final is None or json.loads(final["data_json"])["kind"] not in {"pause", "achieved"}
 
 
 def recover_missing_checkpoints_tx(service: ControlPlane, connection: sqlite3.Connection) -> int:
@@ -743,13 +759,20 @@ def recover_missing_checkpoints_tx(service: ControlPlane, connection: sqlite3.Co
     none exists, its latest accepted checkpoint needs an explicit next decision.
     """
     rows = connection.execute("""
+        WITH known AS (
+            SELECT DISTINCT json_extract(data_json,'$.source_work_item_id') AS work_id,
+                json_extract(data_json,'$.source_review_id') AS review_id,
+                json_extract(data_json,'$.purpose_version') AS version
+            FROM events WHERE event_type=?
+        )
         SELECT work.*, review.id AS source_review_id FROM work_items AS work
         JOIN cao_session_attachments AS attachment ON attachment.id=work.supervisor_attachment_id
         JOIN reviews AS review ON review.work_item_id=work.id AND review.verdict='ok'
         JOIN worker_purpose_revisions AS purpose ON purpose.worker_thread_id=work.managed_worker_thread_id
           AND purpose.version=(SELECT MAX(current.version) FROM worker_purpose_revisions AS current
                                WHERE current.worker_thread_id=work.managed_worker_thread_id)
-        WHERE work.managed_worker_thread_id IS NOT NULL AND attachment.state='active'
+        LEFT JOIN known ON known.work_id=work.id AND known.review_id=review.id AND known.version=purpose.version
+        WHERE known.work_id IS NULL AND work.managed_worker_thread_id IS NOT NULL AND attachment.state='active'
           AND work.state IN ('waiting_user','completed')
           AND (purpose.supervisor_attachment_id=work.supervisor_attachment_id OR EXISTS (
               SELECT 1 FROM work_purpose_bindings AS binding
@@ -767,7 +790,7 @@ def recover_missing_checkpoints_tx(service: ControlPlane, connection: sqlite3.Co
                 AND newer.supervisor_attachment_id=work.supervisor_attachment_id
                 AND newer.state IN ('waiting_user','completed') AND newer.rowid>work.rowid)
         ORDER BY work.rowid
-    """).fetchall()
+    """, (_REQUIRED,)).fetchall()
     restored = 0
     for work in rows:
         connection.execute("SAVEPOINT missing_purpose_checkpoint")
@@ -777,19 +800,10 @@ def recover_missing_checkpoints_tx(service: ControlPlane, connection: sqlite3.Co
             if purpose is not None:
                 final = _latest_purpose_state_tx(connection, thread, int(purpose["version"]))
                 stopped = final is not None and json.loads(final["data_json"])["kind"] in {"pause", "achieved"}
-                pending = pending_for_worker_tx(connection, thread, str(work["supervisor_attachment_id"]))
-                if not stopped and not pending:
+                if not stopped and not pending_for_worker_tx(connection, thread, str(work["supervisor_attachment_id"])):
                     cause = f"retained-checkpoint:{thread}:{purpose['version']}:{work['id']}"
-                    exists = connection.execute(
-                        "SELECT 1 FROM events WHERE event_type=? "
-                        "AND json_extract(data_json,'$.source_work_item_id')=? "
-                        "AND json_extract(data_json,'$.source_review_id')=? "
-                        "AND json_extract(data_json,'$.purpose_version')=?",
-                        (_REQUIRED, work["id"], work["source_review_id"], purpose["version"]),
-                    ).fetchone()
-                    if exists is None:
-                        require_tx(service, connection, work, review_id=work["source_review_id"], cause_id=cause)
-                        restored += 1
+                    require_tx(service, connection, work, review_id=work["source_review_id"], cause_id=cause)
+                    restored += 1
         except (ConflictError, ValueError, TypeError, KeyError):
             connection.execute("ROLLBACK TO missing_purpose_checkpoint")
         finally:
@@ -797,24 +811,232 @@ def recover_missing_checkpoints_tx(service: ControlPlane, connection: sqlite3.Co
     return restored
 
 
-def reconcile_tx(service: ControlPlane, connection: sqlite3.Connection, *, limit: int) -> int:
-    rows = connection.execute(
-        "SELECT required.aggregate_id FROM events AS required "
-        "WHERE required.event_type = ? AND required.aggregate_type = 'purpose_continuation' "
-        "AND COALESCE((SELECT json_extract(decision.data_json, '$.state') FROM events AS decision "
-        "WHERE decision.aggregate_type = required.aggregate_type AND decision.aggregate_id = required.aggregate_id "
-        "AND decision.event_type = ? ORDER BY decision.sequence DESC LIMIT 1), 'pending') "
-        "IN ('pending', 'waiting', 'paused', 'assigned') ORDER BY required.sequence",
-        (_REQUIRED, _DECIDED),
+_OBSERVATION_HANDOFF = "cao.timed_observation_handed_over"
+
+
+def _current_observation_tx(
+    connection: sqlite3.Connection, continuation_id: str,
+) -> tuple[sqlite3.Row, dict[str, Any], bool] | None:
+    decisions = connection.execute(
+        "SELECT id, actor_id, data_json FROM events WHERE aggregate_type='purpose_continuation' "
+        "AND aggregate_id=? AND event_type=? ORDER BY sequence DESC LIMIT 2",
+        (continuation_id, _DECIDED),
     ).fetchall()
+    if not decisions:
+        return None
+    latest = json.loads(decisions[0]["data_json"])
+    # Older schedulers recorded the due transition without a kind.
+    expired = not decisions[0]["actor_id"] and latest["state"] == "pending" and latest.get("kind") in {
+        None, "observation_due"
+    }
+    if expired and len(decisions) < 2:
+        return None
+    wait = decisions[1] if expired else decisions[0]
+    data = json.loads(wait["data_json"])
+    if data.get("kind") != "wait_until" or data["state"] != "waiting":
+        return None
+    worker = connection.execute(
+        "SELECT state FROM managed_worker_threads WHERE id=?", (data["worker_thread_id"],)
+    ).fetchone()
+    if not worker or worker["state"] != "active":
+        return None
+    try:
+        if not _purpose_allows_reconsideration(connection, data):
+            return None
+    except ConflictError:
+        # An invalid Worker purpose cannot authorize a wake for that observation.
+        return None
+    return wait, data, expired
+
+
+def _observation_receipt_tx(connection: sqlite3.Connection, route: sqlite3.Row) -> sqlite3.Row | None:
+    # A pruned Message still has its later message.created proof. Absence of its
+    # Delivery is not permission to repeat an input that may have been seen.
+    receipt: sqlite3.Row | None = connection.execute(
+        "SELECT d.state, d.attempts, d.last_error, d.delivered_at, d.handled_at "
+        "FROM events e LEFT JOIN message_deliveries d ON d.message_id=e.aggregate_id "
+        "WHERE e.actor_id=? AND e.event_type='message.created' AND e.sequence>? AND e.causation_id=? LIMIT 1",
+        (route["actor_id"], route["sequence"], route["id"]),
+    ).fetchone()
+    return receipt
+
+
+def handoff_observations(
+    service: ControlPlane, actor: dict[str, Any], predecessor: str, successor: str,
+    *, continuation_id: str | None = None,
+) -> dict[str, list[str]]:
+    """Record the named successor and transfer due observations without moving source Work."""
+    service._require_role(actor, PrincipalRole.CAO)
+    if any(actor.get(field) for field in (
+        "_cao_conversation_credential_id", "_cao_runtime_credential_id", "_cao_attachment_bootstrap_credential_id"
+    )):
+        raise AuthorizationError("Observation handoff requires owner-local authority")
+    result: dict[str, list[str]] = {
+        "transferred": [], "already_transferred": [], "already_handled": [], "needs_reconciliation": [],
+    }
+    with service.db.transaction() as connection:
+        pair = connection.execute(
+            "SELECT src.state AS prior_state, dst.state AS next_state FROM cao_session_attachments src "
+            "JOIN cao_session_attachments dst ON dst.principal_id=src.principal_id "
+            "AND dst.project_scope_digest=src.project_scope_digest AND src.project_scope_digest<>'' "
+            "WHERE src.id=? AND dst.id=? AND src.principal_id=? AND src.id<>dst.id",
+            (predecessor, successor, actor["id"]),
+        ).fetchone()
+        if pair is None:
+            raise AuthorizationError("Observation handoff requires two exact owner attachments in one project")
+        closed = connection.execute(
+            "SELECT 1 FROM events WHERE aggregate_type='cao_session_attachment' AND aggregate_id=? "
+            "AND event_type='cao.conversation_closed'", (predecessor,),
+        ).fetchone()
+        if not closed or pair["prior_state"] != "revoked" or pair["next_state"] != "active":
+            raise ConflictError("Observation handoff requires a formally closed predecessor and an active successor")
+        if continuation_id is None:
+            previous = connection.execute(
+                "SELECT json_extract(data_json,'$.to_attachment_id') FROM events "
+                "WHERE aggregate_type='cao_session_attachment' AND aggregate_id=? AND event_type=? LIMIT 1",
+                (predecessor, _SUPERVISION_HANDOFF),
+            ).fetchone()
+            if previous is None:
+                service._event(connection, _SUPERVISION_HANDOFF, "cao_session_attachment", predecessor,
+                               actor["id"], {"to_attachment_id": successor})
+            elif previous[0] != successor:
+                raise ConflictError("This formally closed conversation already has a named successor")
+        candidates = connection.execute(
+            "SELECT r.aggregate_id, r.data_json FROM events r WHERE r.aggregate_type='purpose_continuation' "
+            "AND r.event_type=? AND (? IS NULL OR r.aggregate_id=?) AND (json_extract(r.data_json,'$.attachment_id')=? "
+            "OR r.aggregate_id IN (SELECT h.aggregate_id FROM events h WHERE h.aggregate_type='purpose_observation' "
+            "AND h.event_type=? AND json_extract(h.data_json,'$.to_attachment_id')=?)) ORDER BY r.sequence",
+            (_REQUIRED, continuation_id, continuation_id, predecessor, _OBSERVATION_HANDOFF, predecessor),
+        )
+        for source in candidates:
+            cid = str(source["aggregate_id"])
+            observation = _current_observation_tx(connection, cid)
+            if observation is None:
+                continue
+            wait, data, expired = observation
+            original = json.loads(source["data_json"])
+            route = connection.execute(
+                "SELECT * FROM events WHERE aggregate_type='purpose_observation' AND aggregate_id=? "
+                "AND event_type=? AND causation_id=? ORDER BY sequence DESC LIMIT 1",
+                (cid, _OBSERVATION_HANDOFF, wait["id"]),
+            ).fetchone()
+            receipts = []
+            if route:
+                last = json.loads(route["data_json"])
+                if (last["from_attachment_id"], last["to_attachment_id"]) == (predecessor, successor):
+                    result["already_transferred"].append(cid)
+                    continue
+                if last["to_attachment_id"] != predecessor:
+                    continue
+                receipt = _observation_receipt_tx(connection, route)
+                if receipt is not None:
+                    receipts.append(receipt)
+            elif original["attachment_id"] != predecessor:
+                continue
+            elif expired:
+                receipts = connection.execute(
+                    "SELECT d.* FROM messages m JOIN message_deliveries d ON d.message_id=m.id "
+                    "WHERE m.work_item_id=? AND m.kind='system' AND json_extract(m.payload_json,'$.action')='purpose_continuation' "
+                    "AND json_extract(m.payload_json,'$.purpose_continuation_id')=? "
+                    "AND json_extract(m.payload_json,'$.continuation_generation')=?",
+                    (original["source_work_item_id"], cid, data["generation"] + 1),
+                ).fetchall()
+                if not receipts and connection.execute(
+                    "SELECT 1 FROM events sent WHERE sent.actor_id=? AND sent.event_type='message.created' "
+                    "AND sent.sequence>(SELECT MAX(sequence) FROM events WHERE aggregate_type='purpose_continuation' "
+                    "AND aggregate_id=? AND event_type=?) AND json_extract(sent.data_json,'$.kind')='system' "
+                    "AND json_extract(sent.data_json,'$.work_item_id')=? LIMIT 1",
+                    (actor["id"], cid, _DECIDED, original["source_work_item_id"]),
+                ).fetchone():
+                    # A prior notice without retained delivery details must be reconciled.
+                    result["needs_reconciliation"].append(cid)
+                    continue
+            if any(r["handled_at"] for r in receipts):
+                result["already_handled"].append(cid)
+                continue
+            if any(not (r["state"] == "dead" and r["attempts"] == 0 and not r["delivered_at"]
+                        and r["last_error"] == "cao_conversation_closed") for r in receipts):
+                result["needs_reconciliation"].append(cid)
+                continue
+            service._event(
+                connection, _OBSERVATION_HANDOFF, "purpose_observation", cid, actor["id"],
+                {"from_attachment_id": predecessor, "to_attachment_id": successor},
+                causation_id=wait["id"], operator_scope=original["operator_scope"],
+            )
+            result["transferred"].append(cid)
+        if continuation_id and not any(continuation_id in ids for ids in result.values()):
+            raise ConflictError("Selected observation is not current for this predecessor")
+    return result
+
+
+def _wake_handed_over_observations_tx(service: ControlPlane, connection: sqlite3.Connection, limit: int) -> int:
+    routes = connection.execute(
+        "SELECT h.*, json_extract(h.data_json,'$.to_attachment_id') AS recipient FROM events h "
+        "JOIN cao_session_attachments a ON a.id=json_extract(h.data_json,'$.to_attachment_id') AND a.state='active' "
+        "JOIN events w ON w.id=h.causation_id WHERE h.aggregate_type='purpose_observation' AND h.event_type=? "
+        "AND h.sequence=(SELECT MAX(l.sequence) FROM events l WHERE l.aggregate_type=h.aggregate_type "
+        "AND l.aggregate_id=h.aggregate_id AND l.event_type=h.event_type AND l.causation_id=h.causation_id) "
+        "AND julianday(json_extract(w.data_json,'$.resume_at'))<=julianday(?) ORDER BY h.sequence",
+        (_OBSERVATION_HANDOFF, utc_now()),
+    ).fetchall()
+    count = 0
+    for route in routes:
+        if _observation_receipt_tx(connection, route) or not cao_automatic_wake_ready_tx(connection, route["recipient"]):
+            continue
+        observation = _current_observation_tx(connection, route["aggregate_id"])
+        if not observation:
+            continue
+        wait, data, _ = observation
+        if wait["id"] != route["causation_id"] or datetime.fromisoformat(data["resume_at"]) > datetime.fromisoformat(utc_now()):
+            continue
+        service._message(
+            connection, sender_id=route["actor_id"], recipient_id=route["actor_id"],
+            recipient_cao_attachment_id=route["recipient"], kind=MessageKind.SYSTEM,
+            payload={"action": "purpose_observation_due", "worker_thread_id": data["worker_thread_id"],
+                     "purpose_version": data["purpose_version"], "resume_at": data["resume_at"],
+                     "resume_condition": data["resume_condition"], "observation_id": route["aggregate_id"]},
+            causation_id=route["id"], idempotency_key=f"observation-due:{route['id']}",
+        )
+        count += 1
+        if count >= limit:
+            break
+    return count
+
+
+def reconcile_tx(service: ControlPlane, connection: sqlite3.Connection, *, limit: int) -> int:
+    # A closed owner cannot receive a wake. An assigned continuation only
+    # needs reconciliation when its successor ended before acceptance.
+    rows = connection.execute("""
+        WITH accepted AS (
+            SELECT json_extract(data_json,'$.source_work_item_id') AS work_id, MAX(sequence) AS sequence
+            FROM events WHERE aggregate_type='purpose_continuation' AND event_type=?
+              AND causation_id=json_extract(data_json,'$.source_review_id')
+            GROUP BY work_id
+        )
+        SELECT required.aggregate_id, successor.id AS ended_id, successor.state AS ended_state
+        FROM events AS required
+        JOIN cao_session_attachments AS owner
+          ON owner.id=json_extract(required.data_json,'$.attachment_id') AND owner.state='active'
+        LEFT JOIN events AS decision ON decision.sequence=(
+            SELECT MAX(latest.sequence) FROM events AS latest
+            WHERE latest.aggregate_type=required.aggregate_type AND latest.aggregate_id=required.aggregate_id
+              AND latest.event_type=?
+        )
+        LEFT JOIN work_items AS successor ON successor.id=json_extract(decision.data_json,'$.next_work_item_id')
+          AND json_extract(decision.data_json,'$.state')='assigned' AND successor.state IN ('failed','canceled')
+        LEFT JOIN accepted ON accepted.work_id=successor.id
+        WHERE required.event_type=? AND required.aggregate_type='purpose_continuation'
+          AND (COALESCE(json_extract(decision.data_json,'$.state'),'pending') IN ('pending','waiting','paused')
+               OR (successor.id IS NOT NULL AND COALESCE(accepted.sequence,0)<=decision.sequence))
+        ORDER BY required.sequence
+    """, (_REQUIRED, _DECIDED, _REQUIRED)).fetchall()
     rearmed = 0
     considered = 0
     for row in rows:
         connection.execute("SAVEPOINT purpose_continuation_wake")
         try:
             value = get_tx(connection, str(row["aggregate_id"]))
-            ended = _ended_successor_tx(connection, value)
-            if ended is not None:
+            if row["ended_id"] is not None and _purpose_allows_reconsideration(connection, value):
                 _decision_tx(
                     service,
                     connection,
@@ -823,9 +1045,9 @@ def reconcile_tx(service: ControlPlane, connection: sqlite3.Connection, *, limit
                     {
                         "kind": "reconsider",
                         "state": "pending",
-                        "prior_next_work_item_id": str(ended["id"]),
+                        "prior_next_work_item_id": str(row["ended_id"]),
                         "reason": "The assigned successor ended before an accepted checkpoint.",
-                        "evidence": f"Work {ended['id']} is {ended['state']}; prior Work, Delivery and effect evidence remains intact.",
+                        "evidence": f"Work {row['ended_id']} is {row['ended_state']}; prior Work, Delivery and effect evidence remains intact.",
                     },
                 )
                 value = get_tx(connection, value["id"])
@@ -838,6 +1060,7 @@ def reconcile_tx(service: ControlPlane, connection: sqlite3.Connection, *, limit
                     value,
                     "",
                     {
+                        "kind": "observation_due",
                         "state": "pending",
                         "reason": "The recorded observation time is due.",
                         "evidence": value["evidence"],
@@ -871,6 +1094,8 @@ def reconcile_tx(service: ControlPlane, connection: sqlite3.Connection, *, limit
         considered += count
         if considered >= limit:
             break
+    if rearmed < limit:
+        rearmed += _wake_handed_over_observations_tx(service, connection, limit - rearmed)
     return rearmed
 
 

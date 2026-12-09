@@ -1,0 +1,2 @@
+[features]
+mcp_connection_sharing = false

@@ -99,6 +99,16 @@ workspace marker, registry deletion, new Worker or database reset is required.
 
 ## Replaceable connections and bounded failure
 
+For a Codex supervisor project, merge the [project configuration example](../.codex/config.example.toml)
+into the project's `.codex/config.toml` alongside its MCP registration. The
+ordinary stdio bridge holds one conversation attachment for its lifetime.
+Codex connection sharing can give two conversations the same bridge, causing
+the second conversation's own `cao_start` to be refused. The project setting
+gives each conversation its own connection. Verify the setting in the affected
+thread and call its registered `cao_start` and `cao_list_managed_workers`.
+Use the [MCP refresh procedure](cao-operator-runbook.md#route-the-intent-before-calling-a-tool)
+when a loaded thread still has a stale registration on a managed host.
+
 Each admitted bridge creates or renews only its own replaceable connection
 under the durable conversation attachment. Another admitted bridge for the
 same immutable thread/project may connect concurrently; it never waits for,

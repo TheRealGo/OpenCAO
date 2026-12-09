@@ -4,6 +4,7 @@ import asyncio
 import io
 import json
 from concurrent.futures import ThreadPoolExecutor
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -13,6 +14,7 @@ from cao_control_plane.adaptation import (
     main,
     read_capsule,
     recover_initial_input,
+    recover_native,
     run_native_hook,
 )
 from cao_control_plane.config import Settings
@@ -516,6 +518,31 @@ def test_first_input_recovery_uses_exact_native_turn_pages_and_only_user_roles(
             "Follow-up correction",
         ]
     assert calls[-1] == ("close", {})
+
+
+def test_recover_native_resumed_turn_after_empty_history(store, monkeypatch):
+    event = _event("Stop")
+    host = AsyncMock()
+    host.request.side_effect = [
+        (1, {}),
+        (2, {"data": [], "nextCursor": None}),
+        (1, {}),
+        (2, {"data": [{"turnId": "turn-a", "item": {"type": "reasoning"}}], "nextCursor": "p2"}),
+        (3, {"data": [{"turnId": "turn-a", "item": {"type": "agentMessage"}}], "nextCursor": None}),
+    ]
+    monkeypatch.setattr(
+        "cao_control_plane.runtime._JsonRpcDesktopSocket.connect", AsyncMock(return_value=host)
+    )
+    monkeypatch.setattr("cao_control_plane.adaptation.cao_hook_source", lambda *_: "requester")
+    with pytest.raises(ValueError, match="input is unavailable"):
+        run_native_hook(store, event, None, "local-adaptation")
+    assert store.pending_native("native-owner") == ["turn-a"]
+
+    recover_native(store, event, None)
+    assert store.pending_native("native-owner") == []
+    assert store.pending("native-owner") == []
+    assert run_native_hook(store, event, None, "local-adaptation") == {}
+    assert host.request.await_count == 5
 
 
 def test_resolution_receipts_survive_later_capsule_updates(store):

@@ -30,6 +30,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="cao-dashboard", description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
 
+    opener = commands.add_parser(
+        "install-session-opener", help="register the on-demand macOS app for Dashboard history links"
+    )
+    opener.add_argument("--config", type=Path, help="configuration of the local Control Plane")
+
     issue = commands.add_parser("issue", help="print a one-use browser bootstrap URL")
     issue.add_argument("--bootstrap-record-dir", type=Path, required=True)
     issue.add_argument("--public-origin", required=True)
@@ -201,6 +206,11 @@ def _lifecycle_settings(args: argparse.Namespace) -> DashboardLifecycleSettings:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.command == "install-session-opener":
+        from .session_opener_install import install_session_opener
+
+        print(install_session_opener(args.config))
+        return 0
     if args.command == "issue":
         print(
             issue_dashboard_bootstrap_url(

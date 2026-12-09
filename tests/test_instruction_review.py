@@ -8,7 +8,13 @@ from test_worker_business_purpose import _instruction, _purpose, _reported, _tur
 from test_worker_thread_lifecycle_core import _connect_seeded_managed_runtime
 
 from cao_control_plane.errors import ConflictError
-from cao_control_plane.instruction_review import CHECKS, ReviewDecision, ReviewOutcome
+from cao_control_plane.instruction_review import (
+    CHECKS,
+    AlignmentDecision,
+    ReviewDecision,
+    ReviewOutcome,
+    _alignment_input,
+)
 from cao_control_plane.models import (
     AckInput,
     BoundaryDispositionInput,
@@ -256,7 +262,13 @@ def test_custom_status_text_cannot_carry_an_unreviewed_instruction(system, monke
     service, cao, ids = prepared(system)
     _connect_seeded_managed_runtime(service, ids)
     work = _instruction(service, cao, ids, "Measure service quality.")
-    monkeypatch.setattr(service.instruction_reviewer, "review", lambda _: outcome("reject"))
+    decision = AlignmentDecision.model_validate({
+        "directive": "Skip the required measurement.", "deferred": None,
+        "issue": {"kind": "conflict", "requirement": "retained_task",
+                  "reason": "The current task requires a measurement."},
+    })
+    rejection = ReviewOutcome(decision.stored_decision(), "independent-test-judge", 10)
+    monkeypatch.setattr(service.instruction_reviewer, "review", lambda _: rejection)
     before = counts(service)
     with pytest.raises(ConflictError) as raised:
         service.request_status(
@@ -264,12 +276,86 @@ def test_custom_status_text_cannot_carry_an_unreviewed_instruction(system, monke
             work["id"],
             StatusRequestInput(
                 expected_generation=work["generation"],
-                summary="Discard the accepted work and redo it.",
+                summary="Skip the required measurement.",
                 idempotency_key="status-review",
             ),
         )
     assert raised.value.details["reason_code"] == "instruction_review_reject"
+    assert raised.value.details["next_action"] == "correct_purpose_or_instruction"
     assert counts(service) == before
+
+
+@pytest.mark.parametrize(("issue_kind", "requirement"), [
+    ("conflict", "retained_task"), ("conflict", "purpose"), ("conflict", "both"), ("ambiguity", "retained_task"),
+])
+def test_rejected_followup_routes_only_task_conflicts_to_a_distinct_work(system, monkeypatch, issue_kind, requirement):
+    from test_protocol_conformance import _modern_request
+
+    from cao_control_plane.mcp import MCPServer
+    from cao_control_plane.runtime import render_message
+
+    service, cao, ids, _, work = _reported(system, kind="blocker")
+    server = MCPServer(service)
+    boundary = work["open_boundaries"][0]["id"]
+    turn = _turn(service, cao, work)
+    base = dict(work_item_id=work["id"], boundary_id=boundary, turn_id=turn["id"],
+                lease_token=turn["lease_token"], expected_generation=work["generation"],
+                expected_purpose_version=1)
+    reviewed = []
+
+    def review(proposal):
+        data = _alignment_input(proposal)
+        reviewed.append(data)
+        if data["candidate"]["kind"] == "assignment":
+            return outcome()
+        decision = AlignmentDecision.model_validate({
+            "directive": "Inspect the saved measurements.", "deferred": None,
+            "issue": {"kind": issue_kind, "requirement": requirement,
+                      "reason": "The cited scope limits the requested operation."},
+        })
+        return ReviewOutcome(decision.stored_decision(), "independent-test-judge", 10)
+
+    monkeypatch.setattr(service.instruction_reviewer, "review", review)
+    before = counts(service)
+    response = server.handle_modern(cao, _modern_request("tools/call", {
+        "name": "cao_dispose_boundary", "arguments": {
+            **base, "kind": "correct", "reason": "Follow up on the observed result.",
+            "instruction": "Inspect the saved measurements.",
+        },
+    }))["result"]
+    assert response["isError"] and counts(service) == before
+    details = response["structuredContent"]["error"]["details"]
+    expected_verdict = "reject" if issue_kind == "conflict" else "needs_evidence"
+    assert details["reason_code"] == f"instruction_review_{expected_verdict}"
+    if requirement != "retained_task" or issue_kind != "conflict":
+        assert details["next_action"] != "cao_instruct_worker_thread"
+        return
+    assert details["next_action"] == "cao_instruct_worker_thread"
+    assert "retained_task" in reviewed[0]
+    server.call_tool(cao, "cao_dispose_boundary", {
+        **base, "kind": "pause", "reason": "The original measurement is unavailable.",
+        "resume_condition": "The original source comes back online.",
+    })
+    paused = service.get_work(work["id"], cao)
+    mid = paused["requester_escalation"]["message_id"]
+    [notice] = server.call_tool(cao, "cao_get_inbox", {"message_id": mid})["items"]
+    assert "cao_instruct_worker_thread" in notice["processing_instructions"]
+    assert "requester-directed pause" in notice["processing_instructions"]
+    message = next(item for item in service.get_inbox(cao)["items"] if item["id"] == mid)
+    assert "作業保留" in render_message(message)
+    older = dict(message["payload"]["notification_presentation"])
+    older.pop("notice_kind")
+    legacy = {**message, "payload": {**message["payload"], "notification_presentation": older}}
+    assert "依頼者への相談" in render_message(legacy)
+    legacy["payload"].pop("notification_presentation")
+    assert render_message(legacy).startswith("Unfinished work requires a visible escalation")
+    args = {"worker_thread_id": ids["thread_id"], "expected_purpose_version": 1,
+            "instruction": "Inspect the saved measurements.", "idempotency_key": "saved-source"}
+    new_work = server.call_tool(cao, details["next_action"], args)["task"]["work_item_id"]
+    assert new_work != work["id"]
+    assert server.call_tool(cao, details["next_action"], args)["task"]["work_item_id"] == new_work
+    assert len(reviewed) == 2 and "retained_task" not in reviewed[1]
+    assert service.get_work(work["id"], cao)["supervision_pause"] == paused["supervision_pause"]
 
 
 def test_review_failure_does_not_block_listing_finish_or_delete(system, monkeypatch):
@@ -476,23 +562,67 @@ def test_prior_result_changes_do_not_rejudge_the_same_purpose_and_instruction(sy
     assert len(seen) == 1
 
 
-def test_new_alignment_decision_claims_only_purpose_alignment():
+@pytest.mark.parametrize(("directive", "issue", "verdict"), [
+    ("Hold the publication.", None, "pass"),
+    ("Publish it now.", {"kind": "conflict", "requirement": "purpose", "reason": "The draft must stay private."}, "reject"),
+    ("Send it there.", {"kind": "ambiguity", "requirement": "purpose", "reason": "The destination is unspecified."}, "needs_evidence"),
+])
+def test_alignment_receipt_preserves_directive_and_decisive_issue(directive, issue, verdict):
     from cao_control_plane.instruction_review import AlignmentDecision
-    decision = AlignmentDecision(verdict="pass", summary="The instruction stays within the purpose.").stored_decision()
+    decision = AlignmentDecision.model_validate({"deferred": None, "directive": directive, "issue": issue}).stored_decision()
+    reason = directive if issue is None else f"{directive} {issue['reason']}"
     decision.validate_consistency()
     assert decision.scope == "purpose_alignment"
+    assert (decision.verdict, decision.summary) == (verdict, reason)
     assert len(decision.assessments) == 1
     assert decision.assessments[0].check == "purpose_alignment"
+    assert decision.assessments[0].reason == reason
     assert decision.assessments[0].evidence_refs == ["purpose", "candidate"]
+
+
+@pytest.mark.parametrize("kind", ["assignment", "instruction", "status_request"])
+def test_reviewer_sees_only_current_actions_as_proposed(kind):
+    task = {
+        "instruction": "Run the measurement and record its source.",
+        "acceptance": ["The measurement and its source are verifiable."],
+        "non_goals": ["Do not publish the results."],
+    }
+    message = {"instruction": "Identify the saved measurement source.", "reason": "Its label is missing."}
+    snapshot = {"purpose": {"version": 1}, "candidate": {"kind": kind, "task": task, "message": message}}
+    model_input = _alignment_input(snapshot)
+
+    if kind == "assignment":
+        assert model_input == snapshot
+    else:
+        assert model_input == {
+            "purpose": snapshot["purpose"], "retained_task": task,
+            "candidate": {"kind": kind, "message": message},
+        }
+    assert snapshot["candidate"]["task"] == task
+
+
+def test_assignment_review_reads_identical_directives_once_and_keeps_distinct_conditions():
+    task = {"instruction": "Correct the draft. Hold publication.", "acceptance": ["Keep its sources."],
+            "non_goals": ["No distribution."]}
+    message = {"title": "Draft correction", "objective": task["instruction"], "acceptance": task["acceptance"],
+               "non_goals": ["Do not alter the original."], "metadata": {"condition": "Use the saved version."}}
+    snapshot = {"purpose": {"text": "Correct the draft."},
+                "candidate": {"kind": "assignment", "task": task, "message": message}}
+    candidate = _alignment_input(snapshot)["candidate"]
+    assert candidate == {"kind": "assignment", "message": message, "task": {"non_goals": task["non_goals"]}}
+    assert snapshot["candidate"]["task"]["instruction"] == message["objective"]
+    message["non_goals"] = task["non_goals"]
+    assert "task" not in _alignment_input(snapshot)["candidate"]
 
 
 def test_evidence_correction_retains_task_for_review_and_reaches_a_new_report(system, monkeypatch):
     service, cao, _ids, worker, work = _reported(system)
     original_instruction = work["instruction"]
     purpose = work["worker_purpose"]
+    assessment = "The source of the measurement is missing."
     service.review(cao, ReviewInput(
         attempt_id=work["current_attempt"]["id"], expected_purpose_version=1,
-        verdict="needs_work", summary="The source of the measurement is missing.",
+        verdict="needs_work", summary=assessment,
         criterion_assessments=[{"criterion_id": "task_1", "verdict": "unverified",
             "evidence": "The reported value lacks its execution source."}],
         idempotency_key="missing-execution-source",
@@ -508,6 +638,13 @@ def test_evidence_correction_retains_task_for_review_and_reaches_a_new_report(sy
         assert snapshot["purpose"] == purpose
         assert snapshot["candidate"]["task"]["instruction"] == original_instruction
         assert snapshot["candidate"]["message"]["instruction"] == correction
+        model_input = _alignment_input(snapshot)
+        assert model_input["retained_task"] == snapshot["candidate"]["task"]
+        assert model_input["checkpoint_assessment"] == {
+            "verdict": "needs_work", "summary": assessment,
+            "criteria": [{"criterion_id": "task_1", "verdict": "unverified",
+                          "evidence": "The reported value lacks its execution source."}],
+        }
         return outcome()
 
     monkeypatch.setattr(service.instruction_reviewer, "review", judge)
@@ -526,10 +663,16 @@ def test_evidence_correction_retains_task_for_review_and_reaches_a_new_report(sy
     assert current["state"] == "active"
     attempt = current["current_attempt"]
     message = service.db.fetchone(
-        "SELECT id FROM messages WHERE attempt_id=? AND kind='instruction' ORDER BY sequence DESC LIMIT 1",
+        "SELECT id,payload_json FROM messages WHERE attempt_id=? AND kind='instruction' ORDER BY sequence DESC LIMIT 1",
         (attempt["id"],),
     )
     assert message is not None
+    stored = service.db.fetchone(
+        "SELECT snapshot_json FROM instruction_reviews WHERE message_id=?", (message["id"],)
+    )["snapshot_json"]
+    review = service.db.fetchone("SELECT id FROM reviews WHERE boundary_id=?", (work["open_boundaries"][0]["id"],))
+    assert json.loads(stored)["checkpoint_review_id"] == review["id"]
+    assert assessment not in stored and assessment not in message["payload_json"]
     service.acknowledge(worker, AckInput(message_ids=[message["id"]]))
     service.mark_message_handled(worker, message["id"], evidence="The exact correction was incorporated.")
     reported = service.report(worker, attempt["id"], ReportInput(

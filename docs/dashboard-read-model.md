@@ -43,6 +43,48 @@ remain stable during unrelated SSE snapshot updates. A separate refresh action
 updates the reader; slow, failed or out-of-order history requests cannot block
 current Worker updates or replace the selected work with a different result.
 
+### Open a Worker session on the CAO Mac
+
+Run `cao-dashboard install-session-opener` once as the macOS user who owns the
+CAO installation. Pass `--config PATH` if the Control Plane uses a custom
+configuration. Install Claude Code and sign in to Claude Desktop when opening
+Claude sessions. The installer binds this Mac’s CAO database, Python installation
+and Claude CLI to a small app in the user’s Applications folder. Re-run it if
+those install paths change or the local session opener is updated. The app starts
+on a click. Each open request is independent, so selecting a second conversation
+also works while a Claude Worker is finishing its turn.
+
+On that Mac, select a Work in **作業の履歴** and click **このセッションを開く**.
+The link carries only the selected Work’s existing public history reference.
+The app reads the local database in read-only mode and matches the original
+provider thread digest to a locally retained session. Codex can open both
+plain and Zstandard-compressed rollouts by their original chat ID. Codex handles
+its own storage format. The Codex chat link or the official
+`claude --desktop --resume` command opens the selected original, interactive chat
+without sending a prompt. The same button works for ongoing and completed Work
+once its native conversation is recorded and retained on the CAO Mac. The
+selected Work shows its reason when the conversation is pending, absent or ambiguous.
+Before a Work has a recorded turn, **担当Workerの会話を開く** is available when the
+current assignment targets exactly the retained conversation established by a previous
+response from that same logical Worker. The reader labels that the new instruction
+has yet to produce a response.
+Several Work records can lead to the same chat. If a headless Claude Worker
+holds that conversation, **回答後にこのセッションを開く** opens the original
+chat in Claude Desktop when the Worker's process exits. A local dialog lets the
+operator cancel. Multiple clicks for that chat share the pending open. The
+opener waits on the Mac's process-exit notification and honors Claude's own
+handoff decision. When Desktop already holds the conversation, the opener
+focuses its existing chat. An interactive terminal can transfer its conversation
+with `/desktop`. Other launch failures report the stage or the provider's
+recognized reason locally. Replies to a user's messages appear in the chat. A later CAO instruction
+to the same Worker delivers its reply to the supervising conversation. If Codex
+Desktop retains the original chat's writer, the existing [runtime recovery](runtime-adapters.md)
+can continue that later Work in a successor chat. Each Work link still opens the
+chat that executed that Work. Missing or ambiguous source
+records produce a local explanation.
+The Dashboard receives no native IDs, transcripts or launch capability.
+The session belongs to the Mac on which the history was saved.
+
 ### Work-history read contract
 
 An empty `work` parameter lists work records in reverse creation order.

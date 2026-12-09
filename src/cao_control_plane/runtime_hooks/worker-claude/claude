@@ -1,0 +1,3 @@
+#!/bin/sh
+# The last --model wins in Claude Code, so explicit selections retain precedence.
+exec "$CAO_WORKER_CLAUDE_CLI" --model default "$@"

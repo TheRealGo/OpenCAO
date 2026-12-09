@@ -2726,6 +2726,77 @@ def test_codex_host_refresh_accepts_desktop_daemon_without_managed_install_and_r
     assert restart_status == "not_performed"
 
 
+@pytest.mark.parametrize("case", ["current", "unsigned_parent", "parent_outside_app", "changed_peer"])
+def test_app_owned_desktop_reloads_without_an_owner_launchagent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    executable = _test_codex_app_server_executable(tmp_path, monkeypatch)
+    binding = _codex_desktop_binding(tmp_path / "job", executable, monkeypatch)
+    app = next(p for p in executable.parents if p.suffix == ".app")
+    parent_path = (tmp_path if case == "parent_outside_app" else app) / "Contents/MacOS/Desktop"
+    parent_path.parent.mkdir(parents=True, exist_ok=True)
+    parent_path.write_bytes(b"desktop fixture")
+    pid, asid = 1201, 2201
+
+    class DesktopInspector(_HealthyCodexHostInspector):
+        def capture_process(self, pid: int, *, expected_asid: int) -> DarwinAuditProcessIdentity:
+            if pid == parent.pid:
+                assert expected_asid == parent.asid
+                return parent
+            return super().capture_process(pid, expected_asid=expected_asid)
+
+        def executable_path(self, process: DarwinAuditProcessIdentity) -> Path:
+            return parent_path if process == parent else super().executable_path(process)
+
+    inspector = DesktopInspector(binding, pid=pid, asid=asid)
+    token = inspector.process.audit_token
+    parent = replace(inspector.process, pid=pid - 1, audit_token=(*token[:5], pid - 1, asid, 2222))
+    inspector.peer = replace(
+        inspector.peer, parent_pid=parent.pid,
+        socket_audit_token=(*token[:-1], token[-1] + 1) if case == "changed_peer" else token,
+        argv=(binding.program_arguments[0], "-c", "features.code_mode_host=true",
+              "-c", "plugins.codex-app-tools@openai-bundled.mcp_servers.codex_app.enabled=true",
+              *binding.program_arguments[-4:]),
+    )
+    reloads = []
+    with _owner_unix_socket() as sock:
+        monkeypatch.setattr("cao_control_plane.dashboard_lifecycle.canonical_codex_app_server_socket", lambda: sock)
+
+        def run(argv: Sequence[str], timeout: float) -> CommandResult:
+            cmd = tuple(argv)
+            if cmd[0] == "/usr/bin/codesign":
+                if cmd[-1] == str(parent_path):
+                    assert 'identifier "com.openai.codex.helper"' in cmd[-2]
+                    return CommandResult(cmd, int(case == "unsigned_parent"))
+                assert cmd[-1] == str(executable)
+                return CommandResult(cmd, 0)
+            if cmd[0] == "/usr/sbin/lsof":
+                target = int(cmd[cmd.index("-p") + 1])
+                return CommandResult(cmd, 0, _codex_lsof_output(target, parent_path if target == parent.pid else executable))
+            assert cmd == (str(executable), "app-server", "daemon", "version")
+            return CommandResult(cmd, 0, json.dumps({
+                "status": "running", "socketPath": str(sock), "managedCodexVersion": None,
+                "managedCodexPath": str(sock.parent.parent / "packages/standalone/current/codex"),
+                "cliVersion": "1.0", "appServerVersion": "1.0",
+            }))
+
+        def refresh() -> str:
+            return refresh_codex_app_server_mcp(
+                sock, "a" * 64, command_runner=run, host_inspector=inspector,
+                reload_codex_mcp=lambda path, release: reloads.append((path, release)),
+            )
+
+        if case == "current":
+            assert refresh() == "not_performed"
+            assert reloads == [(sock, "a" * 64)]
+        else:
+            errors = {"unsigned_parent": "signature verification failed",
+                      "parent_outside_app": "parent is outside", "changed_peer": "socket peer generation changed"}
+            with pytest.raises(RuntimeError, match=errors[case]):
+                refresh()
+            assert not reloads
+
+
 def test_codex_host_refresh_rejects_missing_mapped_image_evidence_before_kickstart(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

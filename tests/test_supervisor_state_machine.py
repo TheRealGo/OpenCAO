@@ -198,16 +198,14 @@ def test_augment_creates_a_directive_without_rewriting_the_goal(system):
         evidence="base assignment incorporated before its augment",
     )
     messages = service.get_inbox(system["worker"], include_acknowledged=True)["items"]
-    instruction = next(
-        message for message in messages
-        if message["payload"].get("instruction") == "Include edge-case evidence"
-    )
+    [instruction] = [message for message in messages if message["kind"] == "instruction"]
+    assert instruction["payload"]["instruction"] == "Include edge-case evidence"
     assert "directive_id" not in instruction["payload"]
-    persisted = service.db.fetchone(
-        "SELECT json_extract(payload_json, '$.directive_id') AS directive_id "
-        "FROM messages WHERE id = ?", (instruction["id"],)
+    stored = service.db.fetchone(
+        "SELECT json_extract(payload_json, '$.directive_id') AS directive_id FROM messages WHERE id=?",
+        (instruction["id"],),
     )
-    assert persisted["directive_id"] == result["directive"]["id"]
+    assert stored["directive_id"] == result["directive"]["id"]
 
 
 def test_independent_interrupt_and_replace_have_distinct_effects(system):

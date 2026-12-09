@@ -143,7 +143,8 @@ def test_live_bridge_without_start_gets_one_notice_and_late_report_remains_valid
     assert recover_unobserved_worker_starts(service, dispatch_owner="new-dispatcher") == 0
 
 
-def test_turn_submission_cannot_wait_forever_on_healthy_mcp(settings, tmp_path, monkeypatch):
+@pytest.mark.parametrize("hard_timeout", [None, 600])
+def test_turn_submission_cannot_wait_forever_on_healthy_mcp(settings, tmp_path, monkeypatch, hard_timeout):
     monkeypatch.setattr("cao_control_plane.runtime.shutil.which", lambda _name: None)
     monkeypatch.setattr("cao_control_plane.runtime._BUNDLED_CODEX_EXECUTABLES", ())
     runtime = _runtime(tmp_path / "fixture.sock")
@@ -182,11 +183,15 @@ def test_turn_submission_cannot_wait_forever_on_healthy_mcp(settings, tmp_path, 
     monkeypatch.setattr("cao_control_plane.runtime.asyncio.create_subprocess_exec", spawn)
     runtime["_managed_worker_activity_monitor"] = HealthyMonitor()
     with pytest.raises(RuntimeDispatchPhaseError) as failure:
-        asyncio.run(CodexAppServerAdapter(replace(settings, runtime_mcp_startup_timeout_seconds=.05)).dispatch(runtime, message))
+        configured = replace(settings, runtime_mcp_startup_timeout_seconds=.05, managed_worker_hard_timeout_seconds=hard_timeout)
+        asyncio.run(CodexAppServerAdapter(configured).dispatch(runtime, message))
     assert failure.value.metadata["failure_code"] == "runtime_assignment_start_timeout"
     assert failure.value.metadata["delivery_acceptance"] == "submitted"
     assert failure.value.metadata["delivery_method"] == "direct_turn"
-    assert sum(json.loads(value).get("method") == "turn/start" for value in writes[0]) == 1
+    turns = [json.loads(value) for value in writes[0] if json.loads(value).get("method") == "turn/start"]
+    assert len(turns) == 1
+    deadline = "none" if hard_timeout is None else "600 seconds"
+    assert f"CAO runner wall-clock limit for this turn: {deadline}." in turns[0]["params"]["input"][0]["text"]
     assert not any(json.loads(value).get("method") == "thread/queue/add" for value in writes[0])
 
 

@@ -10,9 +10,11 @@ from test_managed_worker_command_admission import (
 )
 from test_worker_output_delivery import _capture_fixture, _event, _terminal
 
-from cao_control_plane.errors import AuthorizationError, ConflictError
+from cao_control_plane.errors import AuthorizationError, ConflictError, NotFoundError
+from cao_control_plane.mcp import MCPServer
 from cao_control_plane.models import (
     BoundaryDispositionInput,
+    BoundaryDispositionKind,
     CloseCAOConversationInput,
     InstructWorkerThreadInput,
     ReportInput,
@@ -81,6 +83,49 @@ def test_invalid_lease_cannot_turn_a_denial_into_escalation_authority(system, tm
     with pytest.raises(AuthorizationError):
         service.dispose_boundary(actor, boundary["id"], request)
     assert service.get_work(work["id"])["requester_escalation"] is None
+
+
+@pytest.mark.parametrize("command", ["correct", "continue"])
+def test_get_work_distinguishes_unsent_followup_from_delivered_assignment(system, tmp_path, command):
+    service, actor, work, boundary, request, assignment = _blocked_command(system, tmp_path)
+    mcp = MCPServer(service)
+
+    def current_attempt():
+        return mcp.call_tool(actor, "cao_get_work", {"work_item_id": work["id"]})["current_attempt"]
+
+    assert "last_unissued_followup" not in current_attempt()
+    request = request.model_copy(update={"kind": BoundaryDispositionKind(command)})
+    decision = service.dispose_boundary(actor, boundary["id"], request)
+    assert decision["kind"] == "wait_system"
+    expected = {"kind": command, "outcome": "not_issued", "boundary_id": boundary["id"],
+                "disposition_id": decision["id"]}
+    assert current_attempt()["last_unissued_followup"] == expected
+    source = service.get_work(work["id"])["system_recovery"]["message_id"]
+    [notice] = mcp.call_tool(actor, "cao_get_inbox", {"message_id": source})["items"]
+    assert "No Worker instruction was issued" in notice["processing_instructions"]
+    service.db.execute("UPDATE message_deliveries SET state='handled' WHERE message_id=?", (assignment,))
+    assert service.reconcile_cao_supervision_obligations() == 1
+    after = current_attempt()
+    assert after["assignment_delivery"]["message_id"] == assignment
+    assert after["assignment_delivery"]["outcome"] == "delivered"
+    assert after["last_unissued_followup"] == expected
+    wake = service.db.fetchone(
+        "SELECT id FROM messages WHERE attempt_id=? AND kind='system' "
+        "AND json_extract(payload_json,'$.action')='review_runtime_boundary' ORDER BY sequence DESC LIMIT 1",
+        (after["id"],),
+    )
+    [ready] = mcp.call_tool(actor, "cao_get_inbox", {"message_id": wake["id"]})["items"]
+    assert "original Assignment only" in ready["processing_instructions"]
+    assert not service.db.fetchone("SELECT id FROM messages WHERE attempt_id=? AND kind='instruction'",
+                                   (after["id"],))
+
+    # Older system-recorded denials identify the disposition but not which follow-up was requested.
+    service.db.execute(
+        "UPDATE events SET data_json=json_remove(data_json,'$.requested_kind') "
+        "WHERE aggregate_id=? AND event_type='boundary.disposed' AND json_extract(data_json,'$.disposition_id')=?",
+        (work["id"], decision["id"]),
+    )
+    assert current_attempt()["last_unissued_followup"] == {**expected, "kind": "continue_or_correct"}
 
 
 @pytest.mark.parametrize("historical_state", ["canceled", "waiting_supervisor"])
@@ -164,6 +209,31 @@ def test_progress_burst_is_recorded_without_wake_and_decision_still_wakes(system
     assert [item["kind"] for item in service.get_inbox(actor)["items"]] == [decision_kind]
     _terminal(service, binding)
     assert len(service.get_work(work["id"])["open_boundaries"]) == 1
+
+
+def test_conversation_close_preserves_unknown_on_failed_current_worker_route(system, tmp_path):
+    service, actor, work, _, _, assignment = _blocked_command(system, tmp_path)
+    runtime_id = work["current_attempt"]["runtime_session_id"]
+    close = CloseCAOConversationInput(idempotency_key="close-after-worker-failure")
+    delivery_sql = "SELECT * FROM message_deliveries WHERE message_id = ?"
+    unknown = dict(service.db.fetchone(delivery_sql, (assignment,)))
+
+    # A failed runtime alone does not establish that its enrollment was fenced.
+    service.db.execute("UPDATE runtime_sessions SET state = 'failed' WHERE id = ?", (runtime_id,))
+    with pytest.raises(ConflictError) as caught:
+        service.close_cao_conversation(actor, close)
+    assert caught.value.details["blockers"] == {"unknown_delivery": 1}
+
+    service.fail_runtime_enrollment(runtime_id, reason="runtime_provider_rate_limited")
+    epoch_sql = "SELECT * FROM managed_worker_thread_epochs WHERE runtime_session_id = ?"
+    epoch = dict(service.db.fetchone(epoch_sql, (runtime_id,)))
+    assert epoch["retired_at"] is None
+    result = service.close_cao_conversation(actor, close)
+    assert result["status"] == "closed"
+    assert result["managed_workers_stopped"] == 0
+    assert service.get_work(work["id"])["state"] == "canceled"
+    assert dict(service.db.fetchone(delivery_sql, (assignment,))) == unknown
+    assert dict(service.db.fetchone(epoch_sql, (runtime_id,))) == epoch
 
 
 def test_denied_continuation_and_consultation_notification_commit_together(system, tmp_path, monkeypatch):
@@ -267,6 +337,49 @@ def test_execution_start_is_durable_without_waking_cao_and_keeps_worker_attentio
     ))
     assert service.reconcile_cao_progress_wake_deliveries() == 0
     assert [item["kind"] for item in service.get_inbox(actor)["items"]] == ["completion_claim"]
+
+
+def test_quiet_worker_reports_remain_readable_by_the_owning_conversation(system):
+    service = system["service"]
+    actor, work, _ = _capture_fixture(system)
+    attempt = work["current_attempt"]
+    evidence = [{"observation": "The source contains the requested value.", "line": 42}]
+    summary = "Checked the source records. " * 13 + "Found the requested value on line 42."
+    fields = dict(
+        expected_goal_version=work["goal_version"],
+        expected_goal_packet_digest=attempt["goal_packet_digest"],
+        expected_task_packet_digest=attempt["task_packet_digest"],
+        expected_generation=work["generation"],
+    )
+    report = service.report(system["worker"], attempt["id"], ReportInput(
+        **fields, kind="progress", progress_event="execution_started", summary=summary, evidence=evidence,
+    ))
+    message_id = report["report_receipt"]["message_id"]
+    service.report(system["worker"], attempt["id"], ReportInput(
+        **fields, kind="artifact", summary="Registered the comparison results.",
+    ))
+    assert service.get_inbox(actor, attempt_id=attempt["id"])["items"] == []
+    assert service.get_inbox(actor, include_acknowledged=True)["items"] == []
+
+    server = MCPServer(service)
+    history = {"attempt_id": attempt["id"], "include_acknowledged": True, "limit": 1}
+    page = server.call_tool(actor, "cao_get_inbox", history)
+    [progress] = page["items"]
+    assert progress["id"] == message_id and progress["delivery_state"] == "history_only"
+    assert progress["payload"]["summary"] == summary
+    assert progress["payload"]["evidence"] == evidence
+    [artifact] = server.call_tool(actor, "cao_get_inbox", {**history, "after": page["next_cursor"]})["items"]
+    assert artifact["kind"] == "artifact"
+
+    service.fail_runtime_enrollment(attempt["runtime_session_id"], reason="runtime_fixture_failed")
+    [retained] = server.call_tool(actor, "cao_get_inbox", {"message_id": message_id})["items"]
+    assert retained == progress
+    assert not retained["acknowledged"] and "processing_instructions" not in retained
+    assert service.db.fetchone("SELECT 1 FROM message_deliveries WHERE message_id=?", (message_id,)) is None
+    other = _attached(service, suffix="other-report-reader")
+    assert server.call_tool(other, "cao_get_inbox", history)["items"] == []
+    with pytest.raises(NotFoundError):
+        server.call_tool(other, "cao_get_inbox", {"message_id": message_id})
 
 
 def test_execution_start_cannot_be_an_ack_without_evidence():

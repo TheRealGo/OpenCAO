@@ -1,11 +1,18 @@
 from __future__ import annotations
 
 import json
+import sys
+import time
+from pathlib import Path
 
 import pytest
 from test_supervision_continuity import _blocked_command
+from test_worker_dispatch_recovery import _capture
+from test_worker_output_delivery import _begin_successor_capture, _event, _terminal
 from test_worker_thread_lifecycle_core import (
     _attached,
+    _connect_seeded_managed_runtime,
+    _prepare_runtime_recovery,
     _seed_managed_thread,
     _seeded_managed_work_assignment,
 )
@@ -13,14 +20,299 @@ from test_worker_thread_lifecycle_core import (
 from cao_control_plane.database import SCHEMA_VERSION, Database
 from cao_control_plane.errors import ConflictError
 from cao_control_plane.mcp import MCPServer
-from cao_control_plane.models import BoundaryDispositionInput, BoundaryInput
+from cao_control_plane.models import (
+    BoundaryDispositionInput,
+    BoundaryInput,
+    CloseCAOConversationInput,
+    ReportInput,
+    RuntimeHeartbeat,
+)
 from cao_control_plane.projection import verify_projection
+from cao_control_plane.runtime import Dispatcher
 from cao_control_plane.runtime_recovery import (
     RuntimeRecoveryObservation,
     pending_runtime_recovery_holds,
     record_runtime_recovery_observation,
 )
-from cao_control_plane.service import ControlPlane
+from cao_control_plane.service import WORKER_MCP_REQUIRED_TOOLS, ControlPlane
+
+
+@pytest.mark.parametrize("captured", [False, True], ids=["worker-report", "provider-output"])
+def test_fresh_worker_result_identifies_live_capacity_holds_in_exact_inbox(system, captured):
+    service = system["service"]
+    actor = _attached(system)
+    scope = "a" * 64
+
+    def set_scope(ids, value):
+        service.db.execute("UPDATE managed_worker_specs SET provider_scope_digest=? WHERE id=?",
+                           (value, ids["spec_id"]))
+
+    def start_reporting_worker(ordinal, owner=actor):
+        ids = _seed_managed_thread(system, owner, ordinal=ordinal)
+        set_scope(ids, scope)
+        worker = _connect_seeded_managed_runtime(service, ids)
+        work = service.assign_work(owner, _seeded_managed_work_assignment(
+            ids, title="Independent result", objective="Return the measured value.",
+            acceptance=["A measured value is reported."], idempotency_key=f"result-{ordinal}",
+        ))
+        return ids, worker, work
+
+    def report(result):
+        _, worker, work = result
+        attempt = work["current_attempt"]
+        service.report(worker, attempt["id"], ReportInput(
+            kind="completion_claim", summary="The measured value is 15.",
+            expected_generation=work["generation"], expected_goal_version=work["goal_version"],
+            expected_goal_packet_digest=attempt["goal_packet_digest"],
+            expected_task_packet_digest=attempt["task_packet_digest"], idempotency_key="measured",
+        ))
+        return service.db.fetchone("SELECT id FROM messages WHERE attempt_id=? AND kind='completion_claim'",
+                                   (attempt["id"],))["id"]
+
+    def hold(ordinal, provider_scope=scope, reason="runtime_provider_rate_limited", owner=actor):
+        ids, work, boundary, request = _prepare_runtime_recovery(
+            system, owner, ordinal=ordinal, reason=reason, unsafe_kind="native",
+        )
+        set_scope(ids, provider_scope)
+        wait_request = BoundaryDispositionInput(
+            turn_id=request.turn_id, lease_token=request.lease_token,
+            expected_generation=work["generation"], expected_purpose_version=1,
+            kind="wait_system", reason="The original delivery is unsettled.",
+            resume_condition="An independent operation returns in this provider scope.",
+        )
+        service.dispose_boundary(owner, boundary["id"], wait_request)
+        return work["id"]
+
+    def lookup(message_id):
+        [notice] = MCPServer(service).call_tool(actor, "cao_get_inbox", {"message_id": message_id})["items"]
+        return notice["processing_instructions"]
+
+    in_flight = start_reporting_worker(820)
+    first = hold(821)
+    second = hold(822)
+    other_scope = hold(823, "b" * 64)
+    other_reason = hold(824, reason="runtime_unavailable")
+    other_owner = hold(827, owner=_attached(system, suffix="b"))
+    delayed_report = report(in_flight)
+    assert first not in lookup(delayed_report)
+
+    fresh = start_reporting_worker(825)
+    if captured:
+        ids, _, work = fresh
+        attempt = work["current_attempt"]["id"]
+        assignment = service.db.fetchone(
+            "SELECT id FROM messages WHERE attempt_id=? AND kind='assignment'", (attempt,),
+        )
+        binding = _begin_successor_capture(
+            service, {"runtime_id": ids["runtime_id"], "attempt_id": attempt}, assignment["id"],
+        )
+        service.observe_worker_output(**binding, event=_event(text="The measured value is 15."))
+        notice = _terminal(service, binding)["notification_message_id"]
+    else:
+        notice = report(fresh)
+    before = service.db.fetchone("SELECT MAX(sequence) FROM events")[0]
+    instructions = lookup(notice)
+    assert first in instructions and second in instructions
+    assert all(excluded not in instructions for excluded in (other_scope, other_reason, other_owner))
+    assert instructions == lookup(notice)
+    assert service.db.fetchone("SELECT MAX(sequence) FROM events")[0] == before
+    assert service.get_work(first)["system_recovery"]["owner"] == "cao"
+
+    # A later provider refusal invalidates this old result, even on a new exact lookup.
+    hold(826)
+    assert first not in lookup(notice)
+
+    from test_purpose_continuation import _same_project_conversation
+
+    from cao_control_plane.purpose_continuation import handoff_observations
+
+    successor = _same_project_conversation(service, actor)
+    unrelated = _same_project_conversation(service, actor, suffix="unrelated-capacity")
+    first_thread = service.get_work(first)["managed_worker_thread_id"]
+
+    def available(owner):
+        return {w["worker_thread_id"]: w["purpose_supervision"]["inherited_capacity_available"]
+                for w in service.list_managed_workers(owner)
+                if "inherited_capacity_available" in w["purpose_supervision"]}
+
+    service.close_cao_conversation(actor, CloseCAOConversationInput(idempotency_key="capacity-close"))
+    handoff_observations(service, system["cao"], actor["_cao_attachment_id"], successor["_cao_attachment_id"])
+    assert not available(successor)
+    fresh_notice = report(start_reporting_worker(828, owner=successor))
+    [received] = MCPServer(service).call_tool(successor, "cao_get_inbox", {"message_id": fresh_notice})["items"]
+    assert first_thread in received["processing_instructions"] and first not in received["processing_instructions"]
+    inherited = available(successor)
+    assert inherited[first_thread]["evidence"] == "worker_result"
+    assert service.get_work(second)["managed_worker_thread_id"] in inherited
+    assert all(service.get_work(w)["managed_worker_thread_id"] not in inherited for w in (other_reason, other_scope, other_owner))
+    assert not available(unrelated)
+    assert service.get_work(first)["state"] == "canceled"
+    hold(829, owner=successor)
+    assert not available(successor)
+
+
+@pytest.mark.parametrize("announced_reset", [False, True], ids=["existing-hold", "provider-announced-reset"])
+async def test_claude_capacity_hold_wakes_without_other_worker_input(system, tmp_path, monkeypatch, announced_reset):
+    service, actor = system["service"], _attached(system)
+    scope = "a" * 64
+    receipt_ids = []
+    for ordinal in (830, 831):
+        ids, work, boundary, turn = _prepare_runtime_recovery(
+            system, actor, ordinal=ordinal, reason="runtime_provider_rate_limited", unsafe_kind="native",
+        )
+        service.db.execute("UPDATE managed_worker_specs SET adapter='claude',effective_model='opus',"
+                           "provider_scope_digest=? WHERE id=?", (scope, ids["spec_id"]))
+        service.db.execute("UPDATE runtime_sessions SET adapter='claude' WHERE id=?", (ids["runtime_id"],))
+        service.dispose_boundary(actor, boundary["id"], BoundaryDispositionInput(
+            turn_id=turn.turn_id, lease_token=turn.lease_token, expected_generation=work["generation"],
+            expected_purpose_version=1, kind="wait_system", reason="The provider rejected the operation.",
+            resume_condition="Capacity is verified independently.",
+        ))
+        receipt_ids.append(service.db.fetchone("SELECT id FROM messages WHERE work_item_id=? AND kind='assignment'",
+                                               (work["id"],))[0])
+
+    def receipts():
+        return [dict(service.db.fetchone("SELECT * FROM message_deliveries WHERE message_id=?", (mid,)))
+                for mid in receipt_ids]
+
+    def inbox_wakes():
+        return service.db.fetchall("SELECT id FROM messages WHERE json_extract(payload_json,'$.provider_capacity') "
+                                   "= 'runtime_provider_capacity_available'")
+
+    before = receipts()
+    response = tmp_path / "response"
+    calls = tmp_path / "calls"
+    reset = int(time.time()) + 45
+    def set_response(frames):
+        response.write_text("\n".join(json.dumps(dict(f, session_id="fresh")) for f in frames) + "\n")
+
+    set_response([{"type": "rate_limit_event", "rate_limit_info": {"status": "rejected", "resetsAt": reset}},
+                  {"type": "result", "subtype": "success", "is_error": True, "api_error_status": 429}])
+    script = """import pathlib,sys
+args=sys.argv[3:]
+assert '--safe-mode' in args and '--no-session-persistence' in args and '--strict-mcp-config' in args
+assert args[args.index('--tools')+1]=='' and args[args.index('--model')+1]=='opus'
+assert '--resume' not in args and '--mcp-config' not in args and 'Recover only' not in ' '.join(args)
+with pathlib.Path(sys.argv[2]).open('a') as log: print(pathlib.Path.cwd(), file=log)
+print(pathlib.Path(sys.argv[1]).read_text(),end='')
+"""
+    monkeypatch.setattr("cao_control_plane.runtime._default_claude_command",
+                        lambda: [sys.executable, "-c", script, str(response), str(calls)])
+    if announced_reset:
+        with service.db.transaction() as connection:
+            for mid in receipt_ids:
+                service._event(connection, "runtime.provider_rate_limit_delivery_fenced", "message", mid, "",
+                               {"failure_code": "runtime_provider_rate_limited", "provider_reset_at": reset})
+    def call_count():
+        return len(calls.read_text().splitlines()) if calls.exists() else 0
+
+    dispatcher = Dispatcher(service, system["settings"])
+    initial = pending_runtime_recovery_holds(service)
+    assert len(initial) == 2
+    for item in initial:
+        assert dispatcher._changed_probe("runtime", item, item["disposition_id"], item["native_session_id"])
+    await dispatcher.reconcile_runtime_recovery_holds(initial)
+    expected_initial = 0 if announced_reset else 1
+    assert call_count() == expected_initial and not inbox_wakes()
+    assert not pending_runtime_recovery_holds(service)
+    for item in initial:
+        status = MCPServer(service).call_tool(actor, "cao_get_work", {"work_item_id": item["work_item_id"]})
+        assert status["system_recovery"]["watch_kind"] == "provider_capacity_reset"
+        assert status["system_recovery"]["provider_reset_at"] == reset
+    assert 0 < dispatcher._next_deadline_seconds() <= 46
+    await Dispatcher(service, system["settings"]).reconcile_runtime_recovery_holds()
+    assert call_count() == expected_initial
+
+    monkeypatch.setattr("cao_control_plane.runtime_recovery.time", lambda: reset + 1)
+    monkeypatch.setattr("cao_control_plane.runtime.time", lambda: reset + 1)
+    due = pending_runtime_recovery_holds(service)
+    assert len(due) == 2
+    for item in due:
+        assert dispatcher._changed_probe("runtime", item, item["disposition_id"], item["native_session_id"])
+    set_response([{"type": "result", "subtype": "success", "is_error": False, "result": "CAO_CAPACITY_OK",
+                   "usage": {"output_tokens": 5}}])
+    await dispatcher.reconcile_runtime_recovery_holds(due)
+    for mid, item in zip(inbox_wakes(), due, strict=True):
+        [notice] = MCPServer(service).call_tool(actor, "cao_get_inbox", {"message_id": mid[0]})["items"]
+        assert "inspect-first" in notice["processing_instructions"]
+        assert service.get_work(item["work_item_id"])["system_recovery"]["diagnostic_code"] == (
+            "runtime_provider_capacity_available")
+    await Dispatcher(service, system["settings"]).reconcile_runtime_recovery_holds()
+    assert len(inbox_wakes()) == 2 and call_count() == expected_initial + 1
+    assert all(not Path(p).exists() for p in calls.read_text().splitlines())
+    assert receipts() == before
+
+
+async def test_provider_reset_follows_only_the_formal_successor(system, tmp_path, monkeypatch):
+    from test_purpose_continuation import _same_project_conversation
+
+    from cao_control_plane.purpose_continuation import handoff_observations
+
+    service, owner = system["service"], _attached(system)
+    ids, work, boundary, turn = _prepare_runtime_recovery(
+        system, owner, ordinal=842, reason="runtime_provider_rate_limited", unsafe_kind="native",
+    )
+    service.db.execute("UPDATE managed_worker_specs SET adapter='claude', effective_model='opus',"
+                       "provider_scope_digest=? WHERE id=?", ("a"*64, ids["spec_id"]))
+    service.db.execute("UPDATE runtime_sessions SET adapter='claude' WHERE id=?", (ids["runtime_id"],))
+    service.dispose_boundary(owner, boundary["id"], BoundaryDispositionInput(
+        turn_id=turn.turn_id, lease_token=turn.lease_token, expected_generation=work["generation"],
+        expected_purpose_version=1, kind="wait_system", reason="The provider refused this input.",
+        resume_condition="Check capacity independently at the announced reset.",
+    ))
+    message = service.db.fetchone("SELECT id FROM messages WHERE work_item_id=? AND kind='assignment'", (work["id"],))[0]
+    def delivery():
+        return dict(service.db.fetchone("SELECT * FROM message_deliveries WHERE message_id=?", (message,)))
+    reset = int(time.time()) + 600
+    with service.db.transaction() as conn:
+        service._event(conn, "runtime.provider_rate_limit_delivery_fenced", "message", message, "",
+                       {"failure_code": "runtime_provider_rate_limited", "provider_reset_at": reset})
+    dispatcher = Dispatcher(service, system["settings"])
+    await dispatcher.reconcile_runtime_recovery_holds()
+    successor = _same_project_conversation(service, owner)
+    unrelated = _same_project_conversation(service, owner, suffix="outside-capacity-handoff")
+    service.close_cao_conversation(owner, CloseCAOConversationInput(idempotency_key="give-up-ownership"))
+    before = delivery()
+
+    def supervision(actor):
+        return next(item["purpose_supervision"] for item in service.list_managed_workers(actor)
+                    if item["worker_thread_id"] == work["managed_worker_thread_id"])
+
+    assert "inherited_capacity_check" not in supervision(successor)
+    handoff_observations(service, system["cao"], owner["_cao_attachment_id"], successor["_cao_attachment_id"])
+    assert supervision(successor)["inherited_capacity_check"]["provider_reset_at"] == reset
+    assert "inherited_capacity_check" not in supervision(unrelated)
+    assert not pending_runtime_recovery_holds(service)
+
+    monkeypatch.setattr("cao_control_plane.runtime_recovery.time", lambda: reset + 1)
+    monkeypatch.setattr("cao_control_plane.runtime.time", lambda: reset + 1)
+    [first] = pending_runtime_recovery_holds(service)
+    next_owner = _same_project_conversation(service, owner, suffix="second-capacity-handoff")
+    service.close_cao_conversation(successor, CloseCAOConversationInput(idempotency_key="second-turnover"))
+    handoff_observations(service, system["cao"], successor["_cao_attachment_id"], next_owner["_cao_attachment_id"])
+    assert not record_runtime_recovery_observation(service, first, RuntimeRecoveryObservation.capacity(
+        "obsolete-recipient", "runtime_provider_capacity_available",
+    ))
+    [due] = pending_runtime_recovery_holds(service)
+    assert due["successor_attachment_id"] == next_owner["_cao_attachment_id"]
+    calls = tmp_path / "provider-calls"
+    program = ("import json,pathlib,sys;assert '--no-session-persistence' in sys.argv and '--resume' not in sys.argv;"
+               "pathlib.Path(sys.argv[1]).open('a').write('checked\\n');"
+               "print(json.dumps(dict(type='result',session_id='fresh',subtype='success',is_error=False,"
+               "result='CAO_CAPACITY_OK',usage={'output_tokens':4})))")
+    monkeypatch.setattr("cao_control_plane.runtime._default_claude_command", lambda: [sys.executable, "-c", program, str(calls)])
+    await Dispatcher(service, system["settings"]).reconcile_runtime_recovery_holds()
+    await Dispatcher(service, system["settings"]).reconcile_runtime_recovery_holds()
+    assert calls.read_text().splitlines() == ["checked"]
+    [notice] = service.db.fetchall("SELECT m.id,m.work_item_id,m.attempt_id,d.recipient_attachment_id FROM messages m "
+                                   "JOIN message_deliveries d ON d.message_id=m.id WHERE json_extract(m.payload_json,"
+                                   "'$.provider_capacity')='runtime_provider_capacity_available'")
+    assert not notice["work_item_id"] and not notice["attempt_id"] and notice["recipient_attachment_id"] == next_owner["_cao_attachment_id"]
+    [received] = MCPServer(service).call_tool(next_owner, "cao_get_inbox", {"message_id": notice["id"]})["items"]
+    assert work["managed_worker_thread_id"] in received["processing_instructions"] and work["id"] not in received["processing_instructions"]
+    assert supervision(next_owner)["inherited_capacity_available"]["evidence"] == "provider_probe"
+    assert "inherited_capacity_check" not in supervision(next_owner)
+    assert service.get_work(work["id"])["state"] == "canceled" and delivery() == before
 
 
 def _ready_recovery(system, tmp_path):
@@ -82,20 +374,36 @@ def test_technical_wait_needs_concrete_new_requester_input(system, tmp_path, req
 
 def test_cao_can_continue_a_settled_system_hold_without_requester_reply(system, tmp_path):
     service, actor, work, boundary, turn, assignment = _ready_recovery(system, tmp_path)
+    assert service.db.fetchone(
+        "SELECT COUNT(*) n FROM messages WHERE work_item_id=? AND json_extract(payload_json,'$.boundary_id')=?",
+        (work["id"], boundary["id"]),
+    )["n"] == 1
     service.dispose_boundary(actor, boundary["id"], BoundaryDispositionInput(
         turn_id=turn["id"], lease_token=turn["lease_token"], expected_generation=work["generation"],
         expected_purpose_version=1, kind="wait_system", reason="Diagnose the supervisor interruption.",
         resume_condition="CAO verifies the exact continuation route.",
     ))
     assert service.reconcile_cao_supervision_obligations() == 0
-    resumed = service.reply(actor, work["id"],
-        "Continue only the verified remaining outcome. Do not read files or run commands.",
+    instruction_text = "Continue only the verified remaining outcome. Do not read files or run commands."
+    resumed = service.reply(actor, work["id"], instruction_text,
         expected_purpose_version=1, idempotency_key="cao-owned-system-continuation")
+    assert service.reply(actor, work["id"], instruction_text,
+        expected_purpose_version=1, idempotency_key="cao-owned-system-continuation") == resumed
     assert resumed["state"] == "active"
     assert resumed["id"] == work["id"]
     assert resumed["managed_worker_thread_id"] == work["managed_worker_thread_id"]
     assert resumed["requester_escalation"] is None
     assert resumed["system_recovery"] is None
+    inline = service.db.fetchone(
+        "SELECT id FROM boundaries WHERE work_item_id=? AND generation=?",
+        (work["id"], resumed["generation"]),
+    )
+    decision = service.db.fetchone("SELECT kind FROM boundary_dispositions WHERE boundary_id=?", (inline["id"],))
+    assert decision["kind"] == "correct"
+    assert not service.db.fetchone(
+        "SELECT 1 FROM messages WHERE work_item_id=? AND json_extract(payload_json,'$.boundary_id')=?",
+        (work["id"], inline["id"]),
+    )
     original = service.db.fetchone("SELECT state FROM message_deliveries WHERE message_id = ?", (assignment,))
     assert original["state"] == "handled"
     command = service.db.fetchone(
@@ -111,6 +419,229 @@ def test_cao_can_continue_a_settled_system_hold_without_requester_reply(system, 
     assert "workspace" not in instruction
     assert "Do not read files or run commands." in instruction
     assert verify_projection(service.db).healthy
+
+
+@pytest.mark.parametrize("has_answer", [True, False], ids=["answer", "empty-turn"])
+def test_claude_wait_after_captured_answer(system, has_answer):
+    service, ids, work, binding, ticket = _capture(system)
+    actor = _attached(system)
+    service.db.execute("UPDATE managed_worker_specs SET adapter='claude' WHERE id=?", (ids["spec_id"],))
+    service.db.execute("UPDATE runtime_sessions SET adapter='claude' WHERE id=?", (ids["runtime_id"],))
+    worker = service.authenticate(service.exchange_runtime_launch_ticket(ticket["ticket"])["token"])
+    service.record_mcp_tool_discovery(worker, protocol_version="2025-06-18", tool_names=WORKER_MCP_REQUIRED_TOOLS)
+    service.heartbeat_runtime(worker, ids["runtime_id"], RuntimeHeartbeat(
+        expected_enrollment_generation=binding["enrollment_generation"], sequence=1))
+    if has_answer:
+        service.observe_worker_output(**binding, event=_event(native_thread_id="private-source-thread"))
+    terminal = _terminal(service, binding, native_thread_id="private-source-thread")
+    boundary = terminal["boundary_id"]
+    turn = service.acquire_reasoner_turn(actor, work["id"], boundary_id=boundary,
+        expected_generation=work["generation"], idempotency_key="wait-for-external-result")
+    service.dispose_boundary(actor, boundary, BoundaryDispositionInput(
+        turn_id=turn["id"], lease_token=turn["lease_token"], expected_generation=work["generation"],
+        expected_purpose_version=1, kind="wait_system", reason="The external result is pending.",
+        resume_condition="The original result arrives.",
+    ))
+    # A previous release may already have recorded an unsupported probe for this hold.
+    with service.db.transaction() as connection:
+        service._event(connection, "system_recovery.observed", "managed_worker_thread",
+                       work["managed_worker_thread_id"], "", {
+                           "boundary_id": boundary, "state": "unavailable",
+                           "reason_code": "runtime_recovery_adapter_unavailable",
+                       })
+    current = service.get_work(work["id"])
+    held = current["system_recovery"]
+    notice = service.db.fetchone("SELECT payload_json FROM messages WHERE id=?", (held["message_id"],))
+    presentation = json.loads(notice["payload_json"])["notification_presentation"]
+    if has_answer:
+        assert held["watch_kind"] == "none"
+        assert held["diagnostic_code"] == held["diagnostic_state"] == ""
+        assert presentation["notice_kind"] == "reported_blocker"
+        assert pending_runtime_recovery_holds(service) == []
+    else:
+        assert held["watch_kind"] == "runtime_diagnostics"
+        assert held["diagnostic_code"] == "runtime_recovery_adapter_unavailable"
+        assert "notice_kind" not in presentation
+        assert [item["boundary_id"] for item in pending_runtime_recovery_holds(service)] == [boundary]
+    assert held["resume_condition"] == "The original result arrives."
+    assert current["generation"] == work["generation"]
+
+
+@pytest.mark.parametrize("busy_sibling", [False, True])
+@pytest.mark.parametrize(("report_kind", "previous_input"), [
+    ("blocker", False), ("blocker", True), ("worker_output", True),
+])
+def test_settled_worker_report_does_not_rearm_its_external_hold(system, busy_sibling, report_kind, previous_input):
+    service, ids, work, binding, ticket = _capture(system)
+    actor = _attached(system)
+    worker = service.authenticate(service.exchange_runtime_launch_ticket(ticket["ticket"])["token"])
+    service.record_mcp_tool_discovery(worker, protocol_version="2025-06-18", tool_names=WORKER_MCP_REQUIRED_TOOLS)
+    service.heartbeat_runtime(worker, ids["runtime_id"], RuntimeHeartbeat(
+        expected_enrollment_generation=binding["enrollment_generation"], sequence=1))
+    if busy_sibling:
+        service.assign_work(actor, _seeded_managed_work_assignment(
+            ids, title="A different assignment", objective="Review a separate result.",
+            acceptance=["The separate result has been reviewed."],
+        ))
+    attempt = work["current_attempt"]
+    if report_kind == "blocker":
+        service.report(worker, attempt["id"], ReportInput(
+            kind="blocker", summary="The existing external result is unavailable.", trajectory="stalled",
+            expected_generation=work["generation"], expected_goal_version=work["goal_version"],
+            expected_goal_packet_digest=attempt["goal_packet_digest"], expected_task_packet_digest=attempt["task_packet_digest"],
+        ))
+    else:
+        service.observe_worker_output(**binding, event=_event(native_thread_id="private-source-thread"))
+    terminal = _terminal(service, binding, native_thread_id="private-source-thread")
+    [boundary] = service.get_work(work["id"])["open_boundaries"]
+    assert boundary["kind"] == report_kind
+    assert terminal["boundary_id"] == boundary["id"]
+    turn = service.acquire_reasoner_turn(actor, work["id"], boundary_id=boundary["id"],
+        expected_generation=work["generation"], idempotency_key="hold-reported-result")
+    decision = service.dispose_boundary(actor, boundary["id"], BoundaryDispositionInput(
+        turn_id=turn["id"], lease_token=turn["lease_token"], expected_generation=work["generation"],
+        expected_purpose_version=1, kind="wait_system", reason="The external result is missing.",
+        resume_condition="New source evidence identifies the original result.",
+    ))
+    assert decision["kind"] == "wait_system"
+    if previous_input:
+        # Retained holds can carry the previous input's probe on the same Attempt.
+        with service.db.transaction() as connection:
+            service._event(connection, "attempt.provider_start_diagnosed", "attempt", attempt["id"], "", {
+                "message_id": "msg_earlier_input", "fingerprint": "0" * 64,
+                "reason_code": "runtime_assignment_running", "other_pending_input": False,
+            })
+            connection.execute("UPDATE boundary_dispositions SET recovery_probe_digest=? WHERE boundary_id=?",
+                               ("0" * 64, boundary["id"]))
+    assert bool(service.get_work(work["id"])["system_recovery"]["admission_blocker"]) == busy_sibling
+    for fingerprint in ("a" * 64, "b" * 64):
+        # A replacement process or release can change the provider fingerprint.
+        service = ControlPlane(Database(system["settings"]), system["settings"])
+        [candidate] = pending_runtime_recovery_holds(service)
+        assert candidate["diagnostic_message_id"] == binding["delivery_message_id"]
+        observation = RuntimeRecoveryObservation("ready", "runtime_assignment_terminal", fingerprint,
+            "terminal", False, True, "input_correlation")
+        assert not record_runtime_recovery_observation(service, candidate, observation)
+        current = service.get_work(work["id"])
+        assert current["generation"] == work["generation"]
+        assert current["system_recovery"]["boundary_id"] == boundary["id"]
+        assert current["system_recovery"]["diagnostic_code"] == observation.code
+        assert current["open_boundaries"] == []
+        assert not service.db.fetchone("SELECT 1 FROM events WHERE event_type='cao.system_recovery_ready'")
+        assert not service.db.fetchone("SELECT 1 FROM messages WHERE work_item_id=? "
+            "AND json_extract(payload_json,'$.action')='worker_start_diagnosed'", (work["id"],))
+    changed = RuntimeRecoveryObservation("ready", "runtime_assignment_terminal", "c" * 64,
+        "terminal", True, True, "input_correlation")
+    assert record_runtime_recovery_observation(service, candidate, changed)
+    current = service.get_work(work["id"])
+    if busy_sibling:
+        assert current["generation"] == work["generation"] and current["open_boundaries"] == []
+        assert service.db.fetchone("SELECT count(*) n FROM messages WHERE work_item_id=? "
+            "AND json_extract(payload_json,'$.action')='worker_start_diagnosed'", (work["id"],))["n"] == 1
+        assert verify_projection(service.db).healthy
+        return
+    assert current["generation"] == work["generation"] + 1
+    [new_boundary] = current["open_boundaries"]
+    turn = service.acquire_reasoner_turn(actor, work["id"], boundary_id=new_boundary["id"],
+        expected_generation=current["generation"], idempotency_key="hold-changed-queue")
+    service.dispose_boundary(actor, new_boundary["id"], BoundaryDispositionInput(
+        turn_id=turn["id"], lease_token=turn["lease_token"], expected_generation=current["generation"],
+        expected_purpose_version=1, kind="wait_system", reason="Another input is pending.",
+        resume_condition="The competing input leaves the queue.",
+    ))
+    [candidate] = pending_runtime_recovery_holds(service)
+    assert record_runtime_recovery_observation(service, candidate, observation)
+    assert verify_projection(service.db).healthy
+
+
+@pytest.mark.parametrize("decision_kind", ["pause", "correct", "explicit_reply"])
+def test_automatic_recovery_processes_sibling_report_before_rearming(system, tmp_path, decision_kind):
+    from test_managed_worker_command_admission import _enroll_current_runtime, _instruct, _question
+
+    service, actor, work, boundary, request, assignment = _blocked_command(system, tmp_path)
+    assert service.dispose_boundary(actor, boundary["id"], request)["kind"] == "wait_system"
+    service.db.execute("UPDATE message_deliveries SET state='handled' WHERE message_id=?", (assignment,))
+    thread = work["managed_worker_thread_id"]
+    sibling_id = _instruct(service, actor, thread, suffix="independent-report")["task"]["work_item_id"]
+    sibling_attempt = service.get_work(sibling_id)["current_attempt"]["id"]
+    worker, _ = _enroll_current_runtime(service, thread, attempt_id=sibling_attempt)
+    sibling = _question(service, worker, sibling_id, suffix="needs-decision")
+    [sibling_report] = sibling["open_boundaries"]
+    [candidate] = pending_runtime_recovery_holds(service)
+    observation = RuntimeRecoveryObservation("ready", "runtime_assignment_terminal", "a" * 64,
+                                              "terminal", False, True, "input_correlation")
+    assert not record_runtime_recovery_observation(service, candidate, observation)
+    assert service.reconcile_cao_supervision_obligations() == 0
+    assert service.get_work(work["id"])["system_recovery"]["boundary_id"] == boundary["id"]
+    if decision_kind == "explicit_reply":
+        resumed = service.reply(actor, work["id"], "Continue the verified outstanding task.",
+                                expected_purpose_version=1, idempotency_key="explicit-recovery")
+        assert resumed["state"] == "active"
+        assert service.get_work(sibling_id)["open_boundaries"][0]["id"] == sibling_report["id"]
+        return
+    turn = service.acquire_reasoner_turn(actor, sibling_id, boundary_id=sibling_report["id"],
+        expected_generation=sibling["generation"], idempotency_key="resolve-sibling")
+    decision = service.dispose_boundary(actor, sibling_report["id"], BoundaryDispositionInput(
+        turn_id=turn["id"], lease_token=turn["lease_token"], expected_generation=sibling["generation"],
+        expected_purpose_version=1, kind=decision_kind, reason="The owner reviewed the separate question.",
+        instruction="Complete the separate result using the confirmed source." if decision_kind == "correct" else "",
+        resume_condition="The missing measurement is available." if decision_kind == "pause" else "",
+    ))
+    assert decision["kind"] == decision_kind
+    if decision_kind == "pause":
+        assert service.reconcile_cao_supervision_obligations() == 1
+        assert service.reconcile_cao_supervision_obligations() == 0
+        assert service.get_work(work["id"])["generation"] == work["generation"] + 1
+    else:
+        assert service.get_work(sibling_id)["attention_owner"] == "worker"
+        assert service.reconcile_cao_supervision_obligations() == 0
+        assert service.get_work(work["id"])["generation"] == work["generation"]
+
+
+def test_lane_recovery_waits_for_capacity_after_same_worker_fails(system, tmp_path):
+    from test_managed_worker_command_admission import _enroll_current_runtime, _instruct
+
+    service, actor, work, boundary, request, assignment = _blocked_command(system, tmp_path)
+    assert service.dispose_boundary(actor, boundary["id"], request)["kind"] == "wait_system"
+    service.db.execute("UPDATE message_deliveries SET state='handled' WHERE message_id=?", (assignment,))
+    thread = work["managed_worker_thread_id"]
+    other_id = _instruct(service, actor, thread, suffix="second-operation")["task"]["work_item_id"]
+    other = service.get_work(other_id)
+    attempt = other["current_attempt"]
+    worker, runtime = _enroll_current_runtime(service, thread, attempt_id=attempt["id"])
+    service.db.execute("UPDATE managed_worker_specs SET adapter='claude', effective_model='opus', "
+                       "provider_scope_digest=? WHERE runtime_session_id=?", ("a" * 64, runtime))
+    service.db.execute("UPDATE runtime_sessions SET adapter='claude' WHERE id=?", (runtime,))
+    service.report(worker, attempt["id"], ReportInput(
+        kind="progress", summary="Measured the first sample.", idempotency_key="measured-sample",
+        expected_generation=other["generation"], expected_goal_version=other["goal_version"],
+        expected_goal_packet_digest=attempt["goal_packet_digest"], expected_task_packet_digest=attempt["task_packet_digest"],
+    ))
+    failure = service.fail_runtime_enrollment_and_recover_provider_rate_limit(runtime)
+    assert failure is not None and failure["work_item_id"] == other_id
+    receipt = dict(service.db.fetchone("SELECT * FROM message_deliveries WHERE message_id=?", (assignment,)))
+    assert service.reconcile_cao_supervision_obligations() == 0
+    assert service.get_work(work["id"])["system_recovery"]["boundary_id"] == boundary["id"]
+
+    failed = service.get_work(other_id)
+    [rate_limit] = failed["open_boundaries"]
+    turn = service.acquire_reasoner_turn(actor, other_id, boundary_id=rate_limit["id"],
+        expected_generation=failed["generation"], idempotency_key="inspect-provider-refusal")
+    service.dispose_boundary(actor, rate_limit["id"], BoundaryDispositionInput(
+        turn_id=turn["id"], lease_token=turn["lease_token"], expected_generation=failed["generation"],
+        expected_purpose_version=1, kind="wait_system", reason="The provider refused the current operation.",
+        resume_condition="A fresh request to the same provider account and model succeeds.",
+    ))
+    candidate = next(c for c in pending_runtime_recovery_holds(service) if c["work_item_id"] == other_id)
+    record_runtime_recovery_observation(service, candidate, RuntimeRecoveryObservation.capacity(
+        "scope", "runtime_provider_capacity_limited", int(time.time()) + 60))
+    assert service.reconcile_cao_supervision_obligations() == 0
+    record_runtime_recovery_observation(service, candidate, RuntimeRecoveryObservation.capacity(
+        "scope", "runtime_provider_capacity_available"))
+    assert service.reconcile_cao_supervision_obligations() == 1
+    assert service.reconcile_cao_supervision_obligations() == 0
+    assert service.get_work(work["id"])["generation"] == work["generation"] + 1
+    assert dict(service.db.fetchone("SELECT * FROM message_deliveries WHERE message_id=?", (assignment,))) == receipt
 
 
 def _runtime_diagnostic_hold(system, tmp_path):
@@ -254,6 +785,55 @@ def test_v50_upgrade_preserves_unknown_input_and_admits_empty_blocker_diagnosis(
     assert upgraded.get_work(work["id"])["generation"] == generation
     assert dict(upgraded.db.fetchone("SELECT * FROM message_deliveries WHERE message_id=?", (assignment,))) == before
     assert upgraded.get_work(work["id"])["requester_escalation"] is None
+
+
+def test_wait_for_external_response_does_not_diagnose_a_reported_worker_input(system):
+    from test_worker_business_purpose import _instruction, _purpose, _turn, _worker
+
+    from cao_control_plane.runtime import render_message, render_message_details
+
+    service, actor, ids = _worker(system)
+    service.db.execute("UPDATE managed_worker_specs SET adapter='claude' WHERE id=?", (ids["spec_id"],))
+    service.db.execute("UPDATE runtime_sessions SET adapter='claude' WHERE id=?", (ids["runtime_id"],))
+    _purpose(service, actor, ids)
+    worker = _connect_seeded_managed_runtime(service, ids)
+    work = _instruction(service, actor, ids, "Submit the sample and retain the reviewer's response.")
+    attempt = work["current_attempt"]
+    service.report(worker, attempt["id"], ReportInput(
+        kind="blocker", summary="The reviewer received the sample and has yet to reply.",
+        stage="Waiting for review", next_boundary="The reviewer responds.", trajectory="advancing",
+        expected_generation=work["generation"], expected_goal_version=work["goal_version"],
+        expected_goal_packet_digest=attempt["goal_packet_digest"],
+        expected_task_packet_digest=attempt["task_packet_digest"], idempotency_key="external-response",
+    ))
+    report = service.db.fetchone("SELECT id, kind, payload_json FROM messages WHERE work_item_id=? AND kind='blocker'",
+                                 (work["id"],))
+    assert "use pause" in render_message_details({**dict(report), "payload": json.loads(report["payload_json"])})
+    current = service.get_work(work["id"])
+    boundary = current["open_boundaries"][0]
+    turn = _turn(service, actor, current)
+    request = BoundaryDispositionInput(
+        turn_id=turn["id"], lease_token=turn["lease_token"], expected_generation=work["generation"],
+        expected_purpose_version=1, kind="wait_system", reason="The reviewer has the sample.",
+        resume_condition="The reviewer responds.",
+    )
+    decision = service.dispose_boundary(actor, boundary["id"], request)
+    assert service.dispose_boundary(actor, boundary["id"], request) == decision
+    held = service.get_work(work["id"])["system_recovery"]
+    assert held["admission_blocker"] == ""
+    assert pending_runtime_recovery_holds(service) == []
+    assert held["watch_kind"] == "none"
+    assert held["resume_condition"] == request.resume_condition
+    assert held["diagnostic_code"] == ""
+    row = service.db.fetchone("SELECT kind, payload_json FROM messages WHERE id=?", (held["message_id"],))
+    notice = {"id": held["message_id"], "kind": row["kind"], "work_item_id": work["id"],
+              "payload": json.loads(row["payload_json"])}
+    assert "再開条件" in render_message(notice)
+    assert "復旧対応中" not in render_message(notice)
+    assert "external response" in render_message_details(notice)
+    assert service.reconcile_cao_supervision_obligations() == 0
+    assert not service.db.fetchone("SELECT 1 FROM messages WHERE work_item_id=? AND kind='instruction'",
+                                   (work["id"],))
 
 
 def test_exact_recovery_decision_cannot_skip_another_boundary(system, tmp_path):

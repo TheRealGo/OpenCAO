@@ -23,11 +23,12 @@ _REPORTS = {
 }
 _ACTIONS = {
     "worker_output": ("回答を自動回収(未検証)", "回答を確認し、受理または継続を判断してください。"),
+    "purpose_observation_due": ("引継ぎ済みの確認時刻です", "記録された条件と現在の状況を確認してください。"),
     "purpose_continuation": ("次の目的判断待ち", "受理済みの結果を踏まえ、目的への次の対応を決めてください。"),
     "worker_start_unconfirmed": ("実行開始を確認できません", "実行状況を確認し、必要な対応を行ってください。"),
     "worker_start_diagnosed": ("実行状況の診断結果", "診断を確認し、必要な対応を行ってください。"),
     "cao_command_result_available": ("操作結果を取得しました", "保存された操作結果を確認してください。"),
-    "requester_escalation": ("依頼者への相談", "現在の未解決事項と必要な判断を依頼者に伝えてください。"),
+    "requester_escalation": ("依頼者への相談", "会話を確認し、依頼者にまだ伝えていない質問や再開条件を伝えてください。"),
 }
 
 
@@ -61,8 +62,12 @@ def render_notification(message: Mapping[str, Any], payload: Mapping[str, Any]) 
     status, request = _REPORTS.get(kind, _ACTIONS.get(action, (
         "CAOの対応が必要", "状況を確認し、次の対応を決めてください。",
     )))
-    if action == "requester_escalation" and payload.get("disposition") == "wait_system":
-        status, request = "CAOが復旧対応中", "停止原因と影響を伝え、復旧対応を進めてください。"
+    if presentation.get("notice_kind") == "reported_blocker":
+        status, request = "待機条件を記録", "報告された理由と再開条件を確認し、必要な変化を伝えてください。"
+    elif action == "requester_escalation" and payload.get("disposition") == "wait_system":
+        status, request = "CAOが復旧対応中", "復旧を進め、停止原因・影響・再開条件のうち、本人にまだ伝えていない内容や変化を伝えてください。"
+    elif presentation.get("notice_kind") == "work_pause":
+        status, request = "作業保留", "保留の範囲と再開条件を伝え、未達の目的で進められる次の作業を判断してください。"
     elif message.get("recovery_action") or action == "recover_terminal_worker_attempt":
         status, request = "実行の復旧判断待ち", "保存された状況と復旧手順を確認し、対応してください。"
     label = sanitize_operator_text(presentation.get("worker_label"), limit=80) or "Worker"

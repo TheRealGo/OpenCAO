@@ -52,6 +52,7 @@ class WorkerOutputEvent:
     status: Literal["running", "completed", "failed", "interrupted"] = "running"
     complete: bool = True
     bind_native_thread: bool = True
+    parent_result_id: str = ""
 
 
 def _digest(value: Any) -> str:
@@ -118,16 +119,31 @@ def _substantive_output_refs_tx(
     connection: sqlite3.Connection, stream_id: str,
 ) -> list[dict[str, Any]]:
     rows = connection.execute(
-        "SELECT * FROM worker_output_receipts WHERE stream_id = ? AND event_kind = 'message' ORDER BY sequence",
+        "SELECT * FROM worker_output_receipts WHERE stream_id = ? ORDER BY sequence",
         (stream_id,),
     ).fetchall()
     readable = [row for row in rows if row["content_digest"] and row["byte_count"] > 0
                 and row["capture_state"] in {"available", "partial"}]
-    finals = [row for row in readable if row["phase"] == "final"]
+    if rows and rows[-1]["event_kind"] == "message":
+        # A linked task answered after the original turn ended. Review reads
+        # both results, including an original result with no assistant item.
+        selected = []
+        seen: set[str] = set()
+        for row in readable:
+            if row["phase"] in {"final", "unspecified"} and row["content_digest"] not in seen:
+                selected.append(row)
+                seen.add(row["content_digest"])
+    else:
+        items = [row for row in readable if row["event_kind"] == "message"]
+        selected = [row for row in items if row["phase"] == "final"] or items
+        if readable and readable[-1]["event_kind"] == "turn_end" and readable[-1]["turn_status"] == "completed":
+            result = readable[-1]
+            if not any(row["content_digest"] == result["content_digest"] for row in selected):
+                selected.append(result)
     return [
         {"output_id": str(row["id"]), "digest": str(row["content_digest"]),
          "capture_state": str(row["capture_state"]), "complete": bool(row["complete"])}
-        for row in (finals or readable)
+        for row in selected
     ]
 
 
@@ -231,8 +247,11 @@ def observe_output(
         or (event.kind == "turn_end" and event.status == "running")
         or (not failure and (not event.native_thread_id or not event.turn_id))
         or type(event.bind_native_thread) is not bool
+        or (event.parent_result_id and (event.kind != "message" or event.phase != "final"))
         or (not event.bind_native_thread and (not failure or event.turn_id))
-        or any(len(value) > 512 for value in (event.native_thread_id, event.turn_id, event.item_id))
+        or any(len(value) > 512 for value in (
+            event.native_thread_id, event.turn_id, event.item_id, event.parent_result_id
+        ))
     ):
         raise ValidationError("invalid provider-owned Worker output envelope")
     raw = event.text.encode("utf-8")
@@ -247,6 +266,7 @@ def observe_output(
             "status": event.status,
             "complete": event.complete,
             **({"bind_native_thread": False} if not event.bind_native_thread else {}),
+            **({"parent_result": _source_digest(event.parent_result_id)} if event.parent_result_id else {}),
         }
     )
     with service.db.transaction() as connection:
@@ -285,7 +305,15 @@ def observe_output(
                     "Worker output event identity was reused with different content"
                 )
             return output_view(prior)
-        if stream["terminal_output_id"]:
+        if event.parent_result_id:
+            parent = connection.execute(
+                "SELECT 1 FROM worker_output_receipts WHERE id = ? AND turn_status = 'completed' "
+                "AND source_item_digest = ?",
+                (stream["terminal_output_id"], _source_digest(event.parent_result_id)),
+            ).fetchone()
+            if stream["settled_at"] or parent is None:
+                raise ConflictError("Related task result has no matching unsettled input result")
+        elif stream["terminal_output_id"]:
             raise ConflictError("Worker output stream is already terminal")
         attempt = connection.execute(
             "SELECT * FROM attempts WHERE id = ?", (attempt_id,)
@@ -590,6 +618,34 @@ def finalize_capture_tx(
         # safe continuation capability. Never race it by inventing a generic
         # output boundary after only observing runtime=failed.
         return None
+    notification_id = ""
+    if boundary is None:
+        # A Worker can report a question or blocker and then finish after CAO
+        # has already decided it. Match only reports from this dispatch's
+        # authenticated enrollment, even if another input was queued earlier.
+        # A linked task result arriving after turn_end is separate evidence.
+        boundary = connection.execute(
+            """SELECT b.*, report.id AS report_message_id FROM messages report
+               JOIN boundaries b ON b.id = json_extract(report.payload_json, '$.boundary_id')
+               JOIN boundary_dispositions decision ON decision.boundary_id = b.id
+               JOIN message_deliveries d ON d.message_id = report.id
+               JOIN events created ON created.aggregate_type = 'message' AND created.aggregate_id = report.id
+                 AND created.event_type = 'message.created'
+               WHERE report.attempt_id = ? AND report.sender_id = ? AND b.generation = ?
+                 AND report.kind IN ('question', 'blocker', 'completion_claim')
+                 AND NOT EXISTS (SELECT 1 FROM worker_output_receipts later
+                                 WHERE later.stream_id = ? AND later.sequence > ?)
+                 AND d.recipient_attachment_id = ? AND (
+                   SELECT json_extract(data_json, '$.generation') FROM events
+                   WHERE aggregate_type = 'worker_enrollment' AND aggregate_id = ?
+                     AND event_type = 'runtime.launch_ticket_consumed'
+                     AND sequence < created.sequence ORDER BY sequence DESC LIMIT 1) = ?
+               ORDER BY report.sequence DESC LIMIT 1""",
+            (attempt_id, attempt["worker_id"], stream["work_generation"], stream["id"], output["sequence"],
+             work["supervisor_attachment_id"], enrollment["id"], stream["enrollment_generation"]),
+        ).fetchone()
+        if boundary is not None:
+            notification_id = str(boundary["report_message_id"])
     if boundary is None and work["state"] == "active" and pending is None:
         # The exact successful runtime result permits review, never acceptance.
         connection.execute(
@@ -624,8 +680,7 @@ def finalize_capture_tx(
         boundary = connection.execute(
             "SELECT * FROM boundaries WHERE id = ?", (boundary_view["id"],)
         ).fetchone()
-    notification_id = ""
-    if boundary is not None:
+    if boundary is not None and not notification_id:
         # Explicit reports/recovery already have their own durable outbox.
         # Reuse that notification instead of scheduling another semantic turn.
         notification = connection.execute(

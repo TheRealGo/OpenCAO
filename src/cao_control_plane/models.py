@@ -16,6 +16,7 @@ from pydantic import (
     model_validator,
 )
 
+from .config import ManagedWorkerReasoningEffort
 from .provider_models import ProviderModel
 
 
@@ -319,7 +320,7 @@ class ProvisionManagedWorkerInput(APIModel):
         min_length=1, max_length=128, pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
     )
     model: ProviderModel
-    reasoning_effort: Literal["low", "medium", "high", "xhigh", "max", "ultra"]
+    reasoning_effort: ManagedWorkerReasoningEffort
     operator_scope: Literal["production", "acceptance-test"]
     operator_label: str = Field(min_length=1, max_length=128)
     idempotency_key: str = Field(min_length=1, max_length=256)
@@ -473,6 +474,12 @@ class RuntimeHeartbeat(APIModel):
     metadata: dict[str, Any] = Field(default_factory=dict)
 
 
+class TimedObservationHandoffInput(APIModel):
+    predecessor: str = Field(min_length=1, max_length=128)
+    successor: str = Field(min_length=1, max_length=128)
+    continuation_id: str | None = Field(default=None, min_length=1, max_length=128)
+
+
 class CAOSessionAttachment(APIModel):
     """Bind one existing CAO conversation to a managed control-plane wake path.
 
@@ -579,7 +586,7 @@ class NewWorkerThreadInput(APIModel):
     working_directory: str = Field(min_length=1, max_length=4096)
     runner: Literal["codex", "claude"] = "codex"
     model: ProviderModel | None = None
-    reasoning_effort: Literal["low", "medium", "high", "xhigh", "max", "ultra"] | None = None
+    reasoning_effort: ManagedWorkerReasoningEffort | None = None
     name: str | None = Field(default=None, max_length=128)
     idempotency_key: str = Field(min_length=1, max_length=256)
 

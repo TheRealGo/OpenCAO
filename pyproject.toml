@@ -84,4 +84,4 @@ warn_unused_ignores = true
 packages = ["cao_control_plane"]
 
 [tool.setuptools.package-data]
-cao_control_plane = ["py.typed", "static/*.css", "static/*.html", "static/*.js", "runtime_hooks/*/*"]
+cao_control_plane = ["py.typed", "static/*.css", "static/*.html", "static/*.js", "runtime_hooks/*/*", "macos/*.applescript"]

@@ -225,7 +225,7 @@ def test_codex_runner_is_ephemeral_has_no_cao_environment_and_validates_final_ou
             assert b"INPUT:" in prompt
             target = Path(captured["argv"][captured["argv"].index("-o") + 1])
             if mode != "missing":
-                target.write_text("invalid" if mode == "malformed" else json.dumps({"verdict": "pass", "summary": "The instruction matches the registered purpose."}))
+                target.write_text("invalid" if mode == "malformed" else json.dumps({"deferred": None, "directive": "Correct the draft.", "issue": None}))
         async def drain(self):
             pass
         def close(self):
@@ -276,7 +276,7 @@ def test_codex_runner_is_ephemeral_has_no_cao_environment_and_validates_final_ou
             _ORIGINAL_REVIEW(CodexInstructionReviewer(settings), {})
         if mode in {"missing", "malformed"}:
             assert raised.value.code == ("review_output_missing" if mode == "missing" else "review_output_invalid")
-            assert raised.value.model == settings.managed_worker_profile("codex").default_model
+            assert raised.value.model == "gpt-5.6-terra"
             assert raised.value.diagnostics == {"exit_code": 0}
     if mode == "timeout":
         assert len(stopped) == 1

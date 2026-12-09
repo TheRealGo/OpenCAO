@@ -9,6 +9,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
+import pytest
 import uvicorn
 
 from cao_control_plane.api import create_app
@@ -134,14 +135,19 @@ else:
     print(json.dumps({{"id": initial["id"], "result": {{}}}}), flush=True)
     read()  # initialized notification
     thread = read()
-    assert thread["method"] == "thread/start"
+    if thread["method"] == "model/list":
+        page = {{"data": [{{"id": "current", "model": "current", "isDefault": True,
+                           "defaultReasoningEffort": "low"}}], "nextCursor": None}}
+        print(json.dumps({{"id": thread["id"], "result": page}}), flush=True)
+        thread = read()
+    assert thread["method"] in ("thread/start", "thread/resume")
     thread_config = thread["params"].get("config")
     assert isinstance(thread_config, dict)
     managed_keys = [
         key for key in thread_config if key.startswith("mcp_servers.cao_managed_")
     ]
     assert len(managed_keys) == 1
-    assert set(thread_config) == set(managed_keys)
+    assert set(thread_config) - {{"model_reasoning_effort"}} == set(managed_keys)
     managed_key = managed_keys[0]
     server_name = managed_key.removeprefix("mcp_servers.")
     scoped_server = thread_config[managed_key]
@@ -157,6 +163,9 @@ else:
         }},
     }}), flush=True)
     delivery = read()
+    if delivery["method"] == "mcpServerStatus/list":
+        print(json.dumps({{"id": delivery["id"], "result": {{"data": [], "nextCursor": None}}}}), flush=True)
+        delivery = read()
     Path(os.environ["CAO_RUNNER_CONTRACT_RECORD"]).write_text(
         json.dumps(
             {{
@@ -270,8 +279,9 @@ def _assert_record(record: Path, socket_path: str, ticket: str) -> dict[str, Any
     return parsed
 
 
+@pytest.mark.parametrize("mode", ["unmanaged", "new", "resume"])
 def test_claude_real_process_launches_injected_stdio_bridge_additively(
-    tmp_path: Path,
+    tmp_path: Path, mode: str,
 ) -> None:
     server, thread, listener, settings, service, cao = _start_server(tmp_path)
     try:
@@ -282,6 +292,10 @@ def test_claude_real_process_launches_injected_stdio_bridge_additively(
             runtime, broker, ticket = await _runtime_with_broker(
                 service, cao, settings, "claude", [sys.executable, str(script)], record
             )
+            if mode != "unmanaged":
+                runtime["managed_worker_spec"] = {"id": "contract", "effective_model": "default",
+                                                  "effective_reasoning_effort": "default"}
+                runtime["native_session_id"] = "contract-claude" if mode == "resume" else ""
             try:
                 result = await ClaudeAdapter(settings).dispatch(
                     runtime, {"kind": "instruction", "payload": {"message": "go"}}
@@ -293,7 +307,11 @@ def test_claude_real_process_launches_injected_stdio_bridge_additively(
         result, runtime, ticket = asyncio.run(exercise())
 
         assert result.success
-        _assert_record(record, str(runtime["enrollment_capability_socket"]), ticket)
+        parsed = _assert_record(record, str(runtime["enrollment_capability_socket"]), ticket)
+        if mode != "unmanaged":
+            argv = parsed["argv"]
+            assert argv[argv.index("--model") + 1] == "default" and "--effort" not in argv
+            assert ("--resume" in argv) == (mode == "resume")
     finally:
         server.should_exit = True
         thread.join(timeout=10)
@@ -301,7 +319,8 @@ def test_claude_real_process_launches_injected_stdio_bridge_additively(
         assert not thread.is_alive()
 
 
-def test_codex_real_process_binds_stdio_bridge_to_exact_thread(tmp_path: Path) -> None:
+@pytest.mark.parametrize("mode", ["unmanaged", "new", "resume"])
+def test_codex_real_process_binds_stdio_bridge_to_exact_thread(tmp_path: Path, mode: str) -> None:
     server, thread, listener, settings, service, cao = _start_server(tmp_path)
     try:
         script = tmp_path / "fake-codex-app-server.py"
@@ -316,6 +335,10 @@ def test_codex_real_process_binds_stdio_bridge_to_exact_thread(tmp_path: Path) -
                 [sys.executable, str(script)],
                 record,
             )
+            if mode != "unmanaged":
+                runtime["managed_worker_spec"] = {"id": "contract", "effective_model": "default",
+                                                  "effective_reasoning_effort": "default"}
+                runtime["native_session_id"] = "contract-thread" if mode == "resume" else ""
             try:
                 result = await CodexAppServerAdapter(settings).dispatch(
                     runtime,
@@ -337,13 +360,19 @@ def test_codex_real_process_binds_stdio_bridge_to_exact_thread(tmp_path: Path) -
         parsed = _assert_record(record, str(runtime["enrollment_capability_socket"]), ticket)
         assert parsed["argv"] == []
         recorded_thread = parsed["thread"]
-        assert recorded_thread["method"] == "thread/start"
+        assert recorded_thread["method"] == ("thread/resume" if mode == "resume" else "thread/start")
         config = recorded_thread["params"]["config"]
         managed_keys = [
             key for key in config if key.startswith("mcp_servers.cao_managed_")
         ]
         assert len(managed_keys) == 1
-        assert set(config) == set(managed_keys)
+        if mode != "unmanaged":
+            assert recorded_thread["params"]["model"] == "current"
+            assert config["model_reasoning_effort"] == "low"
+            assert parsed["delivery"]["params"]["model"] == "current"
+            assert parsed["delivery"]["params"]["effort"] == "low"
+        else:
+            assert set(config) == set(managed_keys)
         assert (
             config[managed_keys[0]]
             == parsed["config"]["mcpServers"]["cao_control_plane"]

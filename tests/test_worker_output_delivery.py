@@ -14,6 +14,7 @@ from cao_control_plane.database import Database, utc_after, utc_now
 from cao_control_plane.errors import AuthorizationError, ConflictError, NotFoundError
 from cao_control_plane.mcp import MCPServer
 from cao_control_plane.models import (
+    AckInput,
     ArtifactContentReadInput,
     ArtifactInput,
     BoundaryDispositionInput,
@@ -499,6 +500,37 @@ def test_provider_capture_does_not_depend_on_worker_mcp_bootstrap(system) -> Non
     assert failed["worker_outputs"][-1]["boundary_id"] == failed["open_boundaries"][0]["id"]
     with pytest.raises(ConflictError):
         _review(service, actor, work)
+
+
+def test_related_task_result_updates_the_single_pending_supervisor_notice(system):
+    service = system["service"]
+    cao, work, binding = _capture_fixture(system)
+    main = _event(kind="turn_end", item_id="main-result", status="completed", text="Started task.")
+    terminal = service.observe_worker_output(**binding, event=main)
+    original = dict(service.db.fetchone(
+        "SELECT * FROM message_deliveries WHERE message_id=?", (binding["delivery_message_id"],)
+    ))
+    final = _event(item_id="task-result", text="The task finished.", parent_result_id="main-result")
+    with pytest.raises(ConflictError):
+        service.observe_worker_output(**binding, event=replace(final, parent_result_id="foreign"))
+    with pytest.raises(ConflictError):
+        service.observe_worker_output(**binding, event=replace(final, parent_result_id=""))
+    related = service.observe_worker_output(**binding, event=final)
+    assert service.observe_worker_output(**binding, event=final) == related
+    assert service.get_work(work["id"], actor=cao)["open_boundaries"] == []
+    _finalize_successful_capture(service, binding)
+    receipt = service.db.fetchone("SELECT * FROM worker_output_receipts WHERE id=?", (terminal["id"],))
+    notice = service.db.fetchone("SELECT payload_json FROM messages WHERE id=?", (receipt["notification_message_id"],))
+    refs = json.loads(notice["payload_json"])["output_refs"]
+    assert [(ref["output_id"], ref["digest"]) for ref in refs] == [
+        (terminal["id"], terminal["digest"]), (related["id"], related["digest"])
+    ]
+    assert len(service.get_work(work["id"], actor=cao)["open_boundaries"]) == 1
+    with pytest.raises(ConflictError):
+        service.observe_worker_output(**binding, event=replace(final, item_id="late"))
+    assert dict(service.db.fetchone(
+        "SELECT * FROM message_deliveries WHERE message_id=?", (binding["delivery_message_id"],)
+    )) == original
 
 
 def test_provider_terminal_cannot_steal_work_before_dispatcher_success_settlement(system) -> None:
@@ -1248,6 +1280,122 @@ def test_optional_structured_report_keeps_its_boundary_and_claim(system) -> None
     assert current["current_attempt"]["completion_claim"] == original_claim
     assert [item["id"] for item in current["open_boundaries"]] == [original_boundary["id"]]
     assert current["open_boundaries"][0]["kind"] == "completion"
+
+
+def _decide_report_during_capture(system, actor, work, kind):
+    service = system["service"]
+    attempt = work["current_attempt"]
+    report = service.report(system["worker"], attempt["id"], ReportInput(
+        kind=kind, expected_goal_version=work["goal_version"],
+        expected_goal_packet_digest=attempt["goal_packet_digest"],
+        expected_task_packet_digest=attempt["task_packet_digest"],
+        expected_generation=work["generation"], summary="A decision is needed.",
+    ))
+    notice = report["report_receipt"]["message_id"]
+    boundary = report["open_boundaries"][0]["id"]
+    service.acknowledge(actor, AckInput(message_ids=[notice]))
+    _dispose(service, actor, work, kind="correct")
+    return boundary, notice
+
+
+@pytest.mark.parametrize("kind", ["question", "blocker"])
+def test_settlement_reuses_report_decided_during_its_dispatch(system, kind: str) -> None:
+    service = system["service"]
+    actor, work, binding = _capture_fixture(system)
+    early_input = None
+    if kind == "question":
+        # This input predates the report in the queue, but executes after it.
+        early_input = _queued_successor(system, actor, work, kind="instruction")
+    boundary, notice = _decide_report_during_capture(system, actor, work, kind)
+    service.observe_worker_output(**binding, event=_event())
+    prior_messages = _row_count(service, "messages")
+    terminal = _terminal(service, binding, text=_event().text)
+    assert (terminal["boundary_id"], terminal["notification_message_id"]) == (boundary, notice)
+    assert _row_count(service, "messages") == prior_messages
+    assert service.read_worker_output(actor, _read_request(work, terminal))["content"] == _event().text
+    command = service.db.fetchone(
+        "SELECT id FROM messages WHERE attempt_id=? AND idempotency_key=?",
+        (binding["attempt_id"], f"boundary:{boundary}"),
+    )
+    successor = _begin_successor_capture(service, binding, early_input or command["id"])
+    service.observe_worker_output(**successor, event=_event(turn_id="successor-provider-turn"))
+    next_result = _terminal(service, successor, turn_id="successor-provider-turn")
+    assert next_result["boundary_id"] != boundary
+    assert bool(next_result["boundary_id"]) == (early_input is None)
+    assert next_result["notification_message_id"] and next_result["notification_message_id"] != notice
+
+
+def test_distinct_task_result_after_decided_report_still_notifies(system) -> None:
+    service = system["service"]
+    actor, work, binding = _capture_fixture(system)
+    _, report = _decide_report_during_capture(system, actor, work, "question")
+    terminal = _terminal(service, binding, settle=False, item_id="main", text="Task started.")
+    result = service.observe_worker_output(
+        **binding, event=_event(item_id="task", text="New task result.", parent_result_id="main")
+    )
+    _finalize_successful_capture(service, binding)
+    notice = service.db.fetchone(
+        "SELECT m.id,m.payload_json FROM messages m JOIN worker_output_receipts o "
+        "ON o.notification_message_id=m.id WHERE o.id=?", (terminal["id"],)
+    )
+    assert notice["id"] != report
+    assert result["id"] in [ref["output_id"] for ref in json.loads(notice["payload_json"])["output_refs"]]
+
+
+@pytest.mark.parametrize("emit_message", [False, True])
+def test_provider_result_text_is_available_as_a_final_answer(system, emit_message: bool) -> None:
+    service = system["service"]
+    actor, work, binding = _capture_fixture(system)
+    if emit_message:
+        service.observe_worker_output(**binding, event=_event(phase="unspecified"))
+    terminal = _terminal(service, binding, text=_event().text)
+    notice = service.db.fetchone(
+        "SELECT payload_json FROM messages WHERE id=?", (terminal["notification_message_id"],)
+    )
+    refs = json.loads(notice["payload_json"])["output_refs"]
+    assert len(refs) == 1
+    request = _read_request(work, terminal, output_id=refs[0]["output_id"])
+    assert service.read_worker_output(actor, request)["content"] == _event().text
+    facts = service.get_work(work["id"])["provider_response"]["current"]
+    assert facts["final_output_state"] == "available"
+    assert facts["readable_final_items"] == 1
+    assert facts["readable_commentary_items"] == 0
+
+
+def test_recorded_responses_display_existing_terminal_text_without_rewriting_history(system) -> None:
+    service = system["service"]
+    actor, work, binding = _capture_fixture(system)
+    source = _queued_successor(system, actor, work, kind="instruction")
+    for turn, text in (("original", "First result"), ("follow-up", "Second result")):
+        if turn == "follow-up":
+            binding = _begin_successor_capture(service, binding, source)
+        service.observe_worker_output(**binding, event=_event(
+            turn_id=turn, item_id="comment", phase="commentary", text="Checking the work",
+        ))
+        service.observe_worker_output(**binding, event=_event(
+            turn_id=turn, item_id="echo", phase="unspecified", text=text,
+        ))
+        _terminal(service, binding, turn_id=turn, text=text)
+
+    # Model the previously recorded format, including a report count frozen at settlement.
+    service.db.execute(
+        "UPDATE events SET data_json=json_set(data_json, "
+        "'$.response_evidence.final_output_state','absent', "
+        "'$.response_evidence.readable_final_items',0, "
+        "'$.response_evidence.readable_commentary_items',2, "
+        "'$.response_evidence.worker_reports.progress',1) "
+        "WHERE event_type='worker_output.settled'"
+    )
+    records = "SELECT data_json FROM events WHERE event_type='worker_output.settled' ORDER BY sequence"
+    original_records = [row["data_json"] for row in service.db.fetchall(records)]
+    assert len(original_records) == 2
+    facts = service.get_work(work["id"])["provider_response"]
+    for response in (facts["previous"], facts["current"]):
+        assert response["final_output_state"] == "available"
+        assert response["readable_final_items"] == response["readable_commentary_items"] == 1
+        assert response["record_availability"] == "recorded"
+        assert response["worker_reports"]["progress"] == 1
+    assert [row["data_json"] for row in service.db.fetchall(records)] == original_records
 
 
 def test_corrected_output_continues_same_attempt_and_releases_next_input_lane(system) -> None:

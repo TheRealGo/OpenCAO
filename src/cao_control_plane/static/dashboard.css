@@ -292,6 +292,9 @@ button:disabled { cursor: wait; opacity: .6; }
 .work-reader { min-width: 0; max-height: 70vh; overflow-y: auto; overscroll-behavior: contain; scrollbar-gutter: stable; padding: 1rem 1rem 1.5rem 1.5rem; }
 .work-reader .work-summary { margin: 0; padding: 0 0 1rem; border: none; border-radius: 0; }
 .reader-toolbar { display: flex; justify-content: space-between; gap: .8rem; align-items: flex-start; margin-bottom: 1rem; }
+.reader-toolbar { flex-wrap: wrap; }
+.reader-toolbar .reading-meta { margin-right: auto; }
+.session-link { color: var(--accent); font-size: .82rem; font-weight: 600; }
 .reader-toolbar > button { font-size: .77rem; }
 .timeline-title { margin: 1.5rem 0 .5rem; padding-top: 1.25rem; border-top: 1px solid var(--line); font-size: .95rem; }
 .exchange { padding: .4rem 0 .6rem 1rem; border-left: 2px solid var(--line); }

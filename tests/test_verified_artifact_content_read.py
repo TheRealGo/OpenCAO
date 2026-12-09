@@ -403,6 +403,35 @@ def test_artifact_read_denies_foreign_or_unattached_cao_without_audit(system) ->
     )
 
 
+def test_supervisor_handoff_directs_decision_reads_without_granting_work_access(system) -> None:
+    service = system["service"]
+    attachment, owner = _attached_cao(system, thread_id="outgoing-supervisor", project_marker="a")
+    _, successor = _attached_cao(
+        system, thread_id="incoming-supervisor", project_marker="a"
+    )
+    server = MCPServer(service)
+    guidance = server.discover(owner)["instructions"]
+    material_guidance = "full decision text and each attachment"
+    assert material_guidance in guidance
+    assert material_guidance not in server.discover(system["worker"])["instructions"]
+
+    work, artifact = _reported_artifact(
+        system,
+        attachment,
+        content=b"exact decision text",
+        media_type="text/plain",
+        key="handoff-source",
+    )
+    arguments = _read_arguments(work, artifact)
+    result = server.call_tool(owner, "cao_read_artifact", arguments)
+    assert result["content"] == "exact decision text"
+    with pytest.raises(AuthorizationError) as denied:
+        server.call_tool(successor, "cao_get_work", {"work_item_id": work["id"]})
+    assert "formal handoff" in denied.value.details["next_action"]
+    with pytest.raises(NotFoundError):
+        server.call_tool(successor, "cao_read_artifact", arguments)
+
+
 def test_artifact_read_rechecks_current_attachment_generation(system) -> None:
     attachment, actor = _attached_cao(system, thread_id="artifact-generation", project_marker="a")
     work, artifact = _reported_artifact(

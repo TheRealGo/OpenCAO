@@ -1,0 +1,2 @@
+#!/bin/sh
+exec "$CAO_WORKER_PYTHON" -P -m cao_control_plane.worker_model_cli "$@"

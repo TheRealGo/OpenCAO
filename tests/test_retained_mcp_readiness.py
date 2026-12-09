@@ -43,8 +43,9 @@ def _retained_dispatch(settings, tmp_path, monkeypatch, snapshot, *, notificatio
                 }})
                 result = {"thread": {"id": "retained-thread"}}
             elif method == "mcpServerStatus/list":
-                if snapshot == "unsupported":
-                    self.feed({"id": request["id"], "error": {"code": -32601, "message": "unsupported"}})
+                if snapshot in ("unsupported", "pending"):
+                    if snapshot == "unsupported":
+                        self.feed({"id": request["id"], "error": {"code": -32601, "message": "unsupported"}})
                     self.feed({"method": "mcpServer/startupStatus/updated", "params": {
                         "threadId": "retained-thread", "name": name, "status": "ready",
                     }})
@@ -116,8 +117,9 @@ def test_retained_snapshot_never_accepts_cached_or_unusable_catalogs(settings, t
     assert "private-provider-body" not in repr(failure.value)
 
 
-def test_retained_status_read_cannot_veto_an_exact_ready_notification(settings, tmp_path, monkeypatch):
-    run, calls, _ = _retained_dispatch(settings, tmp_path, monkeypatch, "unsupported")
+@pytest.mark.parametrize("snapshot", ["unsupported", "pending"])
+def test_retained_status_read_cannot_veto_an_exact_ready_notification(settings, tmp_path, monkeypatch, snapshot):
+    run, calls, _ = _retained_dispatch(settings, tmp_path, monkeypatch, snapshot)
     result = run()
     assert result.success and result.metadata["mcp_startup_readiness_source"] == "notification"
     assert sum(method == "mcpServerStatus/list" for method, _ in calls) == 1

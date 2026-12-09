@@ -41,8 +41,10 @@ class _LocalCompletionModel(_CatalogTurnModelServer):
         )
 
 
-@pytest.mark.parametrize("provider", ["path", "bundled"])
-def test_real_retained_thread_uses_its_current_connection_after_a_missed_transition(tmp_path: Path, provider: str) -> None:
+@pytest.mark.parametrize(("provider", "slow_catalog"), [("path", False), ("bundled", False), ("bundled", True)])
+def test_real_retained_thread_uses_its_current_connection_after_a_missed_transition(
+    tmp_path: Path, provider: str, slow_catalog: bool,
+) -> None:
     executable = (_installed_codex() if provider == "path" else next(
         (str(path) for path in _BUNDLED_CODEX_EXECUTABLES if path.is_file() and os.access(path, os.X_OK)), None,
     ))
@@ -78,16 +80,20 @@ def test_real_retained_thread_uses_its_current_connection_after_a_missed_transit
                 return
             super()._observe_notification(value)
 
-        async def request(self, method: str, params: Any, **kwargs: Any) -> tuple[int, dict[str, Any]]:
-            if method == "mcpServerStatus/list":
+        async def send(self, payload: Any) -> None:
+            if payload.get("method") == "mcpServerStatus/list":
+                params = payload["params"]
                 assert params["serverName"] == name and params["threadId"] == native
                 self.status_reads += 1
-            return await super().request(method, params, **kwargs)
+            await super().send(payload)
 
     def config(epoch: str) -> dict[str, Any]:
+        args = [str(server), name, epoch, str(tmp_path / f"{epoch}.json")]
+        if slow_catalog and epoch == "replacement":
+            args.append("4.2")
         return _codex_thread_mcp_config({"mcpServers": {"cao_control_plane": {
             "command": sys.executable,
-            "args": [str(server), name, epoch, str(tmp_path / f"{epoch}.json")],
+            "args": args,
         }}}, server_name=name, startup_timeout_seconds=30)
 
     async def connect() -> Rpc:
@@ -134,17 +140,19 @@ def test_real_retained_thread_uses_its_current_connection_after_a_missed_transit
             _, result = await second.request("thread/resume", {"threadId": native, "excludeTurns": True,
                 "cwd": str(tmp_path), "config": config("replacement")})
             assert result["thread"]["id"] == native
-            deadline = asyncio.get_running_loop().time() + 30
-            while second.dropped == 0:
-                value = await second.read_line(deadline - asyncio.get_running_loop().time())
-                second._observe_notification(value)
-                await second._handle_server_request(value)
+            if not slow_catalog:
+                deadline = asyncio.get_running_loop().time() + 30
+                while second.dropped == 0:
+                    value = await second.read_line(deadline - asyncio.get_running_loop().time())
+                    second._observe_notification(value)
+                    await second._handle_server_request(value)
             source = await second.wait_for_mcp_server_ready(name, 30, thread_id=native, query_current_status=True)
-            assert source == "thread_status" and second.status_reads == 1 and second.dropped > 0
+            assert source == "thread_status" and second.status_reads == 1
             _, invoked = await second.request("mcpServer/tool/call", {"threadId": native,
                 "server": name, "tool": f"probe_{name}", "arguments": {}})
             assert invoked["structuredContent"]["marker"] == "replacement"
             await complete_turn(second)
+            assert second.dropped > 0
         finally:
             await _terminate_runtime_process(second.process)
 

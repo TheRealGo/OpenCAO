@@ -370,10 +370,10 @@ def _new_worker_thread_schema() -> dict[str, Any]:
                 )
             ),
             "reasoning_effort": _string(
-                enum=["low", "medium", "high", "xhigh", "max", "ultra"],
+                enum=["default", "low", "medium", "high", "xhigh", "max", "ultra"],
                 description=(
-                    "Optional exact effort. Omit it to use the selected runner "
-                    "profile's configured default."
+                    "Optional effort requested by the user. Omit model and effort for the "
+                    "runner's defaults. The built-in profiles follow the provider's current defaults."
                 ),
             ),
             "name": _string(
@@ -1521,6 +1521,7 @@ def _conversation_work_projection(value: Mapping[str, Any]) -> dict[str, Any]:
         assignment_delivery = attempt.get("assignment_delivery")
         if isinstance(assignment_delivery, Mapping):
             result["current_attempt"]["assignment_delivery"] = {
+                **({"message_id": assignment_delivery["message_id"]} if assignment_delivery.get("message_id") else {}),
                 "state": str(assignment_delivery.get("state", "")),
                 "outcome": str(assignment_delivery.get("outcome", "")),
                 "mcp_authority_boundary": str(
@@ -1548,6 +1549,12 @@ def _conversation_work_projection(value: Mapping[str, Any]) -> dict[str, Any]:
                     else None
                 ),
                 "safety_reason": str(assignment_delivery.get("safety_reason", "")),
+            }
+        unissued = attempt.get("last_unissued_followup")
+        if isinstance(unissued, Mapping):
+            result["current_attempt"]["last_unissued_followup"] = {
+                key: sanitize_operator_text(unissued.get(key))
+                for key in ("kind", "outcome", "boundary_id", "disposition_id")
             }
         completion_claim = attempt.get("completion_claim")
         if isinstance(completion_claim, Mapping) and completion_claim:
@@ -1627,6 +1634,7 @@ def _conversation_work_projection(value: Mapping[str, Any]) -> dict[str, Any]:
     if isinstance(recovery, Mapping):
         result["system_recovery"] = {
             "owner": "cao", "requester_action_required": False,
+            **({"provider_reset_at": recovery["provider_reset_at"]} if recovery.get("provider_reset_at") else {}),
             **{field: sanitize_operator_text(recovery.get(field)) for field in (
                 "boundary_id", "message_id", "reason", "recovery_plan", "resume_condition",
                 "waiting_since", "notification_state",
@@ -1703,8 +1711,15 @@ def _conversation_message_projection(value: Mapping[str, Any]) -> dict[str, Any]
         if isinstance(payload, Mapping)
         else {}
     )
+    if value.get("delivery_state") == "history_only" and isinstance(payload, Mapping):
+        safe_payload["summary"] = evidence_text(payload.get("summary"))
     if isinstance(payload, Mapping) and payload.get("action") == "purpose_continuation":
         safe_payload["action"] = "purpose_continuation"
+    if isinstance(payload, Mapping) and payload.get("action") == "purpose_observation_due":
+        safe_payload.update(
+            {key: sanitize_operator_text(str(payload.get(key) or ""))
+             for key in ("action", "resume_at", "resume_condition")}
+        )
     if isinstance(payload, Mapping) and payload.get("action") == "worker_output":
         safe_payload["action"] = "worker_output"
         output_id = _supervision_public_id(payload.get("output_id"))
@@ -1735,11 +1750,11 @@ def _conversation_message_projection(value: Mapping[str, Any]) -> dict[str, Any]
         )
     return {
         "id": str(value.get("id", "")),
-        "work_item_id": str(value.get("work_item_id", "")),
-        "attempt_id": str(value.get("attempt_id", "")),
+        "work_item_id": str(value.get("work_item_id") or ""),
+        "attempt_id": str(value.get("attempt_id") or ""),
         "sequence": int(value.get("sequence", 0)),
         "kind": str(value.get("kind", "")),
-        "goal_version": int(value.get("goal_version", 0)),
+        "goal_version": int(value.get("goal_version") or 0),
         "payload_digest": str(value.get("payload_digest", "")),
         "payload": safe_payload,
         "created_at": str(value.get("created_at", "")),
@@ -1847,8 +1862,24 @@ def _conversation_managed_worker_projection(value: Mapping[str, Any]) -> dict[st
     }
     result["worker_thread_id"] = thread_id
     result["worker_purpose"] = _conversation_purpose_projection(value.get("worker_purpose"))
-    result["purpose_supervision"] = value.get("purpose_supervision", {"state": "none", "count": 0, "resume_at": None})
+    supervision = dict(value.get("purpose_supervision") or {"state": "none", "count": 0, "resume_at": None})
+    if pause := supervision.get("resume_decision"):
+        supervision["resume_decision"] = {
+            **pause, "reason": sanitize_operator_text(pause.get("reason"), limit=2000) or "",
+            "resume_condition": sanitize_operator_text(pause.get("resume_condition"), limit=2000) or "",
+        }
+    result["purpose_supervision"] = supervision
     result["supervision_guidance"] = PURPOSE_GUIDANCE
+    if pause:
+        result["supervision_guidance"] += (
+            " Use resume_decision with cao_record_purpose_next_action(kind=resume) when the requester resumes "
+            "the purpose or the recorded requester-authorized condition is fulfilled. Cite what changed."
+        )
+    if supervision.get("inherited_capacity_available"):
+        result["supervision_guidance"] += (
+            " Provider capacity has been observed in the scope of this inherited wait. Read the formal handoff "
+            "and decide the next authorized action on this Worker."
+        )
     purpose_status = value.get("purpose_status")
     if purpose_status == "invalid":
         result["purpose_status"] = "invalid"
@@ -1910,6 +1941,14 @@ def _conversation_worker_instruction_result(value: Mapping[str, Any]) -> dict[st
     """Expose one queued sealed instruction without its runtime route."""
 
     result = _conversation_worker_thread_result(value)
+    if value.get("waiting_for_current_turn") is True:
+        result["waiting_for_current_turn"] = True
+        result["delivery_guidance"] = (
+            "The running turn keeps its current task. This instruction starts after that turn ends. "
+            "For a requester-directed stop with a recoverable checkpoint or independently running job, "
+            "keep the queued cleanup and use cao_cancel on the superseded Work once its handles are saved. "
+            "Verify the saved result and any requested resource release before Finish."
+        )
     result["delivery_state"] = (
         str(value.get("delivery_state"))
         if str(value.get("delivery_state", ""))
@@ -3602,7 +3641,10 @@ class MCPServer:
                 "Reason from durable Work, Boundary, and Delivery state before mutating it. "
                 "Classify conversation, Work, Worker-thread, runtime-recovery, and shared-system "
                 "lifecycles separately. Never choose a runtime/session or blindly retry an "
-                "unknown outcome; requester acceptance remains separate from CAO review."
+                "unknown outcome; requester acceptance remains separate from CAO review. "
+                "At supervisor handoff, link the full decision text and each attachment for "
+                "pending approvals. The successor opens and verifies the referenced versions "
+                "before presenting those decisions."
             )
         elif role == PrincipalRole.DASHBOARD.value:
             instructions = (
@@ -4490,6 +4532,14 @@ class MCPServer:
                 BoundaryDispositionInput.model_validate(disposition_values),
                 expected_work_item_id=(str(work_item_id) if work_item_id is not None else None),
             )
+            if task_scoped_cao and result["kind"] in {"wait_user", "wait_system", "pause"}:
+                result = {
+                    **result,
+                    "processing_instructions": (
+                        "Leave the requester-facing message to the separate notification for this disposition. "
+                        "Finish handling the source report."
+                    ),
+                }
             return _conversation_task_projection(result) if task_scoped_cao else result
         if name == "cao_resolve_delivery":
             message_id = str(values.pop("message_id"))

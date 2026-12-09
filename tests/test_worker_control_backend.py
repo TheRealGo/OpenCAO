@@ -207,8 +207,8 @@ def test_minimal_new_creates_only_empty_worker_lineage(
     assert (thread["state"], int(thread["generation"])) == ("active", 1)
     assert spec["worker_profile_id"] == "codex"
     assert spec["adapter"] == "codex-app-server"
-    assert spec["requested_model"] == "gpt-5.6-terra"
-    assert spec["requested_reasoning_effort"] == "medium"
+    assert spec["requested_model"] == "default"
+    assert spec["requested_reasoning_effort"] == "default"
     assert len(epochs) == 1
     assert (int(epochs[0]["generation"]), int(epochs[0]["connection_generation"])) == (
         1,
@@ -228,6 +228,25 @@ def test_minimal_new_creates_only_empty_worker_lineage(
         )
     assert str(directory) not in data_dump
     assert directory.name not in created["name"]
+
+
+def test_retry_new_after_profile_upgrade_keeps_original_worker(system, tmp_path):
+    service = system["service"]
+    actor = _attached(service, system["cao"], suffix="upgrade")
+    current = service.settings
+    previous = replace(current.managed_worker_profile("codex"), default_model="previous",
+                       reasoning_efforts=("medium", "high"))
+    service.settings = replace(current, managed_worker_profiles=(previous,))
+    directory = tmp_path / "prior-worker"
+    directory.mkdir()
+    request = NewWorkerThreadInput(working_directory=str(directory), idempotency_key="before-update")
+    old = service.new_worker_thread(actor, request)
+    service.settings = current
+    assert service.new_worker_thread(actor, request) == old
+    _, spec, _ = _thread_rows(service, old["worker_thread_id"])
+    assert (spec["requested_model"], spec["requested_reasoning_effort"]) == ("previous", "medium")
+    with pytest.raises(ConflictError):
+        service.new_worker_thread(actor, request.model_copy(update={"model": "default"}))
 
 
 @pytest.mark.parametrize(
