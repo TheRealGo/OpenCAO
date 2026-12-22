@@ -136,10 +136,26 @@ source .venv/bin/activate
 cat "$HOME/.local/state/cao-a2a/codex-mcp.toml"
 ```
 
-Add that MCP server section to your Codex configuration, preserving other
-settings. If a `cao_control_plane` section already exists, update that one
-section rather than adding a duplicate. Setup does not edit Codex configuration
-for you. Reload the MCP connection in Codex after saving it.
+Open the cloned OpenCAO repository as your supervisor project in Codex. Review
+the project before trusting it. Start the supervisor conversation here so Codex
+can load [AGENTS.md](AGENTS.md) and the [project hook](.codex/hooks.json).
+A conversation in an unrelated project can reach the same server without
+receiving these instructions or the polling protection.
+
+Merge the generated server section into this project's local
+`.codex/config.toml`. Preserve other settings and update any existing
+`cao_control_plane` entry in place. Also merge the setting from
+[the project example](.codex/config.example.toml) into the same file.
+
+```toml
+[features]
+mcp_connection_sharing = false
+```
+
+If `[features]` exists, add or update only the key. This gives each supervisor
+conversation its [own connection](docs/attachment-bootstrap-capability.md#replaceable-connections-and-bounded-failure).
+A shared connection can cause a second conversation to fail at `cao_start`.
+Keep machine-specific paths out of Git. Reload the connection after saving.
 
 The generated command contains the absolute Python executable and the exact
 CAO configuration file. This also works when the desktop application's `PATH`
@@ -147,7 +163,46 @@ does not include the virtual environment. The ordinary bridge starts without
 a bearer; it obtains a conversation-scoped credential through the owner-local
 attachment socket and holds it only in memory.
 
-In your existing Codex conversation, ask CAO to use this sequence:
+### Finish supervisor setup
+
+`cao-a2a setup` creates the local service configuration. It leaves Codex trust
+decisions and the following steps to you. Run commands from this checkout
+with its `.venv` active.
+
+**Prevent polling while a Worker is working.** The checkout includes a
+`PreToolUse` hook for Bash. In the Codex CLI for this project, open
+`/hooks`, inspect the command and trust the project hook if it matches the
+checkout. It uses Git to locate `.venv/bin/python`. Keep the checkout and
+virtual environment together. During a delegated task it blocks checks such as
+`git status` in that Worker's directory. The supervisor can still read other
+reports. See [what the hook covers](docs/cao-operator-runbook.md#operate-as-one-bounded-loop).
+
+**Enable personal preference capture and recall.** To use this feature, print
+the definitions for this installation. For a custom installation, substitute
+the same config file you passed to `setup`.
+
+```bash
+cao-adaptation --control-plane-config "$HOME/.config/cao-a2a/config.toml" hooks-config
+```
+
+This prints JSON. It does not install hooks. Review the commands and merge the
+four event entries under `hooks` into your local Codex hooks file (normally
+`~/.codex/hooks.json`). Keep existing handlers and register each command only
+once. Leave the project's `PreToolUse` in place. Never commit generated paths,
+trust records or preferences. In [Codex `/hooks`](https://learn.chatgpt.com/docs/hooks),
+review and trust the exact commands for `UserPromptSubmit`, `Stop`,
+`SessionStart` and `PostCompact`. Review them again if the installation moves.
+
+After connecting with `cao_start` and listing Workers, give CAO a harmless
+formatting preference. Check that it records the preference and recalls it
+on a related request in a fresh attached conversation. CAO decides what to
+retain. [Personal preferences](docs/cao-operator-runbook.md#capture-personal-feedback-at-the-conversation-boundary)
+are private to the owner. [Work memory](docs/cao-operator-runbook.md#recall-experience-before-deciding)
+also supports explicit search without these hooks.
+
+### Check the supervisor connection
+
+In the supervisor conversation, ask CAO to use this sequence:
 
 1. Read the current `CODEX_THREAD_ID`, call `cao_start` with that exact ID, and
    confirm attachment with `cao_list_managed_workers`.
@@ -172,7 +227,7 @@ Worker completion claim alone is not evidence of accepted completion.
 
 Model access belongs to your Codex or Claude account. Pass an exact provider
 model ID or alias when creating a Worker; no CAO model registration is required.
-If omitted, CAO uses the runner's `default_model` (`gpt-5.6-terra` for Codex).
+The built-in profiles use the provider’s default model and effort when omitted.
 See [managed Worker provisioning](docs/managed-worker-provisioning.md)
 for profile and lifecycle details. Administrative `agent create`, `runtime
 register`, and `work assign` commands are advanced interfaces; ordinary Work
@@ -202,6 +257,26 @@ credentials; see [Dashboard operator edge](docs/dashboard-operator-edge.md).
 It is separate from this local quickstart. The repository includes no account,
 domain, access policy, tunnel credential, or deployed Dashboard belonging to its
 author.
+
+### Dashboard features that need separate setup
+
+- **Open a Worker conversation.** On the Mac that owns the installation, run
+  `cao-dashboard install-session-opener` once. For a custom installation append
+  `--config PATH`. For Claude sessions, install Claude Code first and sign in
+  to Claude Desktop. Select a retained Work under **作業の履歴**, click
+  **このセッションを開く** and verify that the matching conversation opens.
+  See [session opener setup](docs/dashboard-read-model.md#open-a-worker-session-on-the-cao-mac).
+- **Access the Dashboard from Codex.** Open the local Dashboard with
+  `cao-a2a dashboard-link`. The generated MCP configuration omits the optional
+  read-only snapshot server. The `cao_show_dashboard` check requires a
+  configured HTTPS deployment and `enable_dashboard_access_probe = true` in
+  the `[dashboard]` section. Local-only installs can return
+  `dashboard_access_not_configured` while the browser works normally.
+  See [Dashboard access](docs/dashboard-operator-edge.md#supervision-independence-invariant).
+- **Keep services running after the terminal closes.** `run-local` runs in
+  the foreground. For managed startup and remote access, follow the
+  [service deployment guide](docs/dashboard-operator-edge.md#owner-local-service-and-exposure-lifecycle)
+  with your own credentials.
 
 ## Verify and distribute the source
 
