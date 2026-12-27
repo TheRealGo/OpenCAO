@@ -790,7 +790,9 @@ def test_close_inventory_adoption_failure_blocks_before_launch_gate_is_returned(
         )
 
 
-def test_missing_registered_directory_reports_prelaunch_cause_in_same_cycle(system, tmp_path):
+def test_missing_registered_directory_reports_prelaunch_cause_in_same_cycle(
+    system, tmp_path, monkeypatch
+):
     from test_managed_worker_command_admission import _attached, _instruct, _new_thread
 
     service = system["service"]
@@ -799,6 +801,10 @@ def test_missing_registered_directory_reports_prelaunch_cause_in_same_cycle(syst
     work_id = _instruct(service, actor, thread, suffix="directory")["task"]["work_item_id"]
     directory = tmp_path / "managed-command-worker-directory"
     directory.rename(tmp_path / "moved")
+    monkeypatch.setattr(
+        "cao_control_plane.runtime._default_codex_app_server_command",
+        lambda: ["fixture-codex", "app-server", "--stdio"],
+    )
     dispatcher = Dispatcher(service, system["settings"])
     assert asyncio.run(dispatcher.run_once()) == 1
     work = service.get_work(work_id, actor)
