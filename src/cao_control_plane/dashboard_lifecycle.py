@@ -956,10 +956,22 @@ def _codex_launchagent_fixed_semantics(value: Mapping[str, object]) -> bool:
         for key, item in soft_limits.items()
     ):
         return False
+    keep_alive = value.get("KeepAlive")
+    run_at_load = value.get("RunAtLoad")
+    if run_at_load is False:
+        if not isinstance(keep_alive, Mapping) or set(keep_alive) != {"PathState"}:
+            return False
+        paths = keep_alive["PathState"]
+        if (
+            not isinstance(paths, Mapping)
+            or len(paths) != 1
+            or paths.get(os.fspath(canonical_codex_app_server_socket())) is not False
+        ):
+            return False
+    elif run_at_load is not True or keep_alive is not True:
+        return False
     return (
-        value.get("KeepAlive") is True
-        and value.get("RunAtLoad") is True
-        and value.get("ProcessType") == "Interactive"
+        value.get("ProcessType") == "Interactive"
         and value.get("ThrottleInterval") == 10
         and safe_log_path(value.get("StandardOutPath"))
         and safe_log_path(value.get("StandardErrorPath"))
@@ -3558,6 +3570,9 @@ def preflight_codex_app_server_mcp(
             socket_after.st_ino,
         ):
             raise RuntimeError("Codex app-server socket changed during peer attestation")
+        # A socket-conditional job can be dormant while the signed app owns the peer.
+        if peer.parent_pid is not None and peer.parent_pid > 1:
+            desktop_launchagent = None
         if desktop_launchagent is None:
             asid = _desktop_application_session(peer, executable, inspector, command_runner)
         else:

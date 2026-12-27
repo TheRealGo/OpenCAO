@@ -40,7 +40,7 @@ from .security import canonical_json as security_canonical_json
 from .security import contains_control_plane_secret
 from .worker_purpose import work_purpose_tx
 
-SCHEMA_VERSION = 53
+SCHEMA_VERSION = 55
 APPLICATION_ID = 0x43414F32  # "CAO2"
 
 
@@ -1500,6 +1500,25 @@ CREATE TABLE IF NOT EXISTS effect_grants (
     created_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS case_practices (
+    principal_id TEXT NOT NULL REFERENCES principals(id),
+    project_scope TEXT NOT NULL,
+    case_id TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    target TEXT NOT NULL,
+    action TEXT NOT NULL,
+    practice_json TEXT NOT NULL,
+    PRIMARY KEY(principal_id, case_id, revision)
+);
+
+CREATE TABLE IF NOT EXISTS effect_delegations (
+    grant_id TEXT PRIMARY KEY REFERENCES effect_grants(id) ON DELETE CASCADE,
+    case_id TEXT NOT NULL,
+    policy_json TEXT NOT NULL,
+    reserved INTEGER NOT NULL DEFAULT 0,
+    revoked_at TEXT
+);
+
 CREATE TABLE IF NOT EXISTS effect_operations (
     id TEXT PRIMARY KEY,
     principal_id TEXT NOT NULL REFERENCES principals(id),
@@ -1523,6 +1542,16 @@ CREATE TABLE IF NOT EXISTS effect_operations (
 );
 CREATE INDEX IF NOT EXISTS effect_operations_target_idx
     ON effect_operations(target, action, status);
+
+CREATE TABLE IF NOT EXISTS case_reservations (
+    operation_id TEXT PRIMARY KEY REFERENCES effect_operations(id) ON DELETE CASCADE,
+    principal_id TEXT NOT NULL,
+    case_id TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    FOREIGN KEY(principal_id, case_id, revision)
+        REFERENCES case_practices(principal_id, case_id, revision)
+);
+CREATE INDEX IF NOT EXISTS case_reservations_scope ON case_reservations(principal_id, case_id);
 
 CREATE TABLE IF NOT EXISTS a2a_task_map (
     task_id TEXT PRIMARY KEY,
@@ -5885,10 +5914,26 @@ def _assignment_is_unclaimed(
     ).fetchone() is None
 
 
+# The source Delivery can later be closed. The provider refusal remains bound
+# to its original input and route, never to a newer Assignment on that route.
+_AFTER_RATE_LIMITED_INPUT_SQL = """
+    EXISTS (
+        SELECT 1 FROM messages prior JOIN events receipt
+          ON receipt.aggregate_type='message' AND receipt.aggregate_id=prior.id
+        WHERE prior.attempt_id<>a.id AND prior.sequence<m.sequence
+          AND receipt.event_type IN ('runtime.provider_rate_limit_delivery_fenced','runtime.message_delivery_unknown')
+          AND json_valid(receipt.data_json)
+          AND json_extract(receipt.data_json,'$.failure_code')='runtime_provider_rate_limited'
+          AND json_extract(receipt.data_json,'$.runtime_session_id')=r.id
+          AND json_extract(receipt.data_json,'$.recipient_id')=a.worker_id
+    )
+"""
+
+
 def _retired_queued_assignment_is_proven(connection: sqlite3.Connection, attempt_id: str) -> bool:
-    """An exact sealed Assignment never left the queue before the controlled stop."""
+    """An exact sealed Assignment never left the queue before its route ended."""
     assignment = connection.execute(
-        """
+        f"""
         SELECT a.worker_id, a.work_item_id
         FROM attempts a
         JOIN runtime_sessions r ON r.id=a.runtime_session_id AND r.principal_id=a.worker_id
@@ -5904,8 +5949,9 @@ def _retired_queued_assignment_is_proven(connection: sqlite3.Connection, attempt
           AND json_extract(m.payload_json,'$.work_item_id')=a.work_item_id
           AND json_extract(m.payload_json,'$.task_packet_digest')=a.task_packet_digest
           AND json_extract(m.payload_json,'$.goal_packet_digest')=a.goal_packet_digest
-          AND EXISTS (SELECT 1 FROM events WHERE aggregate_type='runtime' AND aggregate_id=r.id
-                      AND event_type='runtime.connection_retired_for_restart')
+          AND (EXISTS (SELECT 1 FROM events WHERE aggregate_type='runtime' AND aggregate_id=r.id
+                       AND event_type='runtime.connection_retired_for_restart')
+               OR {_AFTER_RATE_LIMITED_INPUT_SQL})
           AND NOT EXISTS (SELECT 1 FROM runtime_credentials WHERE enrollment_id=e.id AND state='active')
           AND NOT EXISTS (SELECT 1 FROM runtime_enrollment_tickets
                           WHERE attempt_id=a.id OR (enrollment_id=e.id AND state='pending'))
@@ -8096,7 +8142,8 @@ def _ensure_delivery_reactivation_policy_schema(
 
 
 class Database:
-    def __init__(self, settings: Settings) -> None:
+    def __init__(self, settings: Settings, *, existing_only: bool = False) -> None:
+        self.existing_only = existing_only
         self.settings = settings
         self.path = settings.database_path
         self._schema_lock = threading.Lock()
@@ -8107,8 +8154,20 @@ class Database:
         # scan for another process modifying the same database.
         self._commit_condition = threading.Condition()
         self._commit_generation = 0
-        self.settings.ensure_directories()
-        self.initialize()
+        if existing_only:
+            # A one-shot maintenance client must never compete with the
+            # live dispatcher for migration/backfill or initialize a new DB.
+            path, _ = _checked_owner_sqlite_file(self.path)
+            with closing(read_only_sqlite_connection(path)) as conn:
+                conn.execute("BEGIN")
+                if (conn.execute("PRAGMA application_id").fetchone()[0] != APPLICATION_ID
+                        or conn.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION
+                        or not conn.execute("SELECT 1 FROM metadata WHERE key='schema_version' AND value=?",
+                                            (str(SCHEMA_VERSION),)).fetchone()):
+                    raise ValueError("Expected an existing, current CAO database")
+        else:
+            self.settings.ensure_directories()
+            self.initialize()
 
     def commit_generation(self) -> int:
         """Return the in-process generation of successful database commits."""
@@ -9330,6 +9389,8 @@ class Database:
                         51: "Durable diagnostic fingerprints for technical recovery supervision",
                         52: "Independent Codex review before supervisor instruction commit",
                         53: "Remove state-read admission counters",
+                        54: "Link consolidated supervision memory revisions",
+                        55: "Bind business case procedures and delegation conditions to effects",
                     }
                     if existing < 31:
                         _backfill_managed_worker_threads(connection)
@@ -10157,6 +10218,7 @@ class Database:
                 """
                 DELETE FROM events
                 WHERE created_at < ?
+                  AND event_type NOT IN ('supervision_memory.retired','supervision_memory.from_episode')
                   AND sequence NOT IN (
                       SELECT event_sequence FROM a2a_push_deliveries
                       WHERE state != 'delivered'

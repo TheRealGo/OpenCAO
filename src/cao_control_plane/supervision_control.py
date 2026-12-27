@@ -4,6 +4,7 @@ import json
 import sqlite3
 from typing import Any
 
+from . import work_usage
 from .database import work_pause_record_binding_sql
 from .errors import ConflictError
 from .security import contains_generic_credential_text
@@ -38,6 +39,32 @@ def _object(text: str) -> dict[str, Any]:
     except (TypeError, ValueError):
         return {}
     return result if isinstance(result, dict) else {}
+
+
+def _independent_review_usage(
+    connection: sqlite3.Connection, work_id: str,
+) -> dict[str, dict[str, int]]:
+    """Work-wide, not page-wide. Cached input and reasoning are already included."""
+    usage = {
+        key: work_usage.counts()
+        for key in ("instruction", "submission")
+    }
+    rows = connection.execute(
+        """SELECT 'instruction', usage_json FROM instruction_reviews WHERE work_item_id=?
+           UNION ALL
+           SELECT 'submission', data_json FROM events WHERE aggregate_type='submission_review'
+             AND aggregate_id=? AND event_type='submission.usage'
+           UNION ALL
+           SELECT 'submission', '{}' FROM events WHERE aggregate_type='work_item'
+             AND aggregate_id=? AND event_type='submission.reviewed'
+             AND json_type(data_json,'$.layout') IS NULL
+             AND coalesce(data_json->>'$.review.reason','') NOT IN ('unchanged_evidence','repeated_evidence')""",
+        (work_id, work_id, work_id),
+    )
+    for scope, raw in rows:
+        work_usage.add(usage[scope], _object(raw))
+    usage["combined"] = work_usage.combine(usage["instruction"], usage["submission"])
+    return usage
 
 
 def work_history_tx(
@@ -165,8 +192,11 @@ def work_history_tx(
                 ),
             }
         )
+    reviews = _independent_review_usage(connection, work_id)
     return {
         "work_item_id": work_id,
+        "independent_review_usage": reviews,
+        "work_usage": work_usage.summarize(connection, work_id, reviews["combined"]),
         "total": total,
         "before_sequence": before_sequence,
         "next_before_sequence": int(selected[0]["history_sequence"]) if more else None,

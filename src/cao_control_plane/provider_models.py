@@ -9,6 +9,7 @@ from pydantic import AfterValidator, Field
 
 from .security import contains_control_plane_secret, contains_generic_credential_text
 
+MANAGED_REASONING_EFFORTS = frozenset({"default", "low", "medium", "high", "xhigh", "max", "ultra"})
 MODEL_IDENTIFIER_MAX_LENGTH = 512
 MODEL_IDENTIFIER_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._:@+/-]*(?:\[[A-Za-z0-9._:+-]+\])?$"
 _MODEL_IDENTIFIER = re.compile(MODEL_IDENTIFIER_PATTERN)

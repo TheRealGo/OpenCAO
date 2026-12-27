@@ -95,8 +95,10 @@ nor claims Work cleanup. Work or runtime state belonging
 only to another same-project conversation does not block it. Close preserves
 an unknown Worker Delivery when its Attempt is terminal or `waiting_supervisor`
 and its route is exclusively retired. The same applies to the current route
-when the Delivery matches the exact Work, Attempt, Worker and runtime, and both
-the runtime and its enrollment have failed. In either case the original
+when the Delivery matches the exact Work, Attempt, Worker and runtime,
+the enrollment has failed, and the runtime has either failed or been marked
+`missing` with an expired lease. A missing runtime alone is insufficient.
+In each case the original
 Delivery and its dispatch count remain available to the successor. Ambiguity on
 a live route and unresolved external effects still block close.
 If a controlled restart stops the Dispatcher during Desktop queue admission,

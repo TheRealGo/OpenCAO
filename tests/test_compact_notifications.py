@@ -33,6 +33,10 @@ def test_compact_wake_identifies_worker_task_and_requested_decision(system):
     [report] = exact["items"]
     assert report["payload"]["decision_report"] == _report().model_dump(mode="json")
     assert report["processing_instructions"] == render_message_details(notice)
+    assert "returned kind and id" in report["processing_instructions"][:550]
+    assert "returned kind and id" not in render_message_details(notice, preserve_legacy_frame=True)
+    assert "leave the question to requester_escalation" in report["processing_instructions"][-430:]
+    assert "leave the question" not in render_message_details(notice, preserve_legacy_frame=True)
     assert "dispose this boundary exactly once" in report["processing_instructions"]
     assert "do not drain" in report["processing_instructions"].lower()
     assert not report["acknowledged"]
@@ -75,6 +79,11 @@ def test_exact_lookup_cannot_select_another_attachment_or_bypass_worker_fifo(sys
     _, other = _attached_cao(system, thread_id="notification-other", project_marker="c")
     with pytest.raises(NotFoundError):
         MCPServer(service).call_tool(other, "cao_get_inbox", {"message_id": notice["id"]})
+    _worker_boundary(system, actor=other)
+    [foreign] = service.get_inbox(other)["items"]
+    assert foreign["delivery_state"] == "queued"
+    [exact] = MCPServer(service).call_tool(owner, "cao_get_inbox", {"message_id": notice["id"]})["items"]
+    assert "Another notification is pending" not in exact["processing_instructions"]
     with pytest.raises(AuthorizationError):
         service.get_inbox(system["worker"], message_id=notice["id"])
     assert "message_id" in CAO_TOOLS["cao_get_inbox"]["inputSchema"]["properties"]
@@ -123,6 +132,11 @@ def test_provider_report_lookup_preserves_exact_final_references(system):
     message_id = terminal["notification_message_id"]
     [notice] = MCPServer(service).call_tool(actor, "cao_get_inbox", {"message_id": message_id})["items"]
     assert notice["payload"]["output_refs"][0]["output_id"] == output["id"]
+    before_refs = notice["processing_instructions"].split("Substantive output references:")[0]
+    assert "Yield without waiting" in before_refs
+    assert "returned kind and id" in before_refs
+    assert "wait_system means no Worker instruction was issued" in before_refs
+    assert "leave the question to requester_escalation" in notice["processing_instructions"][-430:]
     assert output["id"] in notice["processing_instructions"]
     assert output["digest"] in notice["processing_instructions"]
     assert "A complete provider answer." not in render_message(service.get_inbox(actor)["items"][0])

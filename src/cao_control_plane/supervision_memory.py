@@ -10,12 +10,22 @@ import hashlib
 import re
 import sqlite3
 from collections.abc import Mapping
+from contextlib import nullcontext
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
-from .errors import AuthorizationError, ConflictError, NotFoundError
-from .models import MemoryReadInput, MemorySearchInput, MemoryWriteInput, PrincipalRole
+from . import planning_recall
+from .errors import AuthorizationError, ConflictError, NotFoundError, ValidationError
+from .memora_builder import MemoryBuilder, MemoryEntry, QueryMode
+from .models import (
+    MemoryReadInput,
+    MemorySearchInput,
+    MemoryWriteInput,
+    OwnerMemoryReflectionInput,
+    PrincipalRole,
+)
 from .security import canonical_json
 
 if TYPE_CHECKING:
@@ -110,6 +120,20 @@ _TABLES = (
     )
     """,
     """
+    CREATE TABLE IF NOT EXISTS supervision_memory_merges (
+        source_id TEXT NOT NULL PRIMARY KEY,
+        revision INTEGER NOT NULL,
+        target_id TEXT NOT NULL,
+        target_revision INTEGER NOT NULL CHECK(target_revision > 1),
+        CHECK(source_id <> target_id),
+        FOREIGN KEY(source_id, revision)
+            REFERENCES supervision_memory_revisions(memory_id, revision) ON DELETE RESTRICT,
+        FOREIGN KEY(target_id, target_revision)
+            REFERENCES supervision_memory_revisions(memory_id, revision) ON DELETE RESTRICT
+            DEFERRABLE INITIALLY DEFERRED
+    )
+    """,
+    """
     CREATE TABLE IF NOT EXISTS supervision_history (
         sequence INTEGER PRIMARY KEY AUTOINCREMENT,
         boundary_id TEXT NOT NULL UNIQUE REFERENCES boundaries(id) ON DELETE RESTRICT
@@ -151,12 +175,14 @@ _EXPECTED_COLUMNS = {
         "introduced_revision",
         "created_at",
     },
+    "supervision_memory_merges": {"source_id", "revision", "target_id", "target_revision"},
     "supervision_history": {"sequence", "boundary_id"},
 }
 _EXPECTED_KEYS = {
     "supervision_memories": ("id",),
     "supervision_memory_revisions": ("memory_id", "revision"),
     "supervision_memory_cues": ("memory_id", "normalized_cue"),
+    "supervision_memory_merges": ("source_id",),
     "supervision_history": ("sequence",),
 }
 _EXPECTED_FOREIGN_KEYS = {
@@ -178,6 +204,12 @@ _EXPECTED_FOREIGN_KEYS = {
         ("memory_id", "supervision_memories", "id", "RESTRICT"),
         ("memory_id", "supervision_memory_revisions", "memory_id", "RESTRICT"),
         ("introduced_revision", "supervision_memory_revisions", "revision", "RESTRICT"),
+    },
+    "supervision_memory_merges": {
+        ("source_id", "supervision_memory_revisions", "memory_id", "RESTRICT"),
+        ("revision", "supervision_memory_revisions", "revision", "RESTRICT"),
+        ("target_id", "supervision_memory_revisions", "memory_id", "RESTRICT"),
+        ("target_revision", "supervision_memory_revisions", "revision", "RESTRICT"),
     },
     "supervision_history": {("boundary_id", "boundaries", "id", "RESTRICT")},
 }
@@ -201,6 +233,7 @@ def ensure_supervision_memory_schema(connection: sqlite3.Connection) -> None:
                 in {
                     "revision",
                     "current_revision",
+                    "target_revision",
                     "introduced_revision",
                     "source_goal_version",
                     "sequence",
@@ -244,6 +277,7 @@ def ensure_supervision_memory_schema(connection: sqlite3.Connection) -> None:
                 "primarykey(memory_id,normalized_cue)",
                 "references supervision_memory_revisions".replace(" ", ""),
             ),
+            "supervision_memory_merges": ("check(source_id<>target_id)", "deferrableinitiallydeferred"),
             "supervision_history": ("primarykeyautoincrement", "boundary_idtextnotnullunique"),
         }[table]
         if any(fragment not in normalized for fragment in required):
@@ -274,6 +308,17 @@ def ensure_supervision_memory_schema(connection: sqlite3.Connection) -> None:
                 SELECT 1 FROM supervision_memory_revisions r WHERE r.memory_id = OLD.id AND r.revision = NEW.current_revision)
             BEGIN SELECT RAISE(ABORT, 'supervision memory revision fence violation'); END
         """,
+        "supervision_memory_merge_exact_insert": """
+            BEFORE INSERT ON supervision_memory_merges FOR EACH ROW WHEN NOT EXISTS (
+                SELECT 1 FROM supervision_memories s JOIN supervision_memories t ON t.id=NEW.target_id
+                WHERE s.id=NEW.source_id AND s.owner_principal_id=t.owner_principal_id
+                  AND s.project_digest=t.project_digest AND s.scope=t.scope
+                  AND (s.scope='project' OR s.origin_attachment_id=t.origin_attachment_id)
+                  AND s.lifecycle_state='active' AND t.lifecycle_state='active'
+                  AND s.current_revision=NEW.revision AND t.current_revision+1=NEW.target_revision
+                  AND NOT EXISTS (SELECT 1 FROM supervision_memory_merges WHERE source_id=t.id))
+            BEGIN SELECT RAISE(ABORT, 'supervision memory merge binding violation'); END
+        """,
         "supervision_memory_revisions_exact_insert": """
             BEFORE INSERT ON supervision_memory_revisions FOR EACH ROW WHEN NOT EXISTS (
                 SELECT 1 FROM supervision_memories m JOIN cao_session_attachments a ON a.id = NEW.created_attachment_id
@@ -281,8 +326,11 @@ def ensure_supervision_memory_schema(connection: sqlite3.Connection) -> None:
                   AND a.principal_id = m.owner_principal_id AND a.project_digest = m.project_digest
                   AND (m.scope = 'project' OR a.id = m.origin_attachment_id)
                   AND (NEW.revision = m.current_revision + 1 OR (NEW.revision = 1 AND m.current_revision = 1))
-                  AND ((m.kind = 'legacy' AND NEW.source_work_item_id IS NULL
-                        AND NEW.source_goal_version IS NULL AND NEW.source_goal_packet_digest IS NULL)
+                  AND NOT EXISTS (SELECT 1 FROM supervision_memory_merges WHERE source_id=m.id)
+                  AND ((NEW.source_work_item_id IS NULL AND NEW.source_goal_version IS NULL
+                        AND NEW.source_goal_packet_digest IS NULL AND (m.kind='legacy' OR EXISTS (
+                            SELECT 1 FROM supervision_memory_merges
+                            WHERE target_id=m.id AND target_revision=NEW.revision)))
                     OR (m.lifecycle_state = 'active' AND EXISTS (
                         SELECT 1 FROM work_items w JOIN goal_revisions g ON g.work_item_id = w.id AND g.version = w.goal_version
                         WHERE w.id = NEW.source_work_item_id AND w.supervisor_id = NEW.created_by
@@ -299,6 +347,7 @@ def ensure_supervision_memory_schema(connection: sqlite3.Connection) -> None:
         "supervision_memories",
         "supervision_memory_revisions",
         "supervision_memory_cues",
+        "supervision_memory_merges",
         "supervision_history",
     ):
         for action in ("DELETE",) if table == "supervision_memories" else ("UPDATE", "DELETE"):
@@ -395,14 +444,18 @@ def _visible_rows_tx(
     # as an index, relevance feature, or accidental search result.
     return list(
         connection.execute(
-            "SELECT m.*, r.primary_abstraction, r.value_digest, r.source_work_item_id, r.created_attachment_id "
+            "SELECT m.*, r.primary_abstraction, r.value_digest, r.source_work_item_id, r.created_attachment_id, "
+            "link.target_id AS merged_into "
             "FROM supervision_memories m JOIN supervision_memory_revisions r "
             "ON r.memory_id=m.id AND r.revision=m.current_revision "
+            "LEFT JOIN supervision_memory_merges link ON link.source_id=m.id "
             "JOIN cao_session_attachments origin ON origin.id=m.origin_attachment_id "
             "JOIN cao_session_attachments current ON current.id=? "
             "WHERE m.owner_principal_id=? AND origin.project_scope_digest=current.project_scope_digest "
             "AND (m.scope='project' OR m.origin_attachment_id=?) "
-            + ("AND m.lifecycle_state='active' " if active_only else "")
+            "AND NOT EXISTS (SELECT 1 FROM events e WHERE e.aggregate_type='supervision_memory' "
+            "AND e.aggregate_id=m.id AND e.event_type='supervision_memory.retired') "
+            + ("AND m.lifecycle_state='active' AND link.source_id IS NULL " if active_only else "")
             + "ORDER BY m.created_at,m.id",
             (attachment, principal, attachment),
         )
@@ -458,17 +511,58 @@ def _metadata_tx(
     return result
 
 
+def _index_text(row: sqlite3.Row, cues: list[str]) -> str | None:
+    if row["scope"] != "project" or (row["kind"] != "curated" and not row["id"].startswith("mem_ep_")):
+        return None
+    text = " ".join([row["primary_abstraction"], *cues])
+    try:
+        require_memory_safe_payload(text)
+    except ValidationError:
+        return None
+    return text
+
+
 def search_memories_tx(
     connection: sqlite3.Connection, actor: Mapping[str, Any], request: MemorySearchInput,
-    *, source_work_item_id: str | None = None,
+    *, source_work_item_id: str | None = None, project_only: bool = False,
+    planning_query: str | None = None,
 ) -> dict[str, Any]:
     """Pure scoped search inside the caller's already-authenticated transaction."""
 
-    rows = _visible_rows_tx(connection, actor, active_only=True)
+    rows = _visible_rows_tx(connection, actor, active_only=not planning_query)
+    if project_only:
+        rows = [row for row in rows if row["scope"] == "project"]
+    # Merged episodes still identify the active index but are never candidates.
+    activated = any(r["id"].startswith("mem_ep_") for r in rows)
+    if planning_query:
+        rows = [r for r in rows if r["lifecycle_state"] == "active" and not r["merged_into"]]
     if source_work_item_id is not None:
-        rows = [row for row in rows if row["source_work_item_id"] == source_work_item_id]
+        # A consolidation has no new Work. Follow both sides of each merge
+        # from exact evidence to the current revision, including later merges.
+        versions = connection.execute(
+            """
+            WITH RECURSIVE related(id, rev) AS (
+                SELECT memory_id, revision FROM supervision_memory_revisions WHERE source_work_item_id=?
+                UNION
+                SELECT m.target_id, m.target_revision FROM related r JOIN supervision_memory_merges m
+                ON (m.source_id=r.id AND m.revision=r.rev)
+                    OR (m.target_id=r.id AND m.target_revision=r.rev+1)
+            ) SELECT id, rev FROM related
+            """, (source_work_item_id,),
+        )
+        current = {(r[0], r[1]) for r in versions}
+        rows = [row for row in rows if (row["id"], row["current_revision"]) in current]
     require_memory_safe_payload(request.query)
     cues = {str(row["id"]): _cues_tx(connection, str(row["id"])) for row in rows}
+    semantic: dict[str, float] = {}
+    if planning_query:
+        require_memory_safe_payload(planning_query)
+        candidates = {row["id"]: text for row in rows
+                      if (text := _index_text(row, cues[row["id"]]))}
+        if activated:
+            semantic = planning_recall.rank(connection, planning_query, candidates, memora=True)
+        else:
+            semantic = planning_recall.rank(connection, planning_query, candidates)
     related_cues: set[str] = set()
     if request.related_to is not None:
         if request.related_to not in cues:
@@ -492,9 +586,13 @@ def search_memories_tx(
                     matched_by.append("cue-related")
                 if cue not in matched_cues:
                     matched_cues.append(cue)
-        if score > 0:
+        if row["id"] in semantic:
+            matched_by.append("semantic")
+        if matched_by:
             scored.append((score, row, matched_by, matched_cues))
     scored.sort(key=lambda item: (-item[0], str(item[1]["created_at"]), str(item[1]["id"])))
+    if semantic:
+        scored.sort(key=lambda item: -semantic.get(item[1]["id"], 0.0))
     selected = scored[request.offset : request.offset + request.limit]
     next_offset = request.offset + len(selected)
     return {
@@ -546,6 +644,10 @@ def read_memory(
             raise ConflictError("supervision memory character offset exceeds its exact revision")
         content = value[request.character_offset : request.character_offset + request.max_chars]
         next_offset = request.character_offset + len(content)
+        merged_from = dict(connection.execute(
+            "SELECT source_id,revision FROM supervision_memory_merges WHERE target_id=? AND target_revision=?",
+            (request.memory_id, request.expected_revision),
+        ))
         service._event(
             connection,
             "supervision_memory.read",
@@ -579,7 +681,9 @@ def read_memory(
                     (revision["source_work_item_id"], actor["id"], actor["_cao_attachment_id"]),
                 ).fetchone() is not None
             ) else {}),
-            "lifecycle_state": str(entry["lifecycle_state"]),
+            "lifecycle_state": "superseded" if entry["merged_into"] else str(entry["lifecycle_state"]),
+            **({"merged_into": entry["merged_into"]} if entry["merged_into"] else {}),
+            **({"merged_from": merged_from} if merged_from else {}),
         }
 
 
@@ -599,8 +703,10 @@ def _generated_cues(primary: str, explicit: list[str]) -> list[str]:
 
 
 def remember_memory(
-    service: ControlPlane, actor: dict[str, Any], request: MemoryWriteInput
+    service: ControlPlane, actor: dict[str, Any], request: MemoryWriteInput,
+    *, review_connection: sqlite3.Connection | None = None,
 ) -> dict[str, Any]:
+    """A planning lesson and the review supporting it commit or roll back together."""
     service._require_role(actor, PrincipalRole.CAO)
     require_memory_safe_payload(
         {
@@ -609,19 +715,47 @@ def remember_memory(
             "value": request.value,
         }
     )
-    request_digest = hashlib.sha256(
-        canonical_json(request.model_dump(mode="json")).encode("utf-8")
-    ).hexdigest()
-    with service.db.transaction() as connection:
-        service._require_current_cao_attachment_actor_tx(connection, actor)
-        principal, attachment, project = _scope_tx(connection, actor)
-        work = service._require_authorized_work_tx(connection, actor, request.work_item_id)
-        if work["supervisor_id"] != principal or work["supervisor_attachment_id"] != attachment:
-            raise AuthorizationError(
-                "supervision memory source Work is outside the current conversation"
-            )
+    payload = request.model_dump(mode="json")
+    if not request.merge_from:
+        payload.pop("merge_from")  # Preserve existing Work write receipts.
+    request_digest = hashlib.sha256(canonical_json(payload).encode("utf-8")).hexdigest()
+    with (nullcontext(review_connection) if review_connection is not None else service.db.transaction()) as connection:
+        work = None
+        if isinstance(request, OwnerMemoryReflectionInput):
+            if any(actor.get(key) for key in (
+                "_cao_conversation_credential_id", "_cao_runtime_credential_id",
+                "_cao_attachment_bootstrap_credential_id",
+            )):
+                raise AuthorizationError("Memory reflection requires owner-local authority")
+            # Verify the live destination. Bind evidence to the original supervisor
+            # without reopening it, granting Work access or copying the report.
+            actor = dict(actor, _cao_attachment_id=request.attachment_id, _cao_project_digest=request.project_digest)
+            principal, attachment, project = _scope_tx(connection, actor)
+            work = connection.execute(
+                "SELECT w.id,w.goal_version,w.supervisor_attachment_id FROM work_items w "
+                "JOIN cao_session_attachments src ON src.id=w.supervisor_attachment_id "
+                "JOIN cao_session_attachments dst ON dst.id=? "
+                "WHERE w.id=? AND w.supervisor_id=? AND src.principal_id=dst.principal_id "
+                "AND src.project_digest=dst.project_digest AND src.project_scope_digest=dst.project_scope_digest",
+                (attachment, request.work_item_id, principal),
+            ).fetchone()
+            if work is None:
+                raise AuthorizationError("Reflection source is outside this owner project")
+            if work["goal_version"] != request.expected_goal_version:
+                raise ConflictError("Reflection source Goal has changed")
+        else:
+            service._require_current_cao_attachment_actor_tx(connection, actor)
+            principal, attachment, project = _scope_tx(connection, actor)
+            if request.work_item_id is not None:
+                work = service._require_authorized_work_tx(connection, actor, request.work_item_id)
+                if work["supervisor_id"] != principal or work["supervisor_attachment_id"] != attachment:
+                    raise AuthorizationError(
+                        "supervision memory source Work is outside the current conversation"
+                    )
         visible = _visible_rows_tx(connection, actor, active_only=False)
-        if request.memory_id is not None:
+        distinct = bool(request.memory_id and request.memory_id.startswith("mem_new_")
+                        and request.expected_revision == 0)
+        if request.memory_id is not None and not distinct:
             existing = next(
                 (row for row in visible if row["id"] == request.memory_id),
                 None,
@@ -630,7 +764,7 @@ def remember_memory(
                 raise NotFoundError("supervision memory", request.memory_id)
             if existing["scope"] != request.scope:
                 raise ConflictError("supervision memory scope is immutable")
-            if existing["lifecycle_state"] != "active":
+            if existing["lifecycle_state"] != "active" or existing["merged_into"]:
                 raise ConflictError("inactive supervision memory cannot be updated")
         else:
             existing = None
@@ -640,6 +774,9 @@ def remember_memory(
             connection, principal, "remember_memory", request.idempotency_key, request_digest
         )
         if cached is not None:
+            # A retired generation cannot be read back through its create receipt.
+            if not any(row["id"] == cached["memory_id"] for row in visible):
+                raise NotFoundError("supervision memory", cached["memory_id"])
             return cached
         if existing is not None and int(existing["current_revision"]) != request.expected_revision:
             raise ConflictError(
@@ -647,7 +784,104 @@ def remember_memory(
                 reason_code="memory_revision_conflict",
                 retryable=False,
             )
-        primary = _normalize(request.primary_abstraction)
+        store = _MemoryStore(connection, service, actor, request, visible, work, existing,
+                             (principal, attachment, project), request_digest, review_connection is not None)
+        entry = MemoryEntry(
+            index=request.primary_abstraction.strip(), creation_time=existing["id"] if existing else "",
+            memory_id=request.memory_id or "", value=request.value, cue_indices=tuple(request.cue_anchors),
+        )
+        if request.scope == "project" and any(row["id"].startswith("mem_ep_") for row in visible):
+            return MemoryBuilder(store).upsert_memory_entry(entry)
+        if distinct:
+            raise ConflictError("No current proposal for this memory")
+        return store.add(entry)
+
+
+@dataclass(repr=False)
+class _MemoryStore:
+    """One authorized transaction for Memora primary, cues, history and source."""
+
+    connection: sqlite3.Connection
+    service: ControlPlane
+    actor: Mapping[str, Any]
+    request: MemoryWriteInput
+    visible: list[sqlite3.Row]
+    work: sqlite3.Row | None
+    existing: sqlite3.Row | None
+    scope: tuple[str, str, str]
+    request_digest: str
+    from_review: bool
+    available: bool = True
+
+    @property
+    def rows(self) -> dict[str, sqlite3.Row]:
+        return {r["id"]: r for r in self.visible if r["scope"] == "project" and r["lifecycle_state"] == "active"
+                and not r["merged_into"] and (r["kind"] == "curated" or r["id"].startswith("mem_ep_"))}
+
+    def query(self, index: str, *, top_k: int, where: dict[str, Any], query_mode: QueryMode,
+              enhance_query: bool, return_history: bool) -> list[MemoryEntry]:
+        from .instruction_review import prepare_recall
+
+        # One proposed revision per command. The clock in the ledger has only
+        # second resolution, so use its unique revision identity as batch key.
+        exclude = where["$and"][0]["creation_time"]["$ne"]
+        eligible = {k: row for k, row in self.rows.items() if k != exclude}
+        texts = {k: text for k, row in eligible.items()
+                 if (text := _index_text(row, _cues_tx(self.connection, k)))}
+        with planning_recall.collect() as batch:
+            scores = planning_recall.rank(self.connection, index, texts, memora=True, updates=True)
+        prepare_recall(batch)
+        # A completed search below threshold is distinct from no search.
+        # Missing vectors cannot establish that a lesson is new.
+        if eligible and (not scores or batch.missing):
+            self.available = False
+            return []
+        return [MemoryEntry(eligible[key]["primary_abstraction"], key, score, key)
+                for key, score in sorted(scores.items(), key=lambda item: -item[1])[:top_k]]
+
+    def decide(self, candidates: list[MemoryEntry]) -> dict[str, Any] | None:
+        # A named current revision is already CAO's explicit edit/merge.
+        if self.existing is not None:
+            return None
+        actor, request, connection, current = self.actor, self.request, self.connection, self.rows
+        # An uncommitted ID lets CAO explicitly choose a distinct addition via
+        # memory_id + revision zero. It is not a credential. Recheck visibility,
+        # exact payload, source and candidate revisions on every submission.
+        matches = [_metadata_tx(connection, actor, current[c.memory_id], matched_by=["semantic"])
+                   for c in candidates]
+        duplicate = any(_normalize(m["primary_abstraction"]) == _normalize(request.primary_abstraction) for m in matches)
+        identity = [actor["_cao_attachment_id"], request.model_dump(exclude={"memory_id", "idempotency_key"}),
+                    [(m["memory_id"], m["revision"]) for m in matches]]
+        proposed = "mem_new_" + hashlib.sha256(canonical_json(identity).encode()).hexdigest()[:32]
+        if request.memory_id:
+            if duplicate or not matches or request.memory_id != proposed:
+                raise ConflictError("Memory candidates changed. Compare again without a proposed ID.",
+                                    reason_code="memory_revision_conflict")
+            return None
+        return {
+            "status": "decision_required", "saved": False, "similar_memories": matches,
+            **({} if duplicate else {"proposed_memory_id": proposed}),
+            "guidance": (
+                "Not saved. CAO: read the candidate revisions in full. Skip by doing nothing, "
+                "update an existing ID at its exact revision, or merge equivalent existing records "
+                "using merge_from. " + ("This primary already exists." if duplicate else
+                "For a distinct lesson only, submit the same content and Work via "
+                "cao_remember_memory with proposed_memory_id as memory_id and expected_revision=0.")
+            ),
+        }
+
+    def add(self, entry: MemoryEntry) -> dict[str, Any]:
+        """Append the exact CAO text and keep the receipt in the same transaction."""
+        connection, actor, request = self.connection, self.actor, self.request
+        service, request_digest = self.service, self.request_digest
+        work, existing, visible = self.work, self.existing, self.visible
+        principal, attachment, project = self.scope
+        if (not self.from_review and work is not None and request.scope == "project"
+                and not isinstance(request, OwnerMemoryReflectionInput)):
+            from .futura import verify_correction_lesson_tx
+
+            verify_correction_lesson_tx(connection, request, str(work["id"]), principal)
+        primary = _normalize(entry.index)
         if existing is None or _normalize(str(existing["primary_abstraction"])) != primary:
             duplicate = next(
                 (
@@ -660,6 +894,12 @@ def remember_memory(
                 None,
             )
             if duplicate is not None:
+                # The same reusable lesson may arise from independent reviews.
+                # Never merge different evidence or revive a retired memory.
+                if (self.from_review and duplicate["lifecycle_state"] == "active"
+                        and not duplicate["merged_into"] and duplicate["project_digest"] == project
+                        and duplicate["value_digest"] == hashlib.sha256(entry.value.encode("utf-8")).hexdigest()):
+                    return _metadata_tx(connection, actor, duplicate)
                 raise ConflictError(
                     "supervision memory primary already exists in this scope; read and merge its exact revision",
                     reason_code="memory_primary_conflict",
@@ -670,6 +910,8 @@ def remember_memory(
         if request.expected_revision >= 2**63 - 1:
             raise ConflictError("supervision memory revision limit reached")
         memory_id = request.memory_id or f"mem_{uuid4().hex}"
+        if existing is None and any(row["id"] == memory_id for row in visible):
+            raise ConflictError("The proposed memory has already been saved")
         revision = request.expected_revision + 1
         now = _now()
         if existing is None:
@@ -677,24 +919,44 @@ def remember_memory(
                 "INSERT INTO supervision_memories(id,owner_principal_id,origin_attachment_id,project_digest,scope,kind,lifecycle_state,current_revision,created_at,updated_at) VALUES(?,?,?,?,?,'curated','active',1,?,?)",
                 (memory_id, principal, attachment, project, request.scope, now, now),
             )
-        goal = connection.execute(
-            "SELECT packet_digest FROM goal_revisions WHERE work_item_id=? AND version=?",
-            (work["id"], work["goal_version"]),
-        ).fetchone()
-        if goal is None:
-            raise ConflictError("supervision memory source Goal is unavailable")
+        inherited: list[str] = []
+        if work is None:
+            if not request.merge_from or existing is None or existing["project_digest"] != project:
+                raise ConflictError("Memory merge requires a current project destination")
+            by_id = {row["id"]: row for row in visible}
+            for source_id, version in request.merge_from.items():
+                source = by_id.get(source_id)
+                if source is None or source["scope"] != request.scope or source["project_digest"] != project:
+                    raise NotFoundError("supervision memory", source_id)
+                if source["merged_into"] or source["lifecycle_state"] != "active" or source["current_revision"] != version:
+                    raise ConflictError("Memory merge source changed", reason_code="memory_revision_conflict")
+                connection.execute(
+                    "INSERT INTO supervision_memory_merges(source_id, revision, target_id, target_revision) "
+                    "VALUES(?,?,?,?)", (source_id, version, memory_id, revision),
+                )
+                inherited.extend(_cues_tx(connection, source_id))
+            for original in [existing, *(by_id[key] for key in request.merge_from)]:
+                heading = original["primary_abstraction"]
+                if _normalize(heading) != primary:
+                    inherited.extend(heading[i:i+256] for i in range(0, len(heading), 256) if heading[i:i+256].strip())
+            evidence = (None, None, None, attachment)
+        else:
+            goal = connection.execute(
+                "SELECT packet_digest FROM goal_revisions WHERE work_item_id=? AND version=?",
+                (work["id"], work["goal_version"]),
+            ).fetchone()
+            if goal is None:
+                raise ConflictError("supervision memory source Goal is unavailable")
+            evidence = (work["id"], work["goal_version"], goal["packet_digest"], work["supervisor_attachment_id"])
         connection.execute(
             "INSERT INTO supervision_memory_revisions(memory_id,revision,primary_abstraction,value,value_digest,source_work_item_id,source_goal_version,source_goal_packet_digest,created_attachment_id,created_by,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
             (
                 memory_id,
                 revision,
-                request.primary_abstraction.strip(),
-                request.value,
-                hashlib.sha256(request.value.encode("utf-8")).hexdigest(),
-                work["id"],
-                work["goal_version"],
-                goal["packet_digest"],
-                attachment,
+                entry.index,
+                entry.value,
+                hashlib.sha256(entry.value.encode("utf-8")).hexdigest(),
+                *evidence,
                 principal,
                 now,
             ),
@@ -704,7 +966,7 @@ def remember_memory(
                 "UPDATE supervision_memories SET current_revision=?,updated_at=? WHERE id=? AND current_revision=?",
                 (revision, now, memory_id, request.expected_revision),
             )
-        for cue in _generated_cues(request.primary_abstraction, request.cue_anchors):
+        for cue in [*_generated_cues(entry.index, list(entry.cue_indices)), *inherited]:
             connection.execute(
                 "INSERT INTO supervision_memory_cues(memory_id,normalized_cue,cue_text,introduced_revision,created_at) VALUES(?,?,?,?,?) ON CONFLICT(memory_id,normalized_cue) DO NOTHING",
                 (memory_id, _normalize(cue), cue, revision, now),
@@ -724,9 +986,10 @@ def remember_memory(
             {
                 "revision": revision,
                 "value_digest": result["value_digest"],
-                "source_work_item_id": str(work["id"]),
-                "source_goal_version": int(work["goal_version"]),
+                **({"source_work_item_id": str(work["id"]), "source_goal_version": int(work["goal_version"])}
+                   if work is not None else {"merged_from": request.merge_from, "attachment_id": attachment}),
                 "scope": request.scope,
+                **({"reflection_attachment_id": attachment} if isinstance(request, OwnerMemoryReflectionInput) else {}),
             },
         )
         service._idempotent_put(

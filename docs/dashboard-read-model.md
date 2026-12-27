@@ -26,6 +26,28 @@ Worker lifecycle or close contract.
 | Connection and models | Collapsed details with effective model/effort once. Show requested values only when different. |
 | Missing, zero and obsolete fields | Do not fill the main view with unavailable rows, zero unresolved counts, completed Work's old status requests, or recovery fields without a current recovery action. |
 
+### Purpose cards
+
+The Worker card shows 大目的, 到達状態, each 達成条件 with its own verdict,
+then 残課題と次の判断. Expand a condition to compare observed evidence
+with required evidence and read the linked task titles and reasons. The
+count includes only explicit `met` verdicts. Task acceptance supplies no
+verdict. The original purpose and authority remain available separately.
+
+The operator snapshot builds `purpose_card` from the current purpose version,
+recorded assessments and explicit Work contributions. For existing histories
+the incumbent CAO can provide an editorial breakdown in the private state
+directory's `dashboard-purpose-cards.json`. Each array entry uses
+`worker_thread_id`, `expected_purpose_version`, `decision_digest` (canonical
+SHA-256 of the reviewed task-free purpose progress), `purpose`, `outcome`,
+`conditions` and `next_decision`. Each condition has `criterion_id`, `condition`,
+`required`, `verdict`, `evidence` and `tasks` with `title`, `reason` and an optional
+private `work_item_id` for deduplication. Only the CAO supplies historical
+links. A newer decision supplies the next step and any explicitly assessed
+matching conditions. A changed purpose version excludes the old breakdown.
+These notes have no effect on assignments, approvals, timers or completion.
+Both response boundaries omit IDs, digests and private notes.
+
 Expanded text keeps its source text as text nodes; it never executes HTML or
 Markdown from a report. The existing locator, credential and internal-identity
 redaction applies to the entire string before it reaches any client. Full text
@@ -387,7 +409,8 @@ match the current Attempt, and its CAO attachment and attachment generation
 must match the owning WorkItem. The DTO exposes the adapter, requested and
 effective model, requested and effective reasoning effort, plus an explicit
 availability and spec state. `runner_model` and `runner_reasoning_effort` are
-compatibility aliases for the effective values.
+compatibility aliases for the effective values. The selector `default` is valid
+for both model and effort and preserves the runtime connection label.
 
 `runner_connection_state` is a separately bounded durable lifecycle label:
 `enrolling`, `connected-idle`, `connected-busy`, `enrolled-reopenable`,

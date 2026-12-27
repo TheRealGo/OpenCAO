@@ -19,6 +19,7 @@ from typing import Any
 from .canonical import canonical_json as _canonical_json
 from .canonical import canonical_sha256 as _digest
 from .dashboard_history import full_operator_text, history_reference, work_exchanges
+from .dashboard_purpose import public_card
 from .dashboard_status import ATTENTION_REASONS, CAO_SUPERVISION_STATES, CURRENT_WORK_STATES
 from .dashboard_status import is_successful_completion as _is_successful_completion_fields
 from .projection import (
@@ -26,6 +27,7 @@ from .projection import (
     project_work_items_from_connection,
     sanitize_operator_text,
 )
+from .provider_models import MANAGED_REASONING_EFFORTS as _REASONING_EFFORTS
 from .provider_models import model_identifier
 from .service import ControlPlane
 from .session_opener import session_availability
@@ -73,7 +75,6 @@ _CAO_REVIEW_DECISIONS = frozenset({"ok", "needs-work", "pending"})
 _ARTIFACT_PRESERVATION_STATES = frozenset({"preserved", "pending"})
 _CLEANUP_STATES = frozenset({"verified", "pending", "unknown"})
 _RUNNER_ADAPTERS = frozenset({"codex-app-server", "claude", "subprocess", "webhook"})
-_REASONING_EFFORTS = frozenset({"low", "medium", "high", "xhigh", "max", "ultra"})
 _RUNNER_AVAILABILITY = frozenset({"available", "unavailable"})
 _RUNNER_SPEC_STATES = frozenset(
     {"enabled", "stopped", "revoked", "unsupported", "mismatched", "invalid", "unavailable"}
@@ -550,6 +551,8 @@ def build_operator_view(snapshot: Mapping[str, Any]) -> dict[str, Any]:
             current_work_items=[item for _source, item in current],
             category=category,
         )
+        if raw.get("card_request"):
+            public.update(raw["card_request"])
         grouped[category].append((raw, public))
 
     for category in ("user_confirmation", "stopped_or_failed", "cao_processing"):
@@ -868,6 +871,7 @@ def _worker_view(
 ) -> dict[str, Any]:
     return {
         "worker_label": worker_label,
+        **public_card(raw.get("purpose_card")),
         "purpose_status": raw.get("purpose_status", "unset"),
         "purpose_supervision_state": (
             raw["purpose_supervision"].get("state")
@@ -878,7 +882,8 @@ def _worker_view(
             if isinstance(raw.get("purpose_supervision"), Mapping) else None
         ),
         "purpose_text": full_operator_text(
-            purpose_display_text(raw.get("worker_purpose"))
+            purpose_display_text(raw.get("worker_purpose"),
+                                 progress={"criteria": raw.get("purpose_verdicts", {})})
             if isinstance(raw.get("worker_purpose"), Mapping)
             else None
         ),

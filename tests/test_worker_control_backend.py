@@ -148,6 +148,7 @@ def _instruct(
     return service.instruct_worker_thread(
         actor,
         InstructWorkerThreadInput(
+            prediction="The assigned result will be reproducible under the stated conditions.",
             worker_thread_id=worker_thread_id,
             expected_generation=1,
             objective=objective,
@@ -620,6 +621,7 @@ def test_same_project_conversation_lists_and_instructs_existing_worker_without_g
     instructed = service.instruct_worker_thread(
         current,
         InstructWorkerThreadInput(
+            prediction="The assigned result will be reproducible under the stated conditions.",
             worker_thread_id=thread_id,
             objective="Continue through the current CAO conversation.",
             expected_purpose_version=1,

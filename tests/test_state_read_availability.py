@@ -12,7 +12,7 @@ from conftest import (
 )
 from test_worker_thread_lifecycle_core import _seed_managed_thread
 
-from cao_control_plane.database import Database
+from cao_control_plane.database import SCHEMA_VERSION, Database
 from cao_control_plane.errors import AuthorizationError
 from cao_control_plane.mcp import MCPServer
 from cao_control_plane.models import ReportInput, ReportKind, WorkAssignment
@@ -131,6 +131,7 @@ def test_rereads_and_purpose_change_allow_the_next_instruction(
         {
             "worker_thread_id": worker["thread_id"],
             "instruction": "Measure current service availability.",
+            "prediction": "The measurement establishes current service availability.",
             "expected_purpose_version": purpose["worker_purpose"]["version"],
             "idempotency_key": "instruction-after-reread",
         },
@@ -297,10 +298,10 @@ def test_schema_upgrade_removes_only_legacy_read_counters(
         db.execute(f"INSERT INTO {table} VALUES('old-read')")
     db.execute("UPDATE metadata SET value='52' WHERE key='schema_version'")
     db.execute("PRAGMA user_version=52")
-    db.execute("DELETE FROM schema_migrations WHERE version=53")
+    db.execute("DELETE FROM schema_migrations WHERE version>52")
     db.initialize()
     assert not db.fetchall(
         "SELECT name FROM sqlite_master WHERE name IN ('cao_state_read_inputs','cao_state_read_cursors')"
     )
-    assert db.fetchone("PRAGMA user_version")[0] == 53
+    assert db.fetchone("PRAGMA user_version")[0] == SCHEMA_VERSION
     assert read_work(c)["id"] == c["work"]["id"]

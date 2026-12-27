@@ -10,7 +10,7 @@ from typing import Any
 from .canonical import canonical_sha256
 from .errors import ConflictError, ValidationError
 from .goal_packets import goal_packet_digest
-from .models import WorkerPurposeContract
+from .models import PurposeContribution, WorkerPurposeContract
 
 PURPOSE_FORMAT = "cao-worker-purpose/v1"
 STRUCTURED_PURPOSE_FORMAT = "cao-worker-purpose/v2"
@@ -26,6 +26,19 @@ ALLOCATION_GUIDANCE = (
     "before reporting parallel progress. Preserve exact purpose, recovery and effect authority."
 )
 PURPOSE_AUTHORING_GUIDANCE = (
+    "Identify who needs what change and why in purpose, the observable target in outcome, "
+    "and stable intermediate outcomes with evidence in criteria. Do not repeat the same text. "
+    "Describe success in actual use, working backwards through criteria and their depends_on IDs. "
+    "Use relevant lessons as evidence, not authority. Derived prerequisites in ready_conditions have their own IDs for contribution and assessment. Use each rehearsal counterexample and test to plan from ready_conditions. Look for omitted steps "
+    "by walking through the intended use, and if verify_outcome remains, test the actual scene. "
+    "For each instruction or revision, give prediction with the observable result in its setting. "
+    "Link the current gap to the selected criterion_ids and explain the expected impact in "
+    "purpose_contribution.reason. A single fixed condition links automatically. At an accepted checkpoint, "
+    "assess every linked condition via next_action.criterion_assessments (met, unmet or unverified "
+    "with evidence). Read purpose_progress and explain the next gap or why no more work is needed. "
+    "Never infer a larger goal, approval or achievement from a task alone. "
+    "When explicitly continuing on another Worker, include the relevant assessments in "
+    "that decision for the successor. Assessments do not transfer authority. "
     "Write business purpose as a stable desired state within the entrusted responsibility, "
     "with the background and need that make that state valuable. Put this explanation in "
     "the purpose text; use the contract for observable outcome, boundaries and evidence. "
@@ -103,8 +116,8 @@ PURPOSE_GUIDANCE = PURPOSE_AUTHORING_GUIDANCE + " " + (
     "commit. The checker compares the registered purpose and contract with the effective "
     "instruction; it has no tools and does not read requester conversations, approval "
     "records or prior results. CAO owns purpose quality, requester intent, approved content "
-    "and evidence judgment. Purpose registration/revision and CAO-only next decisions do "
-    "not invoke another AI. Correct a rejected instruction's actual mismatch; do not rewrite "
+    "and evidence judgment. Futura simulates the use case before planning and checks actual evidence "
+    "before achievement. Correct a rejected instruction's actual mismatch; do not rewrite "
     "purpose or fixed criteria merely to pass the check, or retry the same rejected proposal. "
     "Explicit Finish/Delete and unrelated lifecycle remain available."
 ) + " " + ALLOCATION_GUIDANCE
@@ -174,16 +187,77 @@ def purpose_row_view(row: sqlite3.Row | Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
-def purpose_display_text(purpose: Mapping[str, Any] | None) -> str | None:
+CONTRIBUTION_KEY = "cao_purpose_contribution_v1"
+
+
+def task_metadata(
+    metadata: dict[str, Any], purpose: Mapping[str, Any] | None, contribution: PurposeContribution | None,
+    prediction: str | None,
+) -> dict[str, Any]:
+    """Resolve links once, against the purpose being sealed. Never infer old links on read."""
+    if CONTRIBUTION_KEY in metadata:
+        raise ValidationError("Use purpose_contribution instead of reserved metadata")
+    case_step = (purpose or {}).get("contract", {}).get("case_step")
+    if case_step and "case_step" in metadata and metadata["case_step"] != case_step:
+        raise ConflictError("Instruction contradicts the current case procedure",
+                            reason_code="practice_mismatch",
+                            case_decision={"decision": "practice_mismatch", "case_step": case_step,
+                                           "reason": "instruction_step_conflict"})
+    criteria = (purpose or {}).get("contract", {}).get("criteria", [])
+    ids = [item["id"] for item in criteria]
+    if not ids and contribution is None and prediction is None:
+        return metadata
+    if contribution is None and len(ids) == 1:
+        link: dict[str, Any] = {"criterion_ids": ids}
+    elif (not contribution or len(set(contribution.criterion_ids)) != len(contribution.criterion_ids)
+            or not set(contribution.criterion_ids) <= set(ids)):
+        raise ValidationError(
+            "Select distinct criteria in the CAO purpose and explain the contribution",
+            reason_code="purpose_contribution_invalid", expected_criterion_ids=ids,
+        )
+    else:
+        link = contribution.model_dump(mode="json")
+    if not prediction or not prediction.strip():
+        raise ValidationError("Predict the observable result and its setting before dispatch",
+                              reason_code="prediction_required")
+    from .supervision_memory import require_memory_safe_payload
+
+    require_memory_safe_payload(prediction)
+    return {**metadata, CONTRIBUTION_KEY: {**link, "prediction": prediction.strip()}}
+
+
+def purpose_display_text(
+    purpose: Mapping[str, Any] | None, *, contribution: Mapping[str, Any] | None = None,
+    progress: Mapping[str, Any] | None = None,
+) -> str | None:
     if purpose is None:
         return None
     text = str(purpose["text"])
     contract = purpose.get("contract")
     if not isinstance(contract, Mapping):
         return text
-    lines = [text, "", f"到達状態: {contract['outcome']}", f"対象範囲: {contract['scope']}", "合格条件と証拠:"]
+    lines = [text, "", f"到達状態: {contract['outcome']}", f"対象範囲: {contract['scope']}"]
+    if contract.get("prepare_only"):
+        lines.append("ローカルでの準備のみ。外部操作・連絡・支出は禁止。")
+    if step := contract.get("case_step"):
+        lines.append("監督者が行う操作の手順 (担当者への実行許可を含まない) " + json.dumps(step, ensure_ascii=False))
+    scene = contract.get("future") or (progress or {}).get("future") or (contribution or {}).get("initial_future")
+    if scene:
+        lines.extend([f"利用者: {scene['beneficiary']}", f"利用場面: {scene['situation']}",
+                      f"行動: {scene['action']}", f"実際に確認する結果: {scene['observable_result']}"])
+    lines.append("合格条件と証拠:")
+    labels = {"met": "達成", "unmet": "未達", "unverified": "未確認"}
     for criterion in contract["criteria"]:
-        lines.extend([f"[{criterion['id']}] {criterion['condition']}", f"証拠: {criterion['evidence']}"])
+        key = criterion["id"]
+        status = (progress or {}).get("criteria", {}).get(key)
+        tag = labels[status["verdict"]] + " · " if status else ""
+        lines.extend([f"[{key}] {tag}{criterion['condition']}", f"証拠: {criterion['evidence']}"])
+    if contribution:
+        lines.append("この作業が対象とする条件: " + "、".join(contribution["criterion_ids"]))
+        for key, condition in contribution.get("prerequisites", {}).items():
+            lines.append(f"成立に必要な条件 [{key}] {condition}")
+        if contribution.get("reason"):
+            lines.append("この作業の狙い: " + contribution["reason"])
     lines.extend([f"終了条件: {contract['completion']}", f"権限: {contract['authority']}",
                   f"未達時の対応: {contract['unmet_action']}"])
     return "\n".join(lines)

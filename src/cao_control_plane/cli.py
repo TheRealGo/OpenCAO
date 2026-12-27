@@ -364,8 +364,15 @@ def build_parser() -> argparse.ArgumentParser:
     dispatcher_cmd.add_parser("status")
     dispatcher_cmd.add_parser("run-once")
 
-    memory = commands.add_parser("memory", help="Migrate preserved owner-local memory")
+    memory = commands.add_parser("memory", help="Maintain owner-local experience")
     memory_cmd = memory.add_subparsers(dest="memory_command", required=True)
+    memory_cmd.add_parser("reflect", help="Save one project lesson from JSON on stdin via the local service")
+    publish = memory_cmd.add_parser("activate-memora", help="Preview a new owner-local Memora generation")
+    publish.add_argument("--source", type=Path, required=True)
+    publish.add_argument("--project-digest", required=True)
+    publish.add_argument("--attachment-id", required=True)
+    publish.add_argument("--before", required=True, help="Retire earlier records in this project (UTC)")
+    publish.add_argument("--apply-digest", help="Apply the exact preview, preserving intervening observations")
     memory_import = memory_cmd.add_parser("import-legacy")
     memory_import.add_argument("--source", type=Path, required=True)
     memory_import.add_argument("--project-digest", required=True)
@@ -566,18 +573,35 @@ def run(args: argparse.Namespace) -> int:
         _print(result)
         return 0 if result["ok"] else 1
 
-    if args.command == "handoff-observations":
+    if args.command == "handoff-observations" or (args.command == "memory" and args.memory_command == "reflect"):
         # The serving process owns migrations and startup reconciliation.
+        if args.command == "memory":
+            endpoint = "memories:reflect"
+            body = json.load(sys.stdin)
+        else:
+            endpoint = "cao-session-attachments:handoff-observations"
+            body = {"predecessor": args.predecessor, "successor": args.successor,
+                    "continuation_id": args.continuation_id}
         host = "[::1]" if ":" in settings.host else "127.0.0.1"
         with httpx.Client(trust_env=False, timeout=settings.runtime_timeout_seconds) as client:
             response = client.post(
-                f"http://{host}:{settings.port}/api/v1/cao-session-attachments:handoff-observations",
+                f"http://{host}:{settings.port}/api/v1/{endpoint}",
                 headers={"Authorization": f"Bearer {args.token or _token_from_bootstrap(settings)}"},
-                json={"predecessor": args.predecessor, "successor": args.successor,
-                      "continuation_id": args.continuation_id},
+                json=body,
             )
         response.raise_for_status()
         _print(response.json())
+        return 0
+
+    if args.command == "memory" and args.memory_command == "activate-memora":
+        from .memora_activation import activate
+
+        service = ControlPlane(Database(settings, existing_only=True), settings)
+        actor = _actor(service, settings, args.token)
+        _print(activate(
+            service, actor, source=args.source, project_digest=args.project_digest,
+            attachment_id=args.attachment_id, before=args.before, expected=args.apply_digest,
+        ))
         return 0
 
     service = ControlPlane(Database(settings), settings)

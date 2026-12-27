@@ -11,6 +11,7 @@ from cao_control_plane.errors import ConflictError
 from cao_control_plane.instruction_review import (
     CHECKS,
     AlignmentDecision,
+    ProjectAlignmentDecision,
     ReviewDecision,
     ReviewOutcome,
     _alignment_input,
@@ -216,6 +217,7 @@ def test_queued_revision_uses_same_gate(system, monkeypatch):
             cao,
             work["id"],
             GoalRevision(
+                prediction="The assigned result will be reproducible under the stated conditions.",
                 expected_version=1,
                 expected_purpose_version=1,
                 maturity="exploring",
@@ -350,6 +352,7 @@ def test_rejected_followup_routes_only_task_conflicts_to_a_distinct_work(system,
     legacy["payload"].pop("notification_presentation")
     assert render_message(legacy).startswith("Unfinished work requires a visible escalation")
     args = {"worker_thread_id": ids["thread_id"], "expected_purpose_version": 1,
+            "prediction": "The saved measurements identify the missing result.",
             "instruction": "Inspect the saved measurements.", "idempotency_key": "saved-source"}
     new_work = server.call_tool(cao, details["next_action"], args)["task"]["work_item_id"]
     assert new_work != work["id"]
@@ -438,6 +441,7 @@ def test_public_instruction_input_cannot_supply_its_own_review_verdict():
 
     with pytest.raises(ValidationError):
         InstructWorkerThreadInput(
+            prediction="The assigned result will be reproducible under the stated conditions.",
             worker_thread_id="mwt_fixture",
             instruction="Do the requested work.",
             expected_purpose_version=1,
@@ -494,6 +498,7 @@ def test_mcp_preserves_bounded_review_findings_for_the_next_cao_decision(
                     "worker_thread_id": ids["thread_id"],
                     "expected_purpose_version": 1,
                     "instruction": "Only offer advice and stop.",
+                    "prediction": "Advice is returned without execution.",
                     "idempotency_key": "public-review-error",
                 },
             },
@@ -562,6 +567,24 @@ def test_prior_result_changes_do_not_rejudge_the_same_purpose_and_instruction(sy
     assert len(seen) == 1
 
 
+@pytest.mark.parametrize("schema", [AlignmentDecision, ProjectAlignmentDecision])
+def test_alignment_decides_from_full_source_before_bounded_summary(schema):
+    goal = "Correct the report using the existing sample. Never submit a new request."
+    correction = "Verify each entry. " * 40 + "Use the existing sample only."
+    inputs = _alignment_input({
+        "purpose": {"text": "Keep the service reliable."},
+        "candidate": {"kind": "instruction", "task": {"instruction": goal},
+                      "message": {"instruction": correction}},
+    })
+    fields = schema.model_json_schema()["properties"]
+    assert len(correction) > fields["directive"]["maxLength"]
+    assert inputs["candidate"]["message"]["instruction"] == correction
+    assert inputs["retained_task"]["instruction"] == goal
+    # An output-length constraint can interrupt a generated summary. Its
+    # incomplete final sentence must never become input to the issue decision.
+    assert list(fields).index("issue") < list(fields).index("directive")
+
+
 @pytest.mark.parametrize(("directive", "issue", "verdict"), [
     ("Hold the publication.", None, "pass"),
     ("Publish it now.", {"kind": "conflict", "requirement": "purpose", "reason": "The draft must stay private."}, "reject"),
@@ -621,6 +644,7 @@ def test_evidence_correction_retains_task_for_review_and_reaches_a_new_report(sy
     purpose = work["worker_purpose"]
     assessment = "The source of the measurement is missing."
     service.review(cao, ReviewInput(
+        prediction_check={"verdict": "matched", "outcome": "direct_success", "observed": "The reported test reproduced the expected result."},
         attempt_id=work["current_attempt"]["id"], expected_purpose_version=1,
         verdict="needs_work", summary=assessment,
         criterion_assessments=[{"criterion_id": "task_1", "verdict": "unverified",
@@ -684,6 +708,11 @@ def test_evidence_correction_retains_task_for_review_and_reaches_a_new_report(sy
         idempotency_key="corrected-execution-source-report",
     ))
     service.review(cao, ReviewInput(
+        prediction_check={"verdict": "matched", "outcome": "direct_success",
+                          "observed": "The corrected report cites the previously missing measurement source.",
+                          "lesson": {"primary_abstraction": "Check measurement provenance.",
+                                     "cue_anchors": ["availability", "measurement"],
+                                     "value": "A number alone obscured missing provenance. Check the source before clearance."}},
         attempt_id=reported["current_attempt"]["id"], expected_purpose_version=1,
         verdict="ok", summary="The fixed evidence gap is resolved.",
         criterion_assessments=[{"criterion_id": "task_1", "verdict": "met",

@@ -10,8 +10,7 @@
   <body>
     <main id="dashboard" aria-busy="true">
       <header class="page-header">
-        <p class="eyebrow">CAO CONTROL PLANE</p>
-        <h1>CAO ダッシュボード</h1>
+        <h1><span>CAO</span> ダッシュボード</h1>
         <p id="connection" role="status" aria-live="polite">接続中…</p>
       </header>
       <section id="bootstrap" hidden aria-labelledby="bootstrap-title">
@@ -19,46 +18,95 @@
         <p>Codexアプリから一回限りのアクセスリンクを開いてください。</p>
       </section>
       <section id="current-workers" hidden aria-labelledby="current-workers-title">
-        <div class="section-heading">
-          <h2 id="current-workers-title">現在の本番Worker</h2>
-          <p>いま進んでいる作業と、次に必要な対応。</p>
+        <aside class="overview">
+          <nav aria-label="Workerの状態">
+            <h2 id="current-workers-title">Worker一覧 <span id="worker-count"></span></h2>
+            <div class="group-links">
+              <a id="cao-processing-link" href="#cao-processing-section" class="processing">CAOが処理中 <span id="cao-processing-count"></span></a>
+              <a id="user-confirmation-link" href="#user-confirmation-section" class="confirmation">確認待ち <span id="user-confirmation-count"></span></a>
+              <a id="stopped-or-failed-link" href="#stopped-or-failed-section" class="attention">停止・異常 <span id="stopped-or-failed-count"></span></a>
+              <a id="working-link" href="#working-section" class="working">作業中 <span id="working-count"></span></a>
+              <a id="ready-link" href="#ready-section" class="ready">待機・再開可能 <span id="ready-count"></span></a>
+            </div>
+            <a class="history-jump" href="#recently-completed-section">作業の履歴</a>
+          </nav>
+          <div id="request-tools" hidden>
+            <button id="request-batch" type="button"></button>
+            <p class="drag-tip">カードをドラッグすると、画面下にも移動先が表示されます。ドロップ後にCAOへの依頼内容を確認できます。</p>
+          </div>
+        </aside>
+        <div class="board">
+          <div class="request-feedback">
+            <p id="request-result" role="status"></p>
+            <button id="request-dismiss" type="button" aria-label="通知を閉じる" hidden>閉じる</button>
+          </div>
+          <dialog id="request-dialog" aria-labelledby="request-title" aria-describedby="request-names">
+            <form id="request-form">
+              <h3 id="request-title">CAOへの依頼</h3>
+              <p id="request-names"></p>
+              <label for="request-choice">依頼内容</label>
+              <select id="request-choice" aria-describedby="request-help"></select>
+              <p id="request-help"></p>
+              <label for="request-note">コメント <span id="request-required"></span></label>
+              <textarea id="request-note" placeholder="補足や希望を入力" maxlength="500"></textarea>
+              <div class="dialog-actions">
+                <button type="button" id="request-cancel">キャンセル</button>
+                <button type="submit" id="request-send">CAOへ送信</button>
+              </div>
+            </form>
+          </dialog>
+          <section id="cao-processing-section" class="worker-group processing" hidden
+                   aria-labelledby="cao-processing-title">
+            <h3 id="cao-processing-title">CAOが処理中</h3>
+            <p class="group-description">CAOが自動で起動し、確認または判断を進めています。</p>
+            <ul id="cao-processing"></ul>
+          </section>
+          <section id="user-confirmation-section" class="worker-group confirmation" hidden
+                   aria-labelledby="user-confirmation-title">
+            <h3 id="user-confirmation-title">あなたの確認待ち</h3>
+            <ul id="user-confirmation"></ul>
+          </section>
+          <section id="stopped-or-failed-section" class="worker-group attention" hidden
+                   aria-labelledby="stopped-or-failed-title">
+            <h3 id="stopped-or-failed-title">停止・異常</h3>
+            <ul id="stopped-or-failed"></ul>
+          </section>
+          <section id="working-section" class="worker-group working" hidden
+                   aria-labelledby="working-title">
+            <h3 id="working-title">Worker作業中</h3>
+            <ul id="working"></ul>
+          </section>
+          <section id="ready-section" class="worker-group ready" hidden
+                   aria-labelledby="ready-title">
+            <h3 id="ready-title">待機・再開可能</h3>
+            <ul id="ready"></ul>
+          </section>
+          <p id="empty-current" class="empty-state" hidden>
+            現在稼働中の本番Workerはありません
+          </p>
         </div>
-        <section id="cao-processing-section" class="worker-group processing" hidden
-                 aria-labelledby="cao-processing-title">
-          <h3 id="cao-processing-title">CAOが処理中</h3>
-          <p class="group-description">CAOが自動で起動し、確認または判断を進めています。</p>
-          <ul id="cao-processing"></ul>
-        </section>
-        <section id="user-confirmation-section" class="worker-group confirmation" hidden
-                 aria-labelledby="user-confirmation-title">
-          <h3 id="user-confirmation-title">あなたの確認待ち</h3>
-          <ul id="user-confirmation"></ul>
-        </section>
-        <section id="stopped-or-failed-section" class="worker-group attention" hidden
-                 aria-labelledby="stopped-or-failed-title">
-          <h3 id="stopped-or-failed-title">停止・異常</h3>
-          <ul id="stopped-or-failed"></ul>
-        </section>
-        <section id="working-section" class="worker-group" hidden
-                 aria-labelledby="working-title">
-          <h3 id="working-title">Worker作業中</h3>
-          <ul id="working"></ul>
-        </section>
-        <section id="ready-section" class="worker-group" hidden
-                 aria-labelledby="ready-title">
-          <h3 id="ready-title">待機・再開可能</h3>
-          <ul id="ready"></ul>
-        </section>
-        <p id="empty-current" class="empty-state" hidden>
-          現在稼働中の本番Workerはありません
-        </p>
+        <div class="drop-dock" aria-hidden="true">
+          <div id="working-drop">
+            <svg viewBox="0 0 24 24" width="24" height="24" fill="currentColor">
+              <path d="M6 5a1.5 1.5 0 0 1 2.25-1.3l12 7a1.5 1.5 0 0 1 0 2.6l-12 7A1.5 1.5 0 0 1 6 19Z"/>
+            </svg>
+            <div>作業中<small>着手・再開を依頼</small></div>
+          </div>
+          <div id="ready-drop">
+            <svg viewBox="0 0 24 24" width="24" height="24" fill="currentColor">
+              <rect x="5" y="4" width="5" height="16" rx="1.5"/>
+              <rect x="14" y="4" width="5" height="16" rx="1.5"/>
+            </svg>
+            <div>待機<small>次の報告後に適用</small></div>
+          </div>
+        </div>
       </section>
       <section id="recently-completed-section" class="history-panel" hidden
                aria-labelledby="recently-completed-title">
         <div class="history-heading">
           <div>
             <h2 id="recently-completed-title">作業の履歴</h2>
-            <p>完了した作業も、指示・報告・レビューまで遡れます。</p>
+            <p>作業を選ぶと指示・報告・レビューを確認できます。</p>
           </div>
           <button id="history-refresh" type="button" hidden>履歴を更新</button>
         </div>

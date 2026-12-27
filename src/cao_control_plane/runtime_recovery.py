@@ -30,7 +30,7 @@ class RuntimeRecoveryObservation:
     state: Literal["ready", "blocked", "unavailable"]
     code: str
     fingerprint: str
-    input_state: Literal["", "pending", "running", "terminal", "unmatched", "ambiguous", "not_submitted"] = ""
+    input_state: Literal["", "pending", "running", "terminal", "received", "unmatched", "ambiguous", "not_submitted"] = ""
     other_pending_input: bool = False
     history_complete: bool = False
     probe_stage: str = ""
@@ -44,7 +44,7 @@ class RuntimeRecoveryObservation:
 
 
 DIAGNOSTIC_STAGES = frozenset({
-    "", "spawn", "initialize", "thread_read", "queue_read", "turns_read", "input_correlation", "provider_capacity",
+    "", "spawn", "initialize", "thread_read", "queue_read", "turns_read", "input_correlation", "provider_capacity", "claude_receipt",
 })
 
 
@@ -55,7 +55,7 @@ DIAGNOSTIC_CODES = frozenset({
     "runtime_recovery_launch_unavailable", "runtime_recovery_rpc_rejected", "runtime_recovery_timeout",
     "runtime_recovery_transport_unavailable", "runtime_provider_capacity_available",
     "runtime_provider_capacity_limited", "runtime_provider_capacity_check_unavailable",
-    "runtime_assignment_pending", "runtime_assignment_running", "runtime_assignment_terminal",
+    "runtime_assignment_pending", "runtime_assignment_running", "runtime_assignment_terminal", "runtime_assignment_received",
     "runtime_assignment_input_unmatched", "runtime_assignment_evidence_conflict", "runtime_assignment_not_submitted",
 })
 
@@ -147,6 +147,23 @@ def recover_unobserved_worker_starts(service: ControlPlane, *, dispatch_owner: s
     return recovered
 
 
+def _interrupted_assignment_tx(connection: sqlite3.Connection, candidate: dict[str, Any]) -> sqlite3.Row | None:
+    """Only a settled interruption can be checked once against a closed local input stream."""
+    row: sqlite3.Row | None = connection.execute(
+        """SELECT m.*, d.generation AS delivery_generation FROM worker_output_streams s
+           JOIN worker_output_receipts o ON o.id=s.terminal_output_id AND o.stream_id=s.id
+           JOIN messages m ON m.id=s.source_message_id AND m.attempt_id=s.attempt_id
+           JOIN message_deliveries d ON d.message_id=m.id AND d.recipient_id=:worker_id
+             AND d.generation=s.delivery_generation AND d.runtime_session_id=s.runtime_session_id
+           JOIN runtime_sessions r ON r.id=s.runtime_session_id AND r.adapter='claude'
+           WHERE s.attempt_id=:attempt_id AND s.runtime_session_id=:id AND s.work_item_id=:work_item_id
+             AND m.id=:diagnostic_message_id AND m.kind='assignment' AND d.state='dispatched'
+             AND s.settled_at<>'' AND o.turn_status='interrupted' AND o.capture_state='unavailable'
+             AND s.source_turn_digest='' AND r.native_session_id=:native_session_id""", candidate,
+    ).fetchone()
+    return row
+
+
 def pending_runtime_recovery_holds(
     service: ControlPlane, *, limit: int = 8, after_disposition_id: str = "",
 ) -> list[dict[str, Any]]:
@@ -202,7 +219,7 @@ def pending_runtime_recovery_holds(
                     continue
                 latest = latest_capacity_refusal_tx(connection, scope, int(refusal[0]))
                 value["capacity_refusal"] = latest
-                prior = connection.execute(
+                prior = None if row["work_item_id"] in inherited else connection.execute(
                     """SELECT e.data_json FROM events e
                        JOIN boundaries previous ON previous.id=json_extract(e.data_json,'$.boundary_id')
                        WHERE e.aggregate_type='managed_worker_thread' AND e.aggregate_id=?
@@ -211,7 +228,10 @@ def pending_runtime_recovery_holds(
                        ORDER BY e.sequence DESC LIMIT 1""",
                     (row["worker_thread_id"], row["work_item_id"], row["attempt_id"], latest),
                 ).fetchone()
-                if prior:
+                if row["work_item_id"] in inherited:
+                    value["capacity_due"] = held["provider_reset_at"]
+                    value["capacity_deadline_elapsed"] = True
+                elif prior:
                     due = json.loads(prior[0]).get("retry_at", 0)
                     if not due or due > time():
                         continue
@@ -227,6 +247,19 @@ def pending_runtime_recovery_holds(
                            ORDER BY e.sequence DESC LIMIT 1""", (row["attempt_id"],),
                     ).fetchone()
                     value["capacity_due"] = int(fence[0] or 0) if fence else 0
+            elif value["adapter"] == "claude" and value["recovery_blocker"] == "worker_command_outcome_unsettled":
+                message = _interrupted_assignment_tx(connection, value)
+                if message is not None:
+                    # The interrupted stream is closed. Never rescan the transcript on each tick.
+                    if connection.execute(
+                        """SELECT 1 FROM events WHERE aggregate_id=? AND event_type='attempt.provider_start_diagnosed'
+                           AND json_extract(data_json,'$.message_id')=? AND json_extract(data_json,'$.delivery_generation')=?
+                           AND json_extract(data_json,'$.probe_stage')='claude_receipt' LIMIT 1""",
+                        (row["attempt_id"], message["id"], message["delivery_generation"]),
+                    ).fetchone():
+                        continue
+                    value["delivery_generation"] = message["delivery_generation"]
+                    value["interrupted_assignment"] = service._message_view(message)
             value["assignment_not_submitted_proven"] = _exact_assignment_not_submitted_is_proven(
                 connection, {"attempt_id": row["attempt_id"], "worker_id": row["worker_id"],
                              "runtime_session_id": row["id"]},
@@ -401,7 +434,9 @@ def record_runtime_recovery_observation(
         if work is None or work["generation"] != candidate["work_generation"]:
             return False
         if successor := candidate.get("successor_attachment_id"):
-            check = due_inherited_capacity_checks_tx(connection, time()).get(work["id"])
+            check = due_inherited_capacity_checks_tx(
+                connection, time(), recording_success=observation.code == "runtime_provider_capacity_available",
+            ).get(work["id"])
             if (not check or observation.probe_stage != "provider_capacity" or check["successor_attachment_id"] != successor
                     or check["scope"] != candidate["capacity_scope"] or check["provider_reset_at"] != candidate["capacity_due"]):
                 return False
@@ -423,6 +458,11 @@ def record_runtime_recovery_observation(
         if (route is None or route["id"] != candidate["id"]
                 or route["native_session_id"] != candidate["native_session_id"]):
             return False
+        if "interrupted_assignment" in candidate:
+            message = _interrupted_assignment_tx(connection, candidate)
+            if (message is None or message["delivery_generation"] != candidate["delivery_generation"]
+                    or message["message_digest"] != candidate["interrupted_assignment"]["message_digest"]):
+                return False
         prior = connection.execute(
             "SELECT e.data_json FROM events e JOIN boundaries b ON b.id=json_extract(e.data_json,'$.boundary_id') "
             "WHERE e.event_type = 'system_recovery.observed' AND e.aggregate_id = ? "
@@ -444,6 +484,10 @@ def record_runtime_recovery_observation(
                     **({"capacity_refusal": candidate["capacity_refusal"], "retry_at": observation.retry_at}
                        if capacity else {}),
                 })
+        if "interrupted_assignment" in candidate:
+            # An exact receipt is never authority to re-arm or settle the original command.
+            return _publish_start_diagnosis_tx(service, connection, work, candidate, observation,
+                                              notify=observation.input_state == "received")
         if capacity:
             # Capacity says nothing about the original input. Only wake the owning CAO.
             return _publish_start_diagnosis_tx(service, connection, work, candidate, observation,

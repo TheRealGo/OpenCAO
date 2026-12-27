@@ -6,7 +6,6 @@ import argparse
 import hashlib
 import json
 import re
-import stat
 import subprocess
 import sys
 import zipfile
@@ -21,6 +20,7 @@ ROOT_FILES = frozenset(
         "src/cao_control_plane/macos/session-opener.applescript",
         "AGENTS.md",
         "LICENSE",
+        "THIRD_PARTY_NOTICES.txt",
         "README.md",
         "pyproject.toml",
         "config.example.toml",
@@ -105,6 +105,69 @@ def source_files(root: Path) -> list[str]:
     return sorted(set(result.stdout.decode().strip("\0").split("\0")) - {""})
 
 
+def allowed_path(name: str) -> bool:
+    relative = Path(name)
+    return not (
+        relative.is_absolute()
+        or not relative.parts
+        or relative.as_posix() != name
+        or "\\" in name
+        or ".." in relative.parts
+        or any(part.startswith(".") for part in relative.parts[1:])
+        or FORBIDDEN_NAME.search(relative.name)
+        or (
+            name not in ROOT_FILES
+            and (
+                relative.parts[0] not in SOURCE_DIRS
+                or (relative.suffix not in SOURCE_EXTENSIONS and name not in RUNTIME_HOOKS)
+            )
+        )
+    )
+
+
+def content_errors(name: str, data: bytes) -> list[str]:
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return [f"{name}: unexpected binary content"]
+    errors = []
+    for label, pattern in PATTERNS.items():
+        for match in pattern.finditer(text):
+            line = text.count("\n", 0, match.start()) + 1
+            errors.append(f"{name}:{line}: possible {label}; inspect locally")
+    return errors
+
+
+def git_bytes(root: Path, *args: str) -> bytes:
+    return subprocess.run(
+        ["git", "--no-replace-objects", *args], cwd=root, check=True, capture_output=True
+    ).stdout
+
+
+def committed_source(root: Path) -> tuple[dict[str, tuple[int, bytes]], list[str]]:
+    # Resolve HEAD once. Read each blob by its immutable ID, never via the checkout.
+    files: dict[str, tuple[int, bytes]] = {}
+    errors: list[str] = []
+    tree = git_bytes(root, "ls-tree", "-rz", "HEAD")
+    for record in tree.rstrip(b"\0").split(b"\0"):
+        if not record:
+            continue
+        metadata, raw_name = record.split(b"\t", 1)
+        mode, kind, oid = metadata.decode("ascii").split()
+        name = raw_name.decode("utf-8")
+        if kind != "blob" or mode not in {"100644", "100755"} or not allowed_path(name):
+            errors.append(f"{name}: not a distributable source file")
+            continue
+        if name in RUNTIME_HOOKS and mode != "100755":
+            errors.append(f"{name}: runtime hook must be executable in Git")
+        data = git_bytes(root, "cat-file", "blob", oid)
+        errors.extend(content_errors(name, data))
+        files[name] = (int(mode, 8), data)
+    if not files:
+        errors.append("no committed source files found")
+    return files, errors
+
+
 def checked_source(root: Path) -> tuple[dict[str, bytes], list[str]]:
     payloads: dict[str, bytes] = {}
     errors: list[str] = []
@@ -115,29 +178,12 @@ def checked_source(root: Path) -> tuple[dict[str, bytes], list[str]]:
             path.is_symlink()
             or path.resolve() != path.absolute()
             or not path.is_file()
-            or ".." in relative.parts
-            or any(part.startswith(".") for part in relative.parts[1:])
-            or FORBIDDEN_NAME.search(relative.name)
-            or (
-                name not in ROOT_FILES
-                and (
-                    relative.parts[0] not in SOURCE_DIRS
-                    or (relative.suffix not in SOURCE_EXTENSIONS and name not in RUNTIME_HOOKS)
-                )
-            )
+            or not allowed_path(name)
         ):
             errors.append(f"{name}: not a distributable source file")
             continue
         data = path.read_bytes()
-        try:
-            text = data.decode("utf-8")
-        except UnicodeDecodeError:
-            errors.append(f"{name}: unexpected binary content")
-            continue
-        for label, pattern in PATTERNS.items():
-            for match in pattern.finditer(text):
-                line = text.count("\n", 0, match.start()) + 1
-                errors.append(f"{name}:{line}: possible {label}; inspect locally")
+        errors.extend(content_errors(name, data))
         payloads[name] = data
     if not payloads:
         errors.append("no distributable source files found")
@@ -146,24 +192,34 @@ def checked_source(root: Path) -> tuple[dict[str, bytes], list[str]]:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--archive", type=Path, help="create a new source zip after checks pass")
+    parser.add_argument("--archive", type=Path, help="check the working tree and archive only committed HEAD files")
     args = parser.parse_args(argv)
-    payloads, errors = checked_source(ROOT)
+    try:
+        if git_bytes(ROOT, "rev-parse", "--show-prefix").strip():
+            parser.error("run from a Git checkout with this project at its root")
+        payloads, errors = checked_source(ROOT)
+        files: dict[str, tuple[int, bytes]] = {}
+        if args.archive and not errors:
+            files, errors = committed_source(ROOT)
+    except (OSError, subprocess.CalledProcessError, UnicodeDecodeError):
+        print("Cannot read source. Check Git, checkout, HEAD and UTF-8 paths.", file=sys.stderr)
+        return 1
     if errors:
         print("\n".join(errors), file=sys.stderr)
         return 1
-    manifest = {name: hashlib.sha256(data).hexdigest() for name, data in payloads.items()}
     if args.archive:
+        manifest = {name: hashlib.sha256(data).hexdigest() for name, (_, data) in files.items()}
         with zipfile.ZipFile(args.archive, "x", compression=zipfile.ZIP_DEFLATED) as archive:
-            for name, data in payloads.items():
+            for name, (mode, data) in files.items():
                 entry = zipfile.ZipInfo(f"OpenCAO/{name}")
                 entry.create_system = 3
                 entry.compress_type = zipfile.ZIP_DEFLATED
-                entry.external_attr = (stat.S_IFREG | stat.S_IMODE((ROOT / name).stat().st_mode)) << 16
+                entry.external_attr = mode << 16
                 archive.writestr(entry, data)
             archive.writestr("OpenCAO/PUBLICATION-MANIFEST.json", json.dumps(manifest, indent=2) + "\n")
+        print(f"Archived {len(files)} committed files from HEAD.")
     print(
-        f"Publication source check passed: {len(payloads)} files; no runtime or Git data included."
+        f"Publication source check passed: {len(payloads)} working tree files."
     )
     return 0
 

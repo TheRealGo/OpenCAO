@@ -17,11 +17,21 @@ publication = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(publication)
 
 
+def commit_source(root):
+    subprocess.run(["git", "add", "."], cwd=root, check=True)
+    subprocess.run(
+        ["git", "-c", "user.name=Fixture", "-c", "user.email=test@example.test",
+         "commit", "-qm", "Reviewed source"],
+        cwd=root, check=True,
+    )
+
+
 @pytest.fixture
 def source_repo(tmp_path):
     subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
     (tmp_path / "README.md").write_text("Public example.\n")
     (tmp_path / ".gitignore").write_text(".cao/\n.venv/\n*.log\n/PUBLICATION-MANIFEST.json\n")
+    commit_source(tmp_path)
     return tmp_path
 
 
@@ -121,9 +131,72 @@ def test_source_archive_preserves_runtime_hook_executable_mode(source_repo, monk
     hook.parent.mkdir(parents=True)
     hook.write_text("#!/bin/sh\nexit 0\n")
     hook.chmod(0o755)
+    commit_source(source_repo)
+    hook.chmod(0o644)
     monkeypatch.setattr(publication, "ROOT", source_repo)
     archive = source_repo.parent / "executable-source.zip"
     assert publication.main(["--archive", str(archive)]) == 0
     with zipfile.ZipFile(archive) as package:
         entry = package.getinfo("OpenCAO/" + str(hook.relative_to(source_repo)))
         assert (entry.external_attr >> 16) & 0o777 == 0o755
+
+
+def test_archive_uses_only_committed_bytes_and_paths(source_repo, monkeypatch):
+    monkeypatch.setattr(publication, "ROOT", source_repo)
+    docs = source_repo / "docs"
+    docs.mkdir()
+    (docs / "pending.md").write_text("pending addition")
+    (source_repo / "README.md").write_text("staged edit")
+    subprocess.run(["git", "add", "."], cwd=source_repo, check=True)
+    (docs / "local.md").write_text("private note")
+    (source_repo / ".gitignore").write_text("working edit")
+    (source_repo / "README.md").chmod(0o755)
+    assert publication.main([]) == 0
+    archive = source_repo / "export.zip"
+    assert publication.main(["--archive", str(archive)]) == 0
+    with zipfile.ZipFile(archive) as package:
+        manifest = json.loads(package.read("OpenCAO/PUBLICATION-MANIFEST.json"))
+        assert set(manifest) == {"README.md", ".gitignore"}
+        assert len(package.infolist()) == 3
+        assert package.read("OpenCAO/README.md") == b"Public example.\n"
+        assert package.getinfo("OpenCAO/README.md").external_attr >> 16 == 0o100644
+        assert package.read("OpenCAO/.gitignore").startswith(b".cao/\n")
+
+
+@pytest.mark.parametrize("case", ["secret", "link", "path", "mode"])
+def test_archive_checks_head_even_when_working_copy_is_safe(source_repo, monkeypatch, capsys, case):
+    monkeypatch.setattr(publication, "ROOT", source_repo)
+    target = source_repo / "README.md"
+    secret = "ghp_" + "B" * 36
+    if case == "secret":
+        target.write_text(secret)
+    elif case == "link":
+        target.unlink()
+        target.symlink_to(".gitignore")
+    elif case == "path":
+        target = source_repo / "unexpected.md"
+        target.write_text("unexpected")
+    else:
+        target = source_repo / "src/cao_control_plane/runtime_hooks/git/pre-commit"
+        target.parent.mkdir(parents=True)
+        target.write_text("exit 0")
+    commit_source(source_repo)
+    target.unlink()
+    if case in {"secret", "link"}:
+        target.write_text("safe")
+    subprocess.run(["git", "add", "-A"], cwd=source_repo, check=True)
+    assert publication.main([]) == 0
+    archive = source_repo / "blocked.zip"
+    assert publication.main(["--archive", str(archive)]) == 1
+    error = capsys.readouterr().err
+    assert target.name in error and secret not in error
+    assert not archive.exists()
+
+
+def test_export_requires_a_commit(tmp_path, monkeypatch):
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    (tmp_path / "README.md").write_text("local only")
+    monkeypatch.setattr(publication, "ROOT", tmp_path)
+    archive = tmp_path / "blocked.zip"
+    assert publication.main(["--archive", str(archive)]) == 1
+    assert not archive.exists()

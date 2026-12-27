@@ -83,6 +83,15 @@ def test_inbox_and_wake_require_visible_current_requester_communication(escalati
     assert "まだ伝えていない" in rendered
     [exact] = MCPServer(service).call_tool(actor, "cao_get_inbox", {"message_id": message["id"]})["items"]
     rendered = exact["processing_instructions"]
+    # Even a compact read must keep both the action and the quiet path together.
+    assert "ask only for missing input" in rendered[-550:]
+    assert "no progress or waiting update" in rendered[-550:]
+    assert "in the chat reply" in rendered[-550:]
+    assert "Form acceptance" in rendered[-550:]
+    assert "message or input form" not in rendered
+    assert "ask only for missing input" not in render_message({**message, "payload": {
+        k: v for k, v in message["payload"].items() if k != "notification_presentation"
+    }})
     assert "tell the requester the unmet objective" in rendered
     assert "already communicated" in rendered and "without another requester message" in rendered
     assert "unknown solution, or system failure" in rendered
@@ -104,6 +113,8 @@ def test_inbox_and_wake_require_visible_current_requester_communication(escalati
     for _ in range(2):
         receipt = server.call_tool(actor, "cao_mark_handled", handling)
         assert "without repeating the question" in receipt["processing_instructions"]
+        assert "still missing" in receipt["processing_instructions"]
+        assert "in the chat reply" in receipt["processing_instructions"]
     assert service.get_work(work["id"])["state"] == "user_needed"
 
 

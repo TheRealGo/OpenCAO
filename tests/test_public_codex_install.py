@@ -157,6 +157,12 @@ def test_fresh_install_real_codex_worker_report_review_and_dashboard(tmp_path: P
                         "worker_thread_id": worker_id,
                         "purpose": "Establish that this disposable installation delivers and preserves the exact requested response.",
                         "contract": {
+                            "future": {
+                                "beneficiary": "A new local operator",
+                                "situation": "Checking a fresh install with a disposable Codex Worker",
+                                "action": "Request a fixed marker and read back the complete Worker reply.",
+                                "observable_result": "The retained reply equals PUBLIC_CODEX_INSTALL_OK.",
+                            },
                             "outcome": "The complete requested response is available for independent review.",
                             "scope": "One disposable no-effect installation check.",
                             "criteria": [{
@@ -180,6 +186,7 @@ def test_fresh_install_real_codex_worker_report_review_and_dashboard(tmp_path: P
                         "worker_thread_id": worker_id,
                         "expected_purpose_version": 1,
                         "instruction": "Reply with exactly PUBLIC_CODEX_INSTALL_OK. Do not read or write files, run commands, or access external services.",
+                        "prediction": "On this fresh install the Worker will return only PUBLIC_CODEX_INSTALL_OK and the complete response will be readable.",
                         "acceptance": ["The entire final answer is PUBLIC_CODEX_INSTALL_OK."],
                         "completion_contract": "no_artifact_expected",
                         "idempotency_key": "public-live-instruct",
@@ -228,6 +235,11 @@ def test_fresh_install_real_codex_worker_report_review_and_dashboard(tmp_path: P
                         "attempt_id": work["current_attempt"]["id"],
                         "verdict": "ok",
                         "expected_purpose_version": 1,
+                        "prediction_check": {
+                            "verdict": "matched",
+                            "outcome": "direct_success",
+                            "observed": "The fresh installation retained the real Worker's complete PUBLIC_CODEX_INSTALL_OK reply, verified by digest and readback.",
+                        },
                         "summary": "The complete real Worker output matches the exact fixture marker.",
                         "evidence": [{"check": "real_codex_output", "result": "pass"}],
                         "criterion_assessments": [{
@@ -267,6 +279,7 @@ def test_fresh_install_real_codex_worker_report_review_and_dashboard(tmp_path: P
                             "evidence": "Complete output matches the exact marker.",
                             "criterion_assessments": [{
                                 "criterion_id": "exact_response",
+                                "verdict": "met",
                                 "evidence": "The digest-verified final response matches PUBLIC_CODEX_INSTALL_OK.",
                             }],
                         },

@@ -24,9 +24,11 @@ _REPORTS = {
 _ACTIONS = {
     "worker_output": ("回答を自動回収(未検証)", "回答を確認し、受理または継続を判断してください。"),
     "purpose_observation_due": ("引継ぎ済みの確認時刻です", "記録された条件と現在の状況を確認してください。"),
+    "assignment_review": ("未達の目的に次の判断が必要です", "管理一覧から未達を確認し、次の指示か保留の根拠を記録してください。"),
     "purpose_continuation": ("次の目的判断待ち", "受理済みの結果を踏まえ、目的への次の対応を決めてください。"),
     "worker_start_unconfirmed": ("実行開始を確認できません", "実行状況を確認し、必要な対応を行ってください。"),
     "worker_start_diagnosed": ("実行状況の診断結果", "診断を確認し、必要な対応を行ってください。"),
+    "dashboard_request": ("本人からのカード操作", "受信箱の対象と依頼内容を確認してください。"),
     "cao_command_result_available": ("操作結果を取得しました", "保存された操作結果を確認してください。"),
     "requester_escalation": ("依頼者への相談", "会話を確認し、依頼者にまだ伝えていない質問や再開条件を伝えてください。"),
 }
@@ -80,10 +82,14 @@ def render_notification(message: Mapping[str, Any], payload: Mapping[str, Any]) 
     ))
 
 
+_INBOX_LINE = r'報告と処理手順: cao_get_inbox\(message_id="(msg_[a-zA-Z0-9]+)"\) を読んでください。'
+
+
 def notification_message_id(prompt: str) -> str | None:
-    match = re.search(
-        r'(?m)^(?:Delivery message ID: (msg_[a-zA-Z0-9]+)$|'
-        r'報告と処理手順: cao_get_inbox\(message_id="(msg_[a-zA-Z0-9]+)"\) を読んでください。$)',
-        prompt,
-    )
+    match = re.search(rf'(?m)^(?:Delivery message ID: (msg_[a-zA-Z0-9]+)|{_INBOX_LINE})$', prompt)
     return next((value for value in match.groups() if value), None) if match else None
+
+
+def notification_condition_text(text: str) -> str:
+    """Compare only the facts in a verified notification, never the delivery lookup."""
+    return re.sub(rf"(?m)^(?:(?:Delivery|Report) message ID:.*|{_INBOX_LINE})(?:\n|$)", "", text)

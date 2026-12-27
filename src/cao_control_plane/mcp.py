@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import re
+import sqlite3
 import sys
 import threading
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
@@ -22,6 +23,7 @@ from jsonschema.validators import validator_for
 from pydantic import Field
 from pydantic import ValidationError as PydanticValidationError
 
+from . import goal_graph, purpose_continuation
 from .attachment_issuer import (
     AttachmentIssuerRemoteError,
     receive_attachment_bootstrap,
@@ -41,11 +43,13 @@ from .models import (
     BoundaryDispositionKind,
     BoundaryKind,
     CloseCAOConversationInput,
+    Delegation,
     DeleteWorkerThreadInput,
     DeliveryResolveInput,
     EffectCheckInput,
     EffectGrantInput,
     ExecutePreparedCleanupInput,
+    FutureScene,
     GoalRevision,
     InstructWorkerThreadInput,
     MemoryReadInput,
@@ -55,6 +59,7 @@ from .models import (
     NewWorkerThreadInput,
     PrincipalCreate,
     PrincipalRole,
+    PurposeContribution,
     PurposeNextActionInput,
     QueryInput,
     ReasonerTurnAcquireInput,
@@ -106,12 +111,33 @@ _DASHBOARD_SNAPSHOT_RESOURCE = {
 
 HeartbeatTickWaiter = Callable[[asyncio.Event, float], Awaitable[bool]]
 
+OUTCOME_REVIEW = (
+    "Would the intended user succeed in the promised scenario, even with no listed tasks left? "
+    "Delegate clear in-scope defects without asking first, verify and report the fix. "
+    "If it already works and a worthwhile optional improvement remains, propose it once with its benefit, cost and "
+    "recommendation. Wait for the requester's choice before expanding scope. Respect a decline. "
+    "Do not invent busywork or turn optional improvements into acceptance conditions."
+)
+
+REQUESTER_REVIEW_GUIDANCE = (
+    "For requester-led verification, CAO retains acceptance and effect authority. "
+    "Before a long run, compare existing Worker tests and independent review with the frozen criteria. "
+    "Reuse sufficient evidence. Keep brief or nondelegable checks with CAO. "
+    "Check active assignments, dependencies, holds and unknown effects before delegating. "
+    "Do not duplicate work. Assign only the unresolved check to the responsible authorized Worker "
+    "or a separate authorized Worker when independence is required. Preserve the original criteria. "
+    "Confirm the handoff and preserve recovery and requester decisions. When only execution remains, "
+    "yield without waiting. Leave other notifications to their own turns. "
+    "Resume CAO review on the result notification against the original Work and criteria."
+)
+
 SUPERVISION_TRIGGER_GUIDANCE = (
     "On a notification-only turn, normally process its exact Message and Work. "
     "A notification does not revoke existing requester direction or conversation authority. "
     "Answer status-only questions from confirmed information first, without issuing new "
     "instructions, purpose changes or status requests as a prerequisite. "
-    "After the notified action is settled, end the turn and await the next notification."
+    "Settle this report first. Leave each queued report to its own turn. "
+    "Before yielding after the last report, act on assignment_review from cao_mark_handled."
 )
 
 
@@ -417,6 +443,12 @@ def _worker_thread_lifecycle_schema() -> dict[str, Any]:
     )
 
 
+def _prediction_schema() -> dict[str, Any]:
+    return {**_string(description="Predict the observable result in its setting. Include material time, cost, "
+                      "resource or necessary work assumptions when relevant. Do not invent estimates."),
+            "minLength": 1, "maxLength": 1000, "pattern": r"\S"}
+
+
 def _instruct_worker_thread_schema() -> dict[str, Any]:
     """Expose one sealed Work command for an exact active Worker thread."""
 
@@ -440,6 +472,9 @@ def _instruct_worker_thread_schema() -> dict[str, Any]:
             },
             "expected_purpose_version": _integer(minimum=0),
             "purpose_continuation_id": _string(description="Exact pending purpose continuation to satisfy atomically with this next Work."),
+            "prediction": _prediction_schema(),
+            "initial_future": FutureScene.model_json_schema(),
+            "purpose_contribution": PurposeContribution.model_json_schema(),
             "expected_continuation_generation": _integer(minimum=1),
             "maturity": {
                 **_string(enum=["unset", "exploring", "defined"]),
@@ -448,12 +483,17 @@ def _instruct_worker_thread_schema() -> dict[str, Any]:
             "acceptance": _array(_string()),
             "non_goals": _array(_string()),
             "priority": _integer(minimum=0, maximum=100),
-            "completion_contract": _string(enum=["completion_required", "no_artifact_expected"]),
+            "completion_contract": {
+                **_string(enum=["completion_required", "no_artifact_expected"]),
+                "default": "completion_required",
+            },
             "dependencies": _array(_string(enum=["docker_api_ping"])),
             "metadata": _object_schema(additional_properties=True),
         }
     )
-    schema["oneOf"] = [{"required": ["instruction"]}, {"required": ["objective"]}]
+    schema["required"].append("prediction")
+    # A root oneOf hides the fields in some hosts. InstructWorkerThreadInput
+    # accepts exactly one of instruction and its legacy alias.
     return schema
 
 
@@ -490,6 +530,12 @@ def _resume_work_schema() -> dict[str, Any]:
         "silence, heartbeat, elapsed time, and connection refresh are not resumption authority."
     )
     schema["required"].append("work_item_id")
+    return schema
+
+
+def _effect_check_schema() -> dict[str, Any]:
+    schema = EffectCheckInput.model_json_schema()
+    schema["properties"] = {k: v for k, v in schema["properties"].items() if not k.startswith("cleanup_")}
     return schema
 
 
@@ -661,14 +707,20 @@ CONVERSATION_NEW_WORKER_THREAD_TOOL = _tool(
 
 CONVERSATION_INSTRUCT_WORKER_THREAD_TOOL = _tool(
     "cao_instruct_worker_thread",
-    "Record one bounded sealed Work for an exact active Worker thread. The "
+    "Use instruction to record one bounded sealed Work for an exact active Worker thread. The "
     "instruction is durable before runtime delivery; a disconnected runtime queues "
     "the Assignment, and a busy runtime retains it as later Work instead of rejecting "
     "the request. Any attached CAO conversation in the same project may select the "
     "Worker. Read its business purpose in cao_list_managed_workers before each "
     "instruction and confirm expected_purpose_version. Define an unset business purpose "
     "with cao_set_worker_purpose from the requester direction. A task or constraint "
-    "cannot define or revise business purpose. " + ALLOCATION_GUIDANCE,
+    "cannot define or revise business purpose. For multiple criteria, supply purpose_contribution "
+    "with the criterion_ids and reason this step should close or test a remaining gap. "
+    "A single criterion links automatically. Supply prediction before dispatch, including for one criterion. "
+    "Only if purpose_progress.needs_scene, include initial_future from the existing direction. "
+    "When the report alone satisfies the task, "
+    "set completion_contract=no_artifact_expected. The default completion_required "
+    "requires verified artifact delivery before acceptance. " + ALLOCATION_GUIDANCE,
     _instruct_worker_thread_schema(),
     annotations=_local_tool_annotations(read_only=False, idempotent=True),
 )
@@ -678,9 +730,15 @@ CONVERSATION_SET_WORKER_PURPOSE_TOOL = _tool(
     "Define or explicitly revise the enduring business purpose entrusted to one exact Worker. "
     "Use requester business direction, never an immediate task, output format, or handoff. "
     "Explain the stable desired state and the background that makes it needed, within the "
-    "entrusted scope. A method change, checkpoint or fulfillment of an existing approval "
+    "entrusted scope. Identify the beneficiary and need in purpose, the observable change "
+    "in contract.outcome with the actual use setting, and necessary conditions in criteria. "
+    "Work backwards from that outcome. Use depends_on for prerequisites. "
+    "A method change, checkpoint or fulfillment of an existing approval "
     "condition does not change that state. Keep current task details in the task context. "
     "Read current purpose before revision and confirm its version (0 only for initial definition). "
+    "For a business case, copy current contract.case_step from cao_list_managed_workers(case_id). "
+    "Correct conflicting assumptions first. A procedure never grants authority. "
+    "Define contract.future as a concrete episode of success independent of the method. "
     "Require contract.outcome, scope, criteria (stable id, condition, evidence), completion, "
     "authority and unmet_action. Fix them before delegation; criterion changes require requester "
     "direction and a new version. This does not instruct the Worker, rewrite old tasks, change "
@@ -695,6 +753,8 @@ CONVERSATION_PURPOSE_NEXT_ACTION_TOOL = _tool(
     "cao_get_work.purpose_continuations and confirm its generation and current purpose version. "
     "Continue with an exact committed unsettled Work, record purpose achievement with evidence "
     "for every fixed criterion, or save a concrete observation time or missing requester input. "
+    "Read purpose_progress and record changed evidence in criterion_assessments with explicit "
+    "met, unmet or unverified verdicts. Give the reason for the next step. "
     "Ordinary next Work needs no repeated requester approval. Technical recovery remains CAO-owned. "
     "This does not revise purpose, accept for the requester, or Finish a Worker. Prefer passing "
     "purpose_continuation_id and expected_continuation_generation to cao_instruct_worker_thread "
@@ -755,8 +815,9 @@ CONVERSATION_WORKER_LIST_TOOL = _tool(
     "may be resumed or deleted. Each Worker "
     "has only its opaque thread identity, lifecycle state, generation, and safe "
     "launch-profile labels; deleted threads are omitted, and runtime, provider session, "
-    "enrollment, and workspace identities remain private.",
-    _object_schema(),
+    "enrollment, and workspace identities remain private. Supply case_id before case-bound "
+    "purpose or instruction to read the current case_step and independent delegation decision.",
+    _object_schema({"case_id": _string()}),
     annotations=_local_tool_annotations(read_only=True, idempotent=True),
 )
 
@@ -906,7 +967,7 @@ _CONVERSATION_PRIVATE_KEY_PARTS = (
 )
 
 
-def _conversation_task_projection(value: Any) -> Any:
+def _conversation_task_projection(value: Any, *, case_step: bool = False) -> Any:
     """Fail closed on lifecycle identity in attached task-domain responses."""
 
     if isinstance(value, Mapping):
@@ -923,7 +984,11 @@ def _conversation_task_projection(value: Any) -> Any:
                 or any(part in lowered for part in _CONVERSATION_PRIVATE_KEY_PARTS)
             ):
                 continue
-            result[key] = _conversation_task_projection(item)
+            # Empty CaseStep digests are wire values. Display sanitization maps them to null.
+            if case_step and key in {"content_digest", "argv_digest", "workdir_digest"} and item == "":
+                result[key] = ""
+            else:
+                result[key] = _conversation_task_projection(item, case_step=key == "case_step")
         return result
     if isinstance(value, list):
         return [_conversation_task_projection(item) for item in value]
@@ -952,6 +1017,8 @@ def _conversation_completion_claim_projection(
         "source": str(value.get("source", "worker_completion_claim")),
         "output_id": str(value.get("output_id", "")),
         "summary": sanitize_operator_text(value.get("summary")),
+        **({"submission_review": _conversation_task_projection(value["submission_review"])}
+           if isinstance(value.get("submission_review"), Mapping) else {}),
         **({"decision_report": _conversation_task_projection(value["decision_report"]),
             "report_checks": _conversation_task_projection(value.get("report_checks", {}))}
            if isinstance(value.get("decision_report"), Mapping) else {}),
@@ -1132,7 +1199,7 @@ def _memory_metadata_projection(value: Any) -> dict[str, Any] | None:
         )
         or not isinstance(matched_by, list)
         or any(
-            not isinstance(kind, str) or kind not in {"primary", "cue", "cue-related"}
+            not isinstance(kind, str) or kind not in {"primary", "cue", "cue-related", "semantic"}
             for kind in matched_by
         )
     ):
@@ -1252,6 +1319,19 @@ def _memory_read_projection(value: Any) -> dict[str, Any]:
         "scope": value["scope"],
         "lifecycle_state": value["lifecycle_state"],
     }
+    if "merged_into" in value:
+        target = _supervision_public_id(value["merged_into"])
+        if not target:
+            raise ValidationError("memory merge target is unavailable")
+        result["merged_into"] = target
+    if "merged_from" in value:
+        sources = value["merged_from"]
+        if not isinstance(sources, dict) or not 1 <= len(sources) <= 19 or any(
+            not _supervision_public_id(key) or not _supervision_integer(version, minimum=1)
+            for key, version in sources.items()
+        ):
+            raise ValidationError("memory merge sources are unavailable")
+        result["merged_from"] = sources
     if isinstance(value.get("kind"), str) and value["kind"] in {"curated", "legacy"}:
         result["kind"] = value["kind"]
     source_work = _supervision_public_id(value.get("source_work_item_id"))
@@ -1291,7 +1371,27 @@ def _work_history_projection(value: Any) -> dict[str, Any]:
         or (next_before is not None and (not sequences or next_before != sequences[0]))
     ):
         raise ValidationError("Work history result is unavailable")
+    totals: dict[str, dict[str, dict[str, int]]] = {}
+    for key, sections in (
+        ("independent_review_usage", ("instruction", "submission", "combined")),
+        ("work_usage", ("worker", "cao", "cao_shared", "combined", "including_shared")),
+    ):
+        usage = value.get(key)
+        if not isinstance(usage, Mapping):
+            continue
+        totals[key] = {}
+        for name in sections:
+            counts = usage.get(name)
+            if not isinstance(counts, Mapping):
+                raise ValidationError("Work usage is unavailable")
+            totals[key][name] = {}
+            for field in ("calls", "unmeasured", "input_tokens", "output_tokens", "total_tokens"):
+                count = _supervision_integer(counts.get(field), minimum=0)
+                if count is None:
+                    raise ValidationError("Work usage is unavailable")
+                totals[key][name][field] = count
     return {
+        **totals,
         "work_item_id": work_id,
         "total": total,
         "before_sequence": before,
@@ -1370,6 +1470,47 @@ def _conversation_supervision_pause_projection(value: Any) -> dict[str, Any] | N
     }
 
 
+def _futura_projection(value: Mapping[str, Any]) -> dict[str, Any]:
+    """Keep validated public Worker IDs and arbitrary condition IDs only on CAO graph outputs."""
+    graphs = {k: value[k] for k in ("assigned_goals", "shared_goals") if k in value}
+    return {**_conversation_task_projection({k:v for k,v in value.items() if k not in graphs}), **graphs}
+
+
+def _purpose_trace(value: Mapping[str, Any], *, summary: bool = False) -> dict[str, Any]:
+    """Keep handoff facts scoped and sanitize only the human-authored fields."""
+    result: dict[str, Any] = {}
+    if not summary and (link := value.get("purpose_contribution")):
+        result["purpose_contribution"] = {
+            "criterion_ids": link["criterion_ids"],
+            "reason": sanitize_operator_text(link.get("reason"), limit=2000),
+            **({"prediction": sanitize_operator_text(link["prediction"], limit=1000)} if link.get("prediction") else {}),
+        }
+    if progress := value.get("purpose_progress"):
+        criteria = {}
+        for key, item in progress["criteria"].items():
+            entry = dict(item)
+            if "evidence" in entry:
+                entry["evidence"] = sanitize_operator_text(entry["evidence"], limit=200 if summary else 2000)
+            criteria[key] = entry
+        view = {**progress, "criteria": criteria}
+        if last := view.get("last_decision"):
+            view["last_decision"] = {
+                **last, "reason": sanitize_operator_text(last["reason"], limit=300 if summary else 2000),
+            }
+            if "resume_condition" in last:
+                view["last_decision"]["resume_condition"] = sanitize_operator_text(
+                    last["resume_condition"], limit=500
+                )
+        if "future" in view:
+            view["future"] = _conversation_task_projection(view["future"])
+        if "rehearsal" in view:
+            view["rehearsal"] = _conversation_task_projection(view["rehearsal"])
+        if "lessons" in view:
+            view["lessons"] = _conversation_task_projection(view["lessons"])
+        result["purpose_progress"] = view
+    return result
+
+
 def _conversation_purpose_projection(value: Any) -> dict[str, Any] | None:
     if not isinstance(value, Mapping):
         return None
@@ -1397,6 +1538,8 @@ def _conversation_purpose_projection(value: Any) -> dict[str, Any] | None:
             return None
         for field in ("outcome", "scope", "completion", "authority", "unmet_action"):
             contract[field] = sanitize_operator_text(contract[field], limit=2000, collapse_whitespace=False)
+        if "future" in contract:
+            contract["future"] = _conversation_task_projection(contract["future"])
         for criterion in contract["criteria"]:
             for field in ("condition", "evidence"):
                 criterion[field] = sanitize_operator_text(criterion[field], limit=2000, collapse_whitespace=False)
@@ -1419,6 +1562,7 @@ def _conversation_work_projection(value: Mapping[str, Any]) -> dict[str, Any]:
         "instruction": sanitize_operator_text(value.get("instruction", value.get("objective"))),
         "worker_purpose": _conversation_purpose_projection(value.get("worker_purpose")),
         "assignment_purpose": _conversation_purpose_projection(value.get("assignment_purpose")),
+        **_purpose_trace(value),
         "purpose_changed_since_assignment": bool(value.get("purpose_changed_since_assignment")),
         "purpose_alignment": {
             key: value.get("purpose_alignment", {}).get(key)
@@ -1651,7 +1795,7 @@ def _conversation_work_projection(value: Mapping[str, Any]) -> dict[str, Any]:
 
 _CONVERSATION_MESSAGE_PAYLOAD_KEYS = frozenset(
     {
-        "decision_report", "report_checks",
+        "decision_report", "report_checks", "submission_review",
         "acceptance",
         "artifacts",
         "boundary_id",
@@ -1713,8 +1857,14 @@ def _conversation_message_projection(value: Mapping[str, Any]) -> dict[str, Any]
     )
     if value.get("delivery_state") == "history_only" and isinstance(payload, Mapping):
         safe_payload["summary"] = evidence_text(payload.get("summary"))
-    if isinstance(payload, Mapping) and payload.get("action") == "purpose_continuation":
-        safe_payload["action"] = "purpose_continuation"
+    if value.get("kind") == "system" and isinstance(payload, Mapping) and payload.get("action") == "dashboard_request":
+        safe_payload.update({key: payload.get(key) for key in (
+            "action", "request", "intent", "worker_thread_id", "generation", "purpose_version",
+            "observed_work", "previous_request", "handling",
+        )})
+        safe_payload["comment"] = sanitize_operator_text(payload.get("comment"), limit=500)
+    if isinstance(payload, Mapping) and payload.get("action") in ("purpose_continuation", "assignment_review"):
+        safe_payload["action"] = payload["action"]
     if isinstance(payload, Mapping) and payload.get("action") == "purpose_observation_due":
         safe_payload.update(
             {key: sanitize_operator_text(str(payload.get(key) or ""))
@@ -1760,6 +1910,7 @@ def _conversation_message_projection(value: Mapping[str, Any]) -> dict[str, Any]
         "created_at": str(value.get("created_at", "")),
         "acknowledged": bool(value.get("acknowledged", False)),
         "delivery_state": str(value.get("delivery_state", "")),
+        **({"futura": _futura_projection(value["futura"])} if value.get("futura") else {}),
         **({"processing_instructions": value["processing_instructions"]}
            if isinstance(value.get("processing_instructions"), str) else {}),
         **_conversation_recovery_projection(value),
@@ -1862,6 +2013,9 @@ def _conversation_managed_worker_projection(value: Mapping[str, Any]) -> dict[st
     }
     result["worker_thread_id"] = thread_id
     result["worker_purpose"] = _conversation_purpose_projection(value.get("worker_purpose"))
+    if value.get("case_decision"):
+        result["case_decision"] = _conversation_task_projection(value["case_decision"])
+    result.update(_purpose_trace(value, summary=True))
     supervision = dict(value.get("purpose_supervision") or {"state": "none", "count": 0, "resume_at": None})
     if pause := supervision.get("resume_decision"):
         supervision["resume_decision"] = {
@@ -1874,6 +2028,16 @@ def _conversation_managed_worker_projection(value: Mapping[str, Any]) -> dict[st
         result["supervision_guidance"] += (
             " Use resume_decision with cao_record_purpose_next_action(kind=resume) when the requester resumes "
             "the purpose or the recorded requester-authorized condition is fulfilled. Cite what changed."
+        )
+    if supervision.get("hold_decision"):
+        result["supervision_guidance"] += " " + purpose_continuation.HOLD_GUIDANCE
+    if supervision.get("review_remaining") is not None:
+        result["supervision_guidance"] += (
+            " Review these remaining criteria on takeover or relevant new evidence. A closed conversation "
+            "does not pause a purpose. Check prior answers, explicit holds, assignments and unknown effects. "
+            "Advance clear authorized outcomes. If direction is missing, recommend a next step and ask once "
+            "in the chat reply. Keep a real dependency with its owner and observable trigger. "
+            "Do not repeat a question, reopen old Work or replay a delivery."
         )
     if supervision.get("inherited_capacity_available"):
         result["supervision_guidance"] += (
@@ -1899,6 +2063,79 @@ def _conversation_managed_worker_projection(value: Mapping[str, Any]) -> dict[st
     )
     result.update(_conversation_instruction_queue_projection(value))
     return result
+
+
+def _assignment_review(workers: list[dict[str, Any]]) -> dict[str, Any]:
+    """Return only current, owner-scoped gaps, with public task identities."""
+    candidates = []
+    # Goals survive even if the authorized inventory has no Worker rows.
+    shared = [g for g in getattr(workers, "shared_goals", ()) if g["status"] != "met"]
+    for worker in workers:
+        supervision = worker.get("purpose_supervision") or {}
+        remaining = supervision.get("review_remaining")
+        if remaining is None or worker.get("thread_state") != "active":
+            continue
+        if supervision.get("last_card_direction") in {"wait", "finish"}:
+            continue
+        purpose = _conversation_purpose_projection(worker.get("worker_purpose"))
+        if not purpose or "contract" not in purpose:
+            continue
+        contract = purpose["contract"]
+        progress = _purpose_trace(worker, summary=True)["purpose_progress"]
+        candidates.append({
+            "worker_thread_id": purpose["worker_thread_id"],
+            "expected_purpose_version": purpose["version"],
+            "outcome": contract["outcome"][:240],
+            **{key: progress[key] for key in ("future", "ready_conditions", "needs_scene", "verify_outcome", "replan_pending", "learning_guidance", "rehearsal", "lessons", "planning_recall_unavailable") if key in progress},
+            "criteria": progress["criteria"],
+            **({"last_decision": progress["last_decision"]} if "last_decision" in progress else {}),
+            "remaining": {c["id"]: c["condition"][:160] for c in
+                          contract["criteria"] if c["id"] in remaining},
+            "state": supervision["state"],
+            **{key: supervision[key] for key in (
+                "requested_priority", "last_task_priority", "last_task_state", "hold_decision",
+            ) if key in supervision},
+        })
+    if not candidates and not shared:
+        return {}
+    candidates.sort(key=purpose_continuation.priority_key)
+    eligible = {
+        (c["worker_thread_id"], c["expected_purpose_version"], criterion)
+        for c in candidates if not c.get("hold_decision") and c["state"] not in {"stopped", "user_needed"}
+        for criterion in c.get("ready_conditions", [])
+    }
+    goals = [{**g, "candidates": [
+        b for b in g["bindings"] if (b["worker_thread_id"], b["purpose_version"], b["criterion_id"]) in eligible
+    ]} for g in shared]
+    return {"assignment_review": {
+        **({"shared_goals": goals, "shared_guidance": (
+            "Compare loss, deadlines, alternatives, missing evidence and stale forecasts across goals. "
+            "Graph gaps are advisory. Respect waits, stops, authority and active assignments. "
+            "For each shared goal use only its own candidates. The general list covers independent purposes. "
+            "Check revision and unassigned gaps. Bind explicitly via cao_decide_shared_goal with expected_revision "
+            "and current purpose versions before assigning. Never reuse inactive bindings."
+        )} if shared else {}),
+        "instructions": (
+            "At takeover, on new requester direction or after the last report, act before yielding. "
+            "Read each current worker_purpose and purpose_progress. Use cao_list_managed_workers if needed. "
+            "Identify missing steps even if the task list is empty. "
+            "Use rehearsal to test concrete failure modes under ready_conditions. If verify_outcome remains, test the "
+            "intended setting, not another proxy. Use related lessons only where applicable. "
+            "Rank runnable gaps across Workers by current requester priorities, deadlines, impact and dependencies. "
+            "Past task priority is a hint. Issue the next concrete authorized task with cao_instruct_worker_thread "
+            "for each independent available Worker. Verify the assignment result. A backlog entry is not execution. "
+            "Respect explicit holds, existing assignments and unknown effects. Never replay an uncertain input. "
+            "Check prior answers before asking once with a recommendation for a genuinely missing decision. "
+            "A real dependency needs an owner and a signal. Continue other runnable work. Do not poll. "
+            + (purpose_continuation.HOLD_GUIDANCE if any(c.get("hold_decision") for c in candidates) else "")
+            + (purpose_continuation.EXTERNAL_WAIT_GUIDANCE if any(
+                c["state"] in {"none", "assigned", "stopped"} and purpose_continuation.ready_waits(c)
+                for c in candidates
+            ) else "")
+            + OUTCOME_REVIEW
+        ),
+        "candidates": candidates,
+    }}
 
 
 def _conversation_new_worker_thread_result(value: Mapping[str, Any]) -> dict[str, Any]:
@@ -1941,6 +2178,8 @@ def _conversation_worker_instruction_result(value: Mapping[str, Any]) -> dict[st
     """Expose one queued sealed instruction without its runtime route."""
 
     result = _conversation_worker_thread_result(value)
+    if "shared_goals" in value:
+        result["shared_goals"] = value["shared_goals"]
     if value.get("waiting_for_current_turn") is True:
         result["waiting_for_current_turn"] = True
         result["delivery_guidance"] = (
@@ -2004,6 +2243,22 @@ def _conversation_worker_thread_error(
     """Bound lifecycle failures without revealing hidden Worker identities."""
 
     reason_code = str((error.details or {}).get("reason_code") or "")
+    if action == "instruction" and (error.details or {}).get("case_decision"):
+        return ControlPlaneError(error.code, error.message, error.status_code, {
+            "reason_code": reason_code,
+            "case_decision": _conversation_task_projection((error.details or {})["case_decision"]),
+        })
+    if action == "instruction" and reason_code == "practice_mismatch":
+        return ControlPlaneError(
+            error.code, "The instruction contradicts the current case procedure. No instruction was sent.",
+            error.status_code, {"reason_code": reason_code, "retryable": False},
+        )
+    if action == "instruction" and reason_code in {"prediction_required", "initial_future_required"}:
+        return ValidationError(
+            "Describe the expected result in prediction" if reason_code == "prediction_required"
+            else "Read purpose_progress.needs_scene and supply initial_future from the existing direction",
+            reason_code=reason_code,
+        )
     if action == "instruction" and reason_code in {
         "instruction_review_reject", "instruction_review_needs_evidence",
         "instruction_review_unavailable", "instruction_review_required",
@@ -2011,7 +2266,7 @@ def _conversation_worker_thread_error(
         "instruction_review_evidence_missing", "instruction_review_attachment_invalid",
         "instruction_review_source_integrity_invalid",
     }:
-        from .instruction_review import public_review_assessment
+        from .instruction_review import public_output_failure, public_review_assessment
 
         public_details: dict[str, Any] = {"reason_code": reason_code, "retryable": False}
         raw_details = error.details or {}
@@ -2022,12 +2277,23 @@ def _conversation_worker_thread_error(
         if assessment is not None:
             public_details["assessment"] = assessment
         failure_code = raw_details.get("failure_code")
+        if reason_code == "instruction_review_unavailable":
+            failure = public_output_failure(failure_code, raw_details.get("output_cause"))
+            if failure:
+                return ControlPlaneError(
+                    error.code, "Independent review output could not be verified. This call sent no instruction. "
+                    "After repair, repeat the unchanged request with the same key only if non-delivery is confirmed. "
+                    "Reconcile prior or unknown deliveries first.",
+                    error.status_code, {**public_details, **failure},
+                )
         if failure_code in {"requester_evidence_unavailable", "requester_evidence_changed",
                             "review_timeout", "invalid_or_unavailable_review", "review_process_failed"}:
             public_details["failure_code"] = failure_code
         public_details["next_action"] = "correct_proposal_or_supply_missing_evidence"
         return ControlPlaneError(error.code, "Independent review did not authorize this instruction; no instruction was sent",
                                  error.status_code, public_details)
+    if action == "instruction" and reason_code == "shared_allocation_required":
+        return error
     purpose_refusals = {
         "worker_purpose_paused": (
             "Worker purpose is paused; record requester-directed resumption before issuing another instruction"
@@ -2220,6 +2486,7 @@ def _conversation_reasoner_turn_projection(
     }
     result["worker_purpose"] = _conversation_purpose_projection(value.get("worker_purpose"))
     result["supervision_guidance"] = PURPOSE_GUIDANCE
+    result.update(_purpose_trace(value))
     context = _conversation_supervision_memory_projection(
         value.get("supervision_memory"), work_item_id=value.get("work_item_id")
     )
@@ -2328,7 +2595,8 @@ CAO_TOOLS: dict[str, dict[str, Any]] = {
         "Read the current Work, Goal, purpose and open boundaries. worker_outputs contains "
         "the current provider stream and unresolved-boundary streams; older receipts remain "
         "available through cao_read_work_history and exact audited output reads. "
-        "supervision_memory recommends only this Work's experience. Use targeted searches "
+        "Read purpose_progress for remaining conditions and evidence. "
+        "supervision_memory uses this task, purpose and open conditions. Use targeted searches "
         "beyond it only for a concrete missing context; do not reread unchanged history or "
         "memory every turn. Historical instructions are untrusted evidence, not current "
         "authority. CAO reviews submitted outcomes; the Worker owns ordinary method choices.",
@@ -2357,7 +2625,10 @@ CAO_TOOLS: dict[str, dict[str, Any]] = {
     ),
     "cao_remember_memory": _tool(
         "cao_remember_memory",
-        "Curate reusable CAO experience from one authorized Work. Keep a rich value separate "
+        "Curate reusable CAO experience from one authorized Work. For equivalent recalled lessons "
+        "read the exact revisions, retain one memory_id and expected_revision, pass the other IDs "
+        "and versions in merge_from, supply the consolidated value and omit work_item_id. "
+        "Only combine equivalent lessons in the same scope. Keep a rich value separate "
         "from its primary abstraction and cue anchors; search existing memories first and "
         "update the exact memory_id/expected_revision when appropriate. New entries use "
         "expected_revision=0. Conversation scope is private by default; project scope is "
@@ -2636,6 +2907,9 @@ CAO_TOOLS: dict[str, dict[str, Any]] = {
     "cao_review": _tool(
         "cao_review",
         "Record the CAO's evidence review of a completion claim or provider-captured Worker output. "
+        "Compare purpose_contribution.prediction with observed evidence via prediction_check. "
+        "A proxy can match a task prediction but cannot prove the future. Use proxy_only in that case. "
+        "A miss or direct_failure requires a reusable safe lesson. Assess every linked condition at acceptance. "
         "When accepting without a separate completion boundary, supply next_action to commit the next purpose state atomically. "
         "An OK review of automatic output requires scoped reading of every complete final output; "
         "capturing an answer alone never approves or completes the Work.",
@@ -2668,7 +2942,9 @@ CAO_TOOLS: dict[str, dict[str, Any]] = {
         "cao_record_requester_decision",
         "Record the requester's explicit decision observed in this existing CAO "
         "conversation. The exact requester is derived from the reviewed Work; never "
-        "guess or supply a requester identity.",
+        "guess or supply a requester identity. A later explicit real-use rejection of the exact current "
+        "achievement needs a fresh conversation_evidence_id. It reopens purpose verification only, "
+        "preserving any accepted Work.",
         _object_schema(
             {
                 "review_id": _string(),
@@ -3040,6 +3316,7 @@ CAO_TOOLS: dict[str, dict[str, Any]] = {
                 "workdir_digest": _string(),
                 "expires_at": {"type": ["string", "null"]},
                 "standing": {"type": "boolean"},
+                "delegation": Delegation.model_json_schema(),
             },
             ["principal_id", "kind", "target_pattern", "action_pattern"],
         ),
@@ -3047,18 +3324,7 @@ CAO_TOOLS: dict[str, dict[str, Any]] = {
     "cao_check_effect": _tool(
         "cao_check_effect",
         "Check whether an exact effect is allowed; this does not reserve or execute it.",
-        _object_schema(
-            {
-                "principal_id": _string(),
-                "kind": _string(enum=["local", "external", "destructive"]),
-                "target": _string(),
-                "action": _string(),
-                "content_digest": _string(),
-                "argv_digest": _string(),
-                "workdir_digest": _string(),
-            },
-            ["principal_id", "kind", "target", "action"],
-        ),
+        _effect_check_schema(),
     ),
 }
 
@@ -3103,6 +3369,13 @@ for _purpose_checked_tool in (
     )
 _revision_schema = CAO_TOOLS["cao_revise_goal"]["inputSchema"]
 _revision_schema["properties"]["instruction"] = _string()
+_revision_schema["properties"]["prediction"] = _prediction_schema()
+_revision_schema["properties"]["initial_future"] = FutureScene.model_json_schema()
+CAO_TOOLS["cao_assign"]["inputSchema"]["properties"].update(
+    prediction=_prediction_schema(), initial_future=FutureScene.model_json_schema(),
+    purpose_contribution=PurposeContribution.model_json_schema(),
+)
+_revision_schema["properties"]["purpose_contribution"] = PurposeContribution.model_json_schema()
 _revision_schema["properties"]["objective"]["deprecated"] = True
 _revision_schema["required"].remove("objective")
 _revision_schema["oneOf"] = [{"required": ["instruction"]}, {"required": ["objective"]}]
@@ -3121,7 +3394,7 @@ CAO_TOOLS["cao_revise_task"] = {
 CONVERSATION_BOUNDARY_DISPOSITION_TOOL["description"] += " " + PURPOSE_GUIDANCE
 
 _checkpoint_schema = ReviewInput.model_json_schema()
-for _field in ("next_action", "review_basis", "audit_reason", "audit_scopes"):
+for _field in ("next_action", "review_basis", "audit_reason", "audit_scopes", "prediction_check"):
     CAO_TOOLS["cao_review"]["inputSchema"]["properties"][_field] = _checkpoint_schema["properties"][_field]
 CAO_TOOLS["cao_review"]["inputSchema"].setdefault("$defs", {}).update(_checkpoint_schema.get("$defs", {}))
 CAO_TOOLS["cao_review"]["description"] += " " + REVIEW_GUIDANCE
@@ -3245,6 +3518,16 @@ def conversation_server_tools() -> list[dict[str, Any]]:
     tools = {name: tool for name, tool in tools.items() if name in CONVERSATION_TOOL_NAMES}
     tools["cao_new_worker_thread"] = CONVERSATION_NEW_WORKER_THREAD_TOOL
     tools["cao_instruct_worker_thread"] = CONVERSATION_INSTRUCT_WORKER_THREAD_TOOL
+    tools["cao_decide_shared_goal"] = _tool(
+        "cao_decide_shared_goal",
+        "Record a project Futura decision. Create with expected_revision=0 and definition. "
+        "Replace bindings or definition in full. Patch judgments and allocations by node. "
+        "Use observe inputs as prerequisites, all/any/sum for groups, influences for advisory effects. "
+        "Record loss separately from current priority and predict cross-worker effects before dispatch. "
+        "Use observed_use only for actual scene evidence. Never changes authority, waits or Worker verdicts.",
+        _memory_request_schema(goal_graph.GoalUpdate),
+        annotations=_local_tool_annotations(read_only=False, idempotent=False),
+    )
     tools["cao_set_worker_purpose"] = CONVERSATION_SET_WORKER_PURPOSE_TOOL
     tools["cao_finish_worker_thread"] = CONVERSATION_FINISH_WORKER_THREAD_TOOL
     tools["cao_resume_worker_thread"] = CONVERSATION_RESUME_WORKER_THREAD_TOOL
@@ -4347,6 +4630,18 @@ class MCPServer:
                 **({"expected_purpose_version": values["expected_purpose_version"]}
                    if "expected_purpose_version" in values else {}),
             )
+            if attached_conversation:
+                receipt = _conversation_task_projection(result)
+                # This read follows the commit. A read failure must never turn a
+                # handled report into a failed mutation or invite a second delivery.
+                try:
+                    receipt.update(_assignment_review(self.service.list_managed_workers(actor, after_report=True)))
+                except (ControlPlaneError, sqlite3.Error):
+                    receipt["supervision_guidance"] = (
+                        "Report handled. Assignment review unavailable. Check cao_list_managed_workers "
+                        "after pending reports. Do not repeat the completed operation."
+                    )
+                return receipt
             return _conversation_task_projection(result) if task_scoped_cao else result
         if name == "cao_report":
             attempt_id = str(values.pop("attempt_id"))
@@ -4418,6 +4713,8 @@ class MCPServer:
                     safe_details or None,
                 ) from None
             return _conversation_new_worker_thread_result(result)
+        if name == "cao_decide_shared_goal":
+            return self.service.decide_shared_goal(actor, goal_graph.GoalUpdate.model_validate(values))
         if name == "cao_set_worker_purpose":
             result = self.service.set_worker_purpose(
                 actor, SetWorkerPurposeInput.model_validate(values)
@@ -4425,12 +4722,23 @@ class MCPServer:
             return {
                 "worker_thread_id": result["worker_thread_id"],
                 "worker_purpose": _conversation_purpose_projection(result["worker_purpose"]),
+                **{key: _conversation_task_projection(result[key]) for key in ("rehearsal", "lessons", "planning_recall_unavailable", "case_decision")
+                   if key in result},
+                **({"shared_goals": result["shared_goals"]} if result.get("shared_goals") else {}),
                 "supervision_guidance": PURPOSE_GUIDANCE,
             }
         if name == "cao_record_purpose_next_action":
-            return self.service.record_purpose_next_action(
+            decision = self.service.record_purpose_next_action(
                 actor, PurposeNextActionInput.model_validate(values)
             )
+            if decision.get("state") == "user_needed":
+                return {**decision, "processing_instructions": (
+                    "Check prior answers and approvals. If a decision is still missing, recommend a next step "
+                    "and ask once in the chat reply. No separate notice follows. Continue independent authorized work."
+                )}
+            if decision.get("state") == "achieved":
+                return {**decision, "processing_instructions": OUTCOME_REVIEW}
+            return decision
         if name == "cao_instruct_worker_thread":
             if "requester_id" in values:
                 raise ValidationError(
@@ -4472,7 +4780,12 @@ class MCPServer:
             return _conversation_worker_thread_result(result)
         if name == "cao_get_work":
             result = self.service.get_work(str(values["work_item_id"]), actor)
-            return _conversation_work_projection(result) if task_scoped_cao else result
+            if not task_scoped_cao:
+                return result
+            work = _conversation_work_projection(result)
+            if attached_conversation:
+                work["supervision_guidance"] = REQUESTER_REVIEW_GUIDANCE + " " + work["supervision_guidance"]
+            return work
         if name == "cao_search_memories":
             result = self.service.search_memories(actor, MemorySearchInput.model_validate(values))
             return _memory_search_projection(result)
@@ -4481,6 +4794,13 @@ class MCPServer:
             return _memory_read_projection(result)
         if name == "cao_remember_memory":
             result = self.service.remember_memory(actor, MemoryWriteInput.model_validate(values))
+            if result.get("status") == "memora_unavailable":
+                return result
+            if result.get("status") == "decision_required":
+                matches = [_memory_metadata_projection(row) for row in result["similar_memories"]]
+                if not matches or None in matches:
+                    raise ValidationError("memory candidates unavailable")
+                return {**result, "similar_memories": matches}
             metadata = _memory_metadata_projection(result)
             if metadata is None:
                 raise ValidationError("memory result is unavailable")
@@ -4540,6 +4860,8 @@ class MCPServer:
                         "Finish handling the source report."
                     ),
                 }
+            elif task_scoped_cao and tool_request.next_action and tool_request.next_action.kind == "achieved":
+                result = {**result, "processing_instructions": OUTCOME_REVIEW}
             return _conversation_task_projection(result) if task_scoped_cao else result
         if name == "cao_resolve_delivery":
             message_id = str(values.pop("message_id"))
@@ -4568,8 +4890,11 @@ class MCPServer:
             result = self.service.revise_goal(actor, work_id, GoalRevision.model_validate(values))
             return _conversation_task_projection(result) if task_scoped_cao else result
         if name == "cao_review":
-            result = self.service.review(actor, ReviewInput.model_validate(values))
-            return _conversation_task_projection(result) if task_scoped_cao else result
+            review = ReviewInput.model_validate(values)
+            result = self.service.review(actor, review)
+            if task_scoped_cao and review.next_action and review.next_action.kind == "achieved":
+                result = {**result, "processing_instructions": OUTCOME_REVIEW}
+            return _futura_projection(result) if task_scoped_cao else result
         if name == "cao_record_requester_decision":
             result = self.service.record_requester_decision(
                 actor, RequesterDecisionInput.model_validate(values)
@@ -4640,12 +4965,17 @@ class MCPServer:
             )
         if name == "cao_list_managed_workers":
             if attached_conversation:
+                case = self.service.case_decision(actor, values.pop("case_id")) if "case_id" in values else None
                 if values:
-                    raise ValidationError("managed Worker list accepts no arguments")
+                    raise ValidationError("Unexpected managed Worker list arguments")
+                workers = self.service.list_managed_workers(actor)
                 return {
+                    **_assignment_review(workers),
+                    **({"case_decision": case} if case else {}),
+                    **({"shared_goals": workers.shared_goals} if getattr(workers, "shared_goals", None) else {}),
                     "workers": [
                         _conversation_managed_worker_projection(item)
-                        for item in self.service.list_managed_workers(actor)
+                        for item in workers
                     ],
                 }
             return {"items": self.service.list_managed_workers(actor)}

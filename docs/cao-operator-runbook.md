@@ -84,8 +84,43 @@ checks current evidence, records its decision, then acknowledges and handles
 the notice. Readiness verifies the notice's recipient against the recorded
 handoff. Original Work, reports and external effects retain their binding and history.
 
+The full transfer also returns `predecessor_review`, even with zero timers.
+It compares the latest native turn with the recorded close once, after the
+transfer commits. `turn_since_close` means a turn started at or after the
+close second. `unverified` means the closing turn could not be confirmed.
+An empty list only indicates a completed turn spanning that instant. Neither
+flag identifies the sender or authorizes replay. A targeted timer repair
+does not perform this check.
+
+Before releasing the successor and again at signoff, use Codex `read_thread`
+on the exact predecessor. Page back to the closing turn and check for new
+requester input since the final brief, including corrections within that turn.
+Separate automated notices from requester directions. Check any actions,
+results and unresolved effects in the newer turns. Record the turn references
+and changed authority in the existing handoff and reconcile them with the
+successor before overlapping work proceeds. If records are incomplete, leave
+the affected action unresolved and continue unrelated work. A closed chat
+must surface later instructions for handoff without reopening or duplicating
+operations. Do not copy conversation bodies into receipts or Worker packets.
+
+An inherited time check belongs to the receiving CAO. Achievement of another
+checkpoint leaves that check scheduled, without reopening the achieved purpose.
+If the purpose changed or the Worker was finished, the full transfer skips
+the old check. When the outgoing CAO confirms in the formal handoff that the
+same independent check is still required, run the same command **after** the
+full transfer with that predecessor and named successor and
+`--continuation-id` for the exact inherited check. Verify the original time
+and condition and the successor's list, including archived Workers. This
+confirmation applies to the current purpose version and, after Finish, that
+archived generation only. The Worker stays finished. A requester pause,
+deletion or uncertain delivery still prevents a new notice. Do not reconfirm
+a canceled or replaced check.
+
 The full command records the named successor even when no timer is due.
-The successor reads `cao_list_managed_workers` after transfer. For a paused
+The successor reads `cao_list_managed_workers` after transfer. Even when the
+source Work shows `stopped`, `purpose_supervision.inherited_observations`
+lists the observation IDs and times awaiting notification for that successor.
+Once a notice is issued, follow its delivery in the inbox. For a paused
 purpose, `purpose_supervision.resume_decision` identifies the exact pause,
 generation, purpose version and recorded condition. When the requester directs
 resumption or a previously authorized condition is fulfilled, use
@@ -98,10 +133,39 @@ list at takeover and when a new provider result arrives. Check the original
 constraints and current assignments before choosing a distinct next Work.
 When the predecessor had a scheduled provider reset check, the named
 successor can see its time under `purpose_supervision.inherited_capacity_check`.
+If another Worker in the same provider scope hits a limit, each outstanding
+check stays with its Worker. A later reset can extend the wait. Workers due
+together on the same launch configuration share one probe, and each
+current owner receives the result for its own Worker.
 The existing dispatcher checks capacity at that time and sends the diagnosis
 to the current successor for the Worker. The original input and Work retain
 their previous delivery and ownership.
 A targeted timer repair does not transfer supervision of other purposes.
+
+On takeover and relevant new evidence, account for every active purpose.
+On completion compare the evidence with the frozen task and each affected
+purpose criterion. Correct the task if it falls short. If satisfied, record
+the criterion findings and ask what still separates the result from the
+intended outcome, even when no task was listed. Commit the next executable
+instruction with acceptance or link its existing Work. Before waiting,
+consider independent work that can proceed within the current authority.
+Test the result against how the intended person will actually use it.
+Delegate clear in-scope fixes without asking for permission again, verify
+them and report the defect, correction and result. Even if all criteria
+are met, consider what would materially improve that person's outcome.
+Offer a worthwhile extra once with its benefit, cost and recommendation.
+Act on it only if the requester chooses it. Respect declined suggestions
+and leave completed work complete.
+The managed list flags `purpose_supervision.review_remaining` for unmet
+conditions without a running assignment or recorded purpose hold. Read the
+criteria and the latest requester answers, including an answer that the
+requester does not know. A former conversation's `stopped` state does not
+authorize a pause. Continue clear authorized outcomes, preserving actual
+requester holds, prior assignments and uncertain effects. For an unresolved
+choice, propose a concrete next step and ask once in the chat. For a real
+dependency, name its owner and the signal that will reach CAO. If no signal
+can arrive, propose another way to verify the condition. Never reopen the
+former Work or reissue a question already answered.
 
 At turnover, compare every priority with what its successor actually did or
 is waiting for. For decisions requiring materials, the successor opens each
@@ -141,6 +205,130 @@ purpose completion or lifecycle. The Control Plane records and executes CAO's
 chosen exact operations; it does not infer an allocation from a queue, Directory
 or display label. This judgment preserves current Work, purpose and unknown-effect
 fences and does not authorize replay or replacement of an unsettled execution.
+
+### Check a business case before setting purpose or issuing work
+
+A project can contain several business cases. Use the requester’s case identifier,
+never a Directory, similarity search, thread name or a prior success. Read
+`cao_list_managed_workers(case_id=...)` before the first purpose. The normal
+Worker list also shows a fresh `case_decision` beside each case-bound purpose.
+Compare the current `case_step` with the intended stage, action, recipient,
+payload and cost. Correct a wrong assumption before defining the purpose.
+Copy the returned step into `contract.case_step` on `cao_set_worker_purpose`.
+The case lookup, purpose response and Worker list return reusable
+`case_decision.case_step` values. Keep unused content, argv and workdir
+digests as empty strings and an unused cost unit as `null`.
+
+For an ordinary `POST /api/v1/effects:check`, omit the six `cleanup_*` fields
+or send their defaults (generation `null`, all other fields `""`). A cleanup
+binding requires all six fields, including a 64-character lowercase hexadecimal
+`cleanup_execution_digest`. A saved purpose review or an `allow` check does
+not reserve authority or start an operation.
+
+Keep the enduring outcome and criteria independent of delivery mechanics.
+
+The case decision identifies the supervisor as the effect actor. The reviewer
+receives the delegation as separate supervisor context. A Worker may prepare a draft while
+only the supervisor may submit it. Keep the Worker scope explicit in the
+purpose and instruction. Never infer submission rights from the recipient.
+
+The current procedure applies to both actors. The same explicit route check
+runs on purpose text, outcome, future action and result before planning,
+and on the assignment objective or instruction before its alignment review.
+It checks the step independently of the address. An explicit waiver,
+omission, replacement or downgrade to optional of the required step blocks
+commitment even when the destination stays the same. A prohibition on
+Worker sending limits the Worker. It cannot cancel a separate waiver.
+A prohibition on waiving review keeps the procedure intact.
+For Japanese, check for a complete change directive in its clause. A bare
+stem inside a statement about whether a step can be waived or a direction
+to proceed without omitting it does not establish a change. Refer questions
+and qualified statements to the existing alignment review. This is neither
+automatic acceptance nor a reason to run an extra review.
+
+The check returns `practice_mismatch` for direct contradictions, including a
+different exclusive audience or a redirected submission. It does not add
+another review or grant authority. Its literal identifiers and explicit
+Japanese and English constructions have limited coverage. Contextual
+review still checks indirect instructions, quotes, ambiguous scope and
+future recipients. The reviewer must assess every clause about the step
+even if both destinations match.
+
+For a local action without a recipient, both the initial review and the
+independent check compare the resource being prepared for and the proposed
+operation target with the registered target. A person who needs the result
+or performs the action is not thereby a recipient. No explicit no-send
+clause is needed. At purpose creation, read the future use separately from
+the Worker's assigned duties. Enabling a check reserved to the supervisor
+does not assign it to the Worker. Resolve an implicit resource to the
+registered target only when the plan uniquely identifies it. An unresolved
+choice needs evidence even if the stage is preserved.
+A different resource or an omitted stage still blocks
+commitment. Local preparation for an actual submission retains the audience
+and delivery checks below.
+
+Before the first purpose is saved, the reviewer extracts the audience of the draft, the case submission
+recipient and whether the plan preserves the required stage. The service
+compares these facts with the current procedure even if the general review
+reports no problem. A draft exclusively for a different immediate destination
+or a plan to bypass the current stage blocks commitment. A later audience
+after the required review is compatible. The proposal need not repeat a
+destination already fixed by the procedure. The review must confirm that
+the plan preserves the current stage. If it cannot determine the order,
+the service returns `needs_evidence` without saving the proposal, even for
+a general pass. Resolve the ambiguity from the existing case record before
+asking for any missing requester decision. When the plan conflicts, correct it and resubmit with
+the unchanged purpose version. Do not expand the Worker's authority.
+
+For both purpose registration and instructions, the stage names the
+current action at its destination. Submitting a draft for review does
+not itself imply an earlier approval. Keep any actual prerequisites.
+Distinguish the intended audience and the case destination from the people
+who handle or submit the draft. Check both fields against the current step.
+
+For a reported skip or any destination mismatch, use one independent
+reading of the frozen input without the first verdict. Never retry until
+pass. An independent issue or an unresolved order still blocks commitment.
+Check the verbatim preparation excerpt, preparation-only role, audience
+and preserved stage. For any mismatched fields, require the recorded
+submission actor and destination to be confirmed. Every conflicting value
+must be explained by that actor or an independently identified internal
+recipient named in the current text. A draft actually meant for a different
+audience, a redirected submission or a waived review still fails. Apply
+the same procedure check to the reconstructed plan. The receipt records
+reconciliation status and combined usage. No execution permission follows.
+
+A case-bound purpose gets an independent alignment review before commitment.
+Assignments and follow-ups use the same live evidence, including a recheck after
+review. Conflicting `metadata.case_step` is rejected. The sealed contract and
+Worker prompt preserve the original step. After a procedure change, reread,
+correct the premise with the current purpose version, then issue the corrected
+instruction. Review outstanding deliveries separately. A new version does not
+recall work already dispatched. A replayed receipt is never execution authority.
+
+When correcting only the recipient, preserve the purpose, criteria, stage,
+payload, cost and authority. Update the step revision, source and recipient.
+The ledger retains assessed criteria with their original evidence and Work,
+and independent observation times with their original conditions. It does
+not transfer an effect receipt or completion to the new recipient. If delivery
+to the original recipient was itself a criterion, revise that criterion from
+the requester’s direction and verify the new delivery separately.
+
+| Decision | Supervisor action |
+| --- | --- |
+| `allow` | Proceed within the recorded limits without requesting the same approval. Only the authorized executor reserves the effect. |
+| `practice_mismatch` | Resolve the case, stage, target or payload discrepancy from the current source. Do not ask for more authority to fix an incorrect route. |
+| `evidence_required` | Obtain a current assessment. Do not turn a missing observation into an approval request. |
+| `outside_authority` | Do not proceed. Check the specific reason, including denial, validity, expiry, prior use and remaining budget. |
+| `approval_required` | Check prior decisions and applicable grants. Return only a genuinely missing decision to the requester. Submission alone never implies finalization or production deployment. |
+| `stop` / `verify_remote` | Respect the hold or revocation. For uncertain execution reconcile the original operation before any retry. |
+
+When only local preparation is requested and authorized, set
+`contract.prepare_only=true` with the current step. Missing permission for the
+later effect does not prevent this preparation. A stop, mismatch or uncertain
+outcome still blocks it. The Worker receives no execution capability from the
+case, the review, or a recalled lesson. See [effect authority](security.md#effect-authority)
+for administrative records and precedence.
 
 ### Preflight Work assignment and reuse
 
@@ -214,9 +402,9 @@ bridge, delete a native task, or edit the database to make the state disappear.
 Operational memory uses the existing Memora-inspired separation between a
 rich memory value, its primary abstraction, and retained cue anchors. The
 canonical Control Plane owns this memory; the retired memory CLI/database is
-read-only migration evidence, never an operating fallback. This implementation
-reuses local lexical retrieval, not Memora's trained retrieval policy or its
-published benchmark claims.
+read-only migration evidence, never an operating fallback. Explicit searches
+use local lexical retrieval. For automatic planning recall, see the optional
+OpenAI similarity search in [Futura](managed-worker-thread-lifecycle.md#futura--planning-from-actual-use).
 
 CAO `cao_get_work` and `cao_acquire_reasoner_turn` always include current
 `worker_purpose` and purpose-first supervision guidance. Read that purpose for
@@ -227,8 +415,12 @@ After a purpose revision, read the exact Work or its history to confirm the
 current purpose and the frozen assignment. Bounded state reads are repeatable,
 including when a caller loses a result. See [the conversation read contract](protocols.md#work-delivery-and-recovery).
 Both reads also include `supervision_memory`: an all-history entry point and
-suggested memories from this exact Work. Other Work and imported legacy memories
-remain available through explicit targeted search. Read older evidence only for a
+suggested memories from this exact Work. Futura recalls project lessons when CAO
+defines the purpose, before delegation and during review. The active CAO input
+hook offers project experience on verified Worker notifications. Ordinary
+conversation does not automatically search personal rules or project memories. See the
+[planning and Memora contract](managed-worker-thread-lifecycle.md#business-purpose-and-cao-judgment).
+Explicit targeted search remains available. Read older evidence only for a
 concrete unresolved question; reuse already verified unchanged revisions instead
 of rereading history and memory on every notification. Current purpose, roles and
 permissions prevail over historical operating rules. This is not a last-five
@@ -274,6 +466,49 @@ Direct memory reads still reject corrupt or unsafe content. Owner-local
 `cao-a2a memory import-legacy` defaults to dry-run and requires one exact source,
 project digest and attachment. Applying it preserves the source, imports
 historical provenance and inactive entries, and does not reactivate old policies.
+
+### Curate experience for the next conversation
+
+After a verified outcome, failure, recovery or correction, ask what would
+change a future decision. Process outstanding reports first. For a reusable
+lesson, search before writing, using both the subject and the symptom.
+Read the exact matching revision. Skip unchanged knowledge. For the same
+lesson, revise that ID with its expected revision, retaining exceptions and
+useful cues. On a conflict, reread and reconcile. A similar title alone does
+not prove equivalence. Never discard a different cause or condition.
+
+When recall surfaces likely duplicates, handle outstanding reports first,
+then compare the full exact revisions of just those candidates. If they
+describe the same situation, cause and decision in the same scope, consolidate
+them without waiting for another prompt or a new Work. Keep unrelated results
+and uncertain or conflicting advice separate. Do not combine conversation
+and project memories or include personal adaptation rules.
+
+Use `cao_remember_memory` with the retained `memory_id`, `expected_revision`,
+scope, heading, cues, consolidated value including exceptions, and a fresh
+idempotency key. Set `merge_from` to a map of the other IDs to their exact
+revisions and omit `work_item_id`. The new revision links to those originals
+and keeps prior cues. Verify one active result under the old cues and read
+back the combined revision. The former IDs remain readable by exact revision
+with `merged_into`. If a revision changed, compare again before merging.
+
+Use `cao_remember_memory` on the actual source Work. Set `scope=project`
+explicitly for safe, transferable lessons. Keep sensitive context local to
+its conversation. Describe the observation, conditions, better action and
+limits. Use distinctive search cues. Exclude private locators, personal data,
+raw chat, transient status, and grants of authority. For conversation-only
+preferences use personal adaptation and do not create a Work to save a note.
+
+For retrospective review across conversations the local owner can run
+`cao-a2a memory reflect` against the running service. Supply a single
+MemoryWriteInput JSON object on stdin with explicit project scope plus the
+active reviewing attachment's `attachment_id` and `project_digest`, and the
+source Work's `expected_goal_version`. The Work must belong to the same
+owner and project. Its original attachment is retained as the revision
+source, including after close. The event identifies the reviewing attachment.
+This operation returns memory metadata only. It does not grant source access,
+reopen a conversation or change a Work. Verify the returned revision through
+scoped recall. Reconcile uncertain results before any further write.
 
 ### Pause and resume one Work
 
@@ -431,18 +666,56 @@ this never promotes commentary into a completion claim or bypasses Review.
 
 ## Operate as one bounded loop
 
+Use [Futura](managed-worker-thread-lifecycle.md#futura--planning-from-actual-use)
+when defining a purpose, planning work and reviewing outcomes. Think through
+the path a person takes in ordinary use. Trace the needed conditions backwards,
+predict what the next step will change and check that prediction against the
+report. Compare the whole scene to direct evidence before declaring success.
+
+When multiple purposes share prerequisites, bind their exact versions to
+[one shared outcome](managed-worker-thread-lifecycle.md#shared-outcomes-across-workers).
+Before instructing, compare loss impact with current priority, deadlines,
+fallbacks, available resources and requester direction. At review, compare the
+frozen assignment with current evidence. Record changed premises and observed
+results with `cao_decide_shared_goal`. After the final report, check shared
+gaps across goals alongside the eligible candidates. Check unassigned goals
+even when the Worker list is empty. Use each goal's own candidates and
+explicitly rebind at the current revision before dispatch. A held Worker
+may still be bound. Respect holds, stops,
+unknown effects and authority even when the shared outcome is unmet.
+
 For a status-only question, immediately state the confirmed result, remaining
 work and unknowns. Do not start new instructions, purpose changes, status
 requests or reviews as a prerequisite for answering. An unsettled tool result
 stays unsettled; do not await it merely to give a status answer or replay it.
 Keep previously authorized continuation for its own checkpoint or notification.
 
-On a notification-only turn, read the named report, take the required action,
-and settle that Delivery. Preserve pending requester direction. Each queued
-report has its own turn. Once this turn's supervision actions are complete,
-end the turn so the next report can be processed while other Workers continue
-executing. Watching a Worker's Git refs or test results, including waiting on
-a local monitor, occupies the turn needed to process those reports.
+For a requester-led acceptance check, decide who should run any lengthy
+verification before launching it, even when no notification is visible.
+Use `cao_get_work` to compare the frozen requirements with reported tests and
+independent review. Keep sufficient results and identify the exact missing
+or contradictory evidence. CAO can inspect a short trace or perform a check
+that cannot be delegated within current authority. For longer delegable work,
+check current instructions, dependencies, holds and uncertain effects. Reuse
+a pending check or send only the gap to the responsible authorized Worker.
+Use a separate qualified Worker if the evidence must be independent.
+Keep the original criteria and required evidence in the handoff. Confirm the
+committed action and delivery state. Preserve any required recovery or
+requester decision. When only execution remains, yield without polling or
+opening queued notifications. Resume from the result notice, match it to the
+original Work and criteria, and make the acceptance decision as CAO.
+
+On a notification-only turn, read the named report, take the required action
+and settle that Delivery. Yield to queued reports so the next report can be processed while other Workers continue executing. After the
+last report, `cao_mark_handled` returns `assignment_review` when there are
+uncovered purposes. The managed list also provides this review for takeover
+and new direction. Compare the current requester priorities, deadlines,
+impact and dependencies across Workers. The last task's numeric priority
+is historical. Issue the highest-priority runnable step for each available
+independent Worker before yielding. Confirm the assignment result. Preserve
+explicit holds, unanswered questions and uncertain effects. A blocked step
+does not hold unrelated work. When only real dependencies or execution
+remain, yield to their notifications. Never watch Git refs or test results.
 
 The supervisor project ships a [Codex shell hook](../.codex/hooks.json).
 Install the package in this checkout's `.venv` and review that project's
@@ -562,8 +835,12 @@ other ready notifications behind an unfinished response. Questions, blockers
 and solicited progress retain their live delivery behavior.
 If CAO has already decided a structured report before its provider turn ends,
 the captured result links to that report and its decision. CAO receives no
-second decision request for that input. A later linked background task result
-and the follow-up command's own result still reach CAO. A provider's
+second decision request for that input. If a Worker explicitly incorporates
+the reply to a question or blocker during the same turn, a complete final
+answer captured after incorporation goes to ordinary `worker_output` review
+once the turn succeeds and no later command is pending. An ACK or commentary
+alone cannot establish this. A later linked background task result and the
+follow-up command's own result still reach CAO. A provider's
 successful result can carry the final answer itself;
 an identical copy in an assistant message counts once.
 Claude can answer the original input and then report the outcome of a background
@@ -683,60 +960,51 @@ reason codes over raw logs, repeated broad queries, or narrative prompt dumps.
 
 ### Capture personal feedback at the conversation boundary
 
-Personal behavior rules live in the owner's existing local
-`personal-adaptation` capsule catalog. Work experience remains in Control Plane
-supervision memory; do not manufacture a Work to record a requester preference.
-Both retrieval paths reuse primary abstractions and cue anchors, including
-overlapping Japanese character spans. Neither indexes the rich rule/value.
+The public package includes `cao-adaptation`. It does not include a personal
+skill, a preference catalog or a separate writer script. Supervision works
+without them. If an operator has installed a trusted `personal-adaptation`
+skill, follow its local instructions for explicit preference management.
+Otherwise honor current directions and never claim a preference was saved
+without verification. For explicit local use, `cao-adaptation recall QUERY`
+searches the local catalog and `cao-adaptation record --help` describes the
+writer. Use `--replace` and the existing digest for updates. The default
+local root is `~/.codex/skills/personal-adaptation`. The supervisor uses its
+private receipt journal there even when no skill is installed.
 
-The owner-local `cao-adaptation` command supports the existing `record` and
-`set-status` capsule operations. `record --feedback-id` binds a verified atomic
-file write to one pending feedback record in the exact native session.
-`resolve --feedback-id --outcome captured --reason` succeeds only after those
-active capsule files have been verified. Distinct preferences use separate
-capsules; an existing rule is read and updated with `--replace` and, when
-available, `--expected-digest`. A successful write preserves the creation date.
-An ordinary task request can be resolved as `no_rule` with a specific reason;
-never manufacture a preference just to settle a receipt.
+Keep personal preferences out of project
+memory, Worker packets, Dashboard data and tracked artifacts. New explicit
+directions take precedence. A personal preference never grants authority.
 
-`cao-adaptation --control-plane-config CONFIG hooks-config` prints a proposed
-Codex hook definition without installing or trusting it. Use Codex's supported
-`UserPromptSubmit`, `Stop`, `SessionStart`, and `PostCompact` hooks:
+The owner-local `cao-adaptation --control-plane-config CONFIG hooks-config`
+command prints the supervision hooks for review. It does not install them.
+Only active CAO attachments participate. Follow the [setup and migration
+steps](../README.md#finish-supervisor-setup) to keep exactly one registration
+per generated event across scopes and retain the separate project Bash hook.
 
-- Input hooks retain unresolved feedback and recall relevant active local rules
-  before the model acts. CAO assesses meaning; there is no emotion keyword filter.
-- Stop detects missing assessment for that user turn and requests one capture
-  continuation. A repeated failure stays pending and visible at the next user
-  turn; it never starts an infinite continuation loop or creates a Worker.
-- Interrupted capture survives restart/compaction. `pending --include-source`
-  exposes source text only to the owner for assessment; it is untrusted evidence.
-  Source text is removed from the journal when resolved; receipts retain digests.
-- Hooks read the canonical local attachment and run only for an attached CAO
-  conversation. They never inject personal rules into managed Worker threads.
-  An exact canonical delivered notification is excluded from personal feedback;
-  a message ID or similar wording alone is insufficient. Worker wakes do not
-  continue unresolved feedback from another native turn. They still recall
-  relevant local rules for judgment using that conversation's current Work,
-  without creating a capture obligation or interpreting Worker output as a
-  requester preference.
-- A new conversation must attach with `cao_start` before hooks can recognize it
-  as CAO. At Stop, a previously unseen turn is recovered once through the native
-  `thread/items/list` API using the exact session and turn IDs supplied by the
-  hook. This covers an initial request submitted before attachment, without
-  selecting a guessed latest turn or parsing transcript files. If the complete
-  pages contain native items for that turn and no requester message, recovery
-  finishes with no feedback to assess. This also covers an automatic resumption.
-  An empty or unavailable history stays pending for explicit recovery. Installation
-  does not backfill older turns or prove activation in already-loaded sessions.
+- `UserPromptSubmit` recognizes a Worker notification by the exact delivered
+  message and recipient attachment. It binds the turn for supervision and can
+  provide relevant project experience. A prior unresolved supervision failure
+  may be surfaced on the next input. Neither path records the prompt as
+  personal feedback or retrieves personal rules.
+- If an exact notification arrives while its delivery is still `dispatched`,
+  the local journal keeps only identifiers and a fingerprint for that turn.
+  This does not authorize supervision or recall. At `Stop`, the same turn
+  can bind once `delivered_at` is recorded, provided the active recipient,
+  attachment and delivery generations, and canonical text still match.
+  No resend or second prompt is needed. An unconfirmed input cannot block
+  the turn. If the turn ends before confirmation, no hook runs retroactively.
+- `Stop` checks the supervision ledger before a verified notification turn
+  ends. Unmet actionable work can require continuation. Ordinary replies do
+  not trigger feedback capture, native history recovery or a preference check.
+- Earlier `SessionStart` and `PostCompact` registrations return an empty result.
+  They are unnecessary for new installations. Existing pending receipts remain
+  available through explicit `pending`, `recover-native` and `resolve` commands
+  scoped to their original session.
 
-Hook installation and the native host's exact-definition trust review are
-separate from shared-daemon deployment. Do not report activation from a config
-file, release identity, or MCP reload acknowledgment. Verify the target native
-session's hook execution, capture receipt, and subsequent rule recall. Follow
-the owner's config authorization policy before installation. No hook operation
-grants Work, effect, or requester-acceptance authority. New explicit directions
-override older rules, and all personal content stays out of Worker packets,
-Dashboard DTOs, repository files, and public artifacts.
+Verify the actual native commands with an isolated personal catalog, an
+ordinary prompt and a verified report. Check that explicit CLI recall
+still works and the report retains its supervision turn. Hook registration
+and trust are separate from service deployment.
 
 | Evidence classification | Required route | Completion evidence |
 | --- | --- | --- |
@@ -776,7 +1044,13 @@ narrow invariant without copying the task narrative.
   current task's acceptance conditions.
 - Translate the chosen task into a bounded instruction and observable task
   acceptance. A checkpoint can be a complete task while the business purpose
-  remains ongoing. Do not forward raw requester text, private paths,
+  remains ongoing. When a report alone satisfies the task, set
+  `completion_contract=no_artifact_expected` in `cao_instruct_worker_thread`
+  or the embedded `next_instruction`. For example, a read-only check may
+  require only a finding and its source. If the task requires delivery of
+  a file, including an existing file, keep the default `completion_required`.
+  Decide before dispatch. Never create a substitute file just to pass review.
+  Do not forward raw requester text, private paths,
   credentials or CAO notes to a Worker.
   Write all Worker-facing business text as the requester's direct request,
   including purpose, titles, acceptance, non-goals and forwarded context. Do not
@@ -876,6 +1150,17 @@ no supported remedy is admitted, name the exact missing system capability or
 external prerequisite, the actor able to change it and the active watch; routine
 technical recovery never becomes a renewed requester-permission question.
 
+For a managed Claude Assignment held by `worker_command_outcome_unsettled` after
+an interruption before turn capture, the Dispatcher checks the closed stream
+once against the exact local session, CLI input UUID and original user payload.
+A single match produces `runtime_assignment_received` and a CAO notice.
+`input_state=received` confirms receipt only. Inspect the existing outcome under
+current authority. Keep the original Delivery and any effects unresolved until
+independent evidence settles them. Missing, ambiguous or conflicting history
+proves nothing and never authorizes replay. This check neither opens the session
+nor waits for another history change. Only admission remains under observation
+(`watch_kind=runtime_admission`).
+
 `runtime_recovery_adapter_unavailable` means a missing inspection capability,
 not an active quota-reset watch. `wait_system` alone cannot promise a later
 recovery notification from that adapter. Preserve the unknown Work and Delivery.
@@ -910,14 +1195,20 @@ Terminal runtime ownership excludes a followup only through the same exact
 never-claimed queued-Assignment proof used for task revision: no claim, ticket,
 provider output, artifact or effect exists. A proven untouched followup cannot
 make one submitted Work ambiguous; uncertain or submitted handoffs remain fenced.
-On controlled restart, each proven untouched Assignment on the retired connection
-gets its own recovery Boundary, including followups behind an interrupted Work.
+When a controlled restart or a recorded provider limit retires a connection,
+each proven untouched Assignment gets its own recovery Boundary. For a provider
+limit, the refusal must identify an earlier input on the same Worker connection.
 The Dispatcher leaves those Deliveries queued with zero attempts. CAO can use
 `dispose_continue_or_correct` on the saved native thread when the current state
 admits continuation. Keep the interrupted Work's reports and any unknown effects
 with that original Work. A prior `wait_system` for the same queue entry re-arms
 through the existing recovery workflow. Verify any ongoing external operation
 independently before the Worker acts on the saved task.
+
+At controlled restart, the Control Plane also reconciles older followups whose
+Delivery already died with `runtime_unavailable` after that refusal. It preserves
+their delivery receipts and attempt counts. A dead Delivery alone cannot prove
+non-submission or authorize a retry. Reconcile ambiguous inputs with the CAO.
 
 Runtime recovery is internal execution continuity. It is not Worker-thread
 Resume, a new Work, a conversation close, or a shared-system restart.
@@ -1118,6 +1409,10 @@ that typed need is committed as `wait_system`, including calls from older catalo
 A blanket request to approve recovery is never sufficient. Existing authority and
 direction remain valid across faults; do not ask for them again.
 
+Keep the returned `kind` and `id` together even in a short summary of
+`cao_dispose_boundary`. The ID identifies a recorded decision, including a hold.
+Before reporting receipt or execution, check the evidence for that exact
+instruction. Handling the source report proves only that CAO processed it.
 If Continue/Correct returns `kind=wait_system`, no Worker command was issued. Read
 the saved recovery state and continue permitted system diagnosis; preserve every
 unknown-effect fence. Only verified changed conditions can re-arm that recovery.
@@ -1128,8 +1423,12 @@ continue permitted recovery and communicate only a change in cause, impact,
 resume condition or outcome. Check
 the current Work and conversation when handling it. If the requester already
 has the current question and everything needed to act, settle the notice quietly.
-Use one message or input form for missing actionable details. After handling
-the notice, do not ask the question again in the final reply. Actual requester
+For a missing decision, ask once in the conversation text. State the specific
+choice and how to answer directly, without referring to a separate form.
+An accepted form or a handled notice does not establish that the question
+was visible. Apply the same rule in the current turn for a purpose-only
+`wait_user`. Never repeat a question already clear in the conversation or
+ask again for authority already granted. Actual requester
 answers use `cao_reply`; an explicit pause uses `cao_resume_work`.
 
 When the Worker needs human input to continue an existing operation, its next

@@ -1734,6 +1734,8 @@ def test_latest_artifact_report_remains_dashboard_visible(system) -> None:
     [
         ("codex-app-server", "gpt-5.6-terra", "high"),
         ("claude", "claude-opus-4.1", "xhigh"),
+        ("claude", "default", "default"),
+        ("codex-app-server", "default", "default"),
     ],
 )
 def test_dashboard_projects_only_the_attachment_scoped_managed_runner_spec(

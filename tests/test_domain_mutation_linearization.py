@@ -868,6 +868,7 @@ def test_finish_one_public_call_archives_working_thread_and_preserves_unknown_ev
     instructed = service.instruct_worker_thread(
         actor_two,
         InstructWorkerThreadInput(
+            prediction="The assigned result will be reproducible under the stated conditions.",
             expected_purpose_version=1,
             worker_thread_id=ids["thread_id"],
             expected_generation=3,
@@ -1206,6 +1207,7 @@ def test_instruct_accepts_distinct_work_after_completed_waiting_user_history(
     instructed = service.instruct_worker_thread(
         actor,
         InstructWorkerThreadInput(
+            prediction="The assigned result will be reproducible under the stated conditions.",
             expected_purpose_version=1,
             worker_thread_id=ids["thread_id"],
             expected_generation=1,
@@ -1322,6 +1324,7 @@ def test_instruct_accepts_distinct_work_after_coordination_owned_attempt(
     instructed = service.instruct_worker_thread(
         actor,
         InstructWorkerThreadInput(
+            prediction="The assigned result will be reproducible under the stated conditions.",
             expected_purpose_version=1,
             worker_thread_id=ids["thread_id"],
             expected_generation=1,
@@ -1389,6 +1392,7 @@ def test_instruct_accepts_distinct_work_during_execution_owned_attempt(
         actor,
         "cao_instruct_worker_thread",
         InstructWorkerThreadInput(
+            prediction="The assigned result will be reproducible under the stated conditions.",
             expected_purpose_version=1,
             worker_thread_id=ids["thread_id"],
             expected_generation=1,
@@ -1504,6 +1508,7 @@ def test_instruct_preserves_unknown_evidence_while_accepting_distinct_work(
         actor,
         "cao_instruct_worker_thread",
         InstructWorkerThreadInput(
+            prediction="The assigned result will be reproducible under the stated conditions.",
             expected_purpose_version=1,
             worker_thread_id=ids["thread_id"],
             expected_generation=1,
@@ -1616,6 +1621,7 @@ def test_finish_is_the_only_public_close_step_for_active_and_waiting_user_worker
     waiting_user = seed_pre_checkpoint_review(
         service, actor,
         ReviewInput(
+            prediction_check={"verdict": "matched", "outcome": "direct_success", "observed": "The reported test reproduced the expected result."},
             attempt_id=waiting_attempt["id"],
             verdict=ReviewVerdict.OK,
             expected_purpose_version=1,

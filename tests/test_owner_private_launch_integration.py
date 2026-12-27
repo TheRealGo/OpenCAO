@@ -788,3 +788,28 @@ def test_close_inventory_adoption_failure_blocks_before_launch_gate_is_returned(
             },
             launch_generation=4,
         )
+
+
+def test_missing_registered_directory_reports_prelaunch_cause_in_same_cycle(system, tmp_path):
+    from test_managed_worker_command_admission import _attached, _instruct, _new_thread
+
+    service = system["service"]
+    actor = _attached(service, suffix="directory")
+    thread = _new_thread(service, actor, tmp_path, suffix="directory")
+    work_id = _instruct(service, actor, thread, suffix="directory")["task"]["work_item_id"]
+    directory = tmp_path / "managed-command-worker-directory"
+    directory.rename(tmp_path / "moved")
+    dispatcher = Dispatcher(service, system["settings"])
+    assert asyncio.run(dispatcher.run_once()) == 1
+    work = service.get_work(work_id, actor)
+    delivery = work["current_attempt"]["assignment_delivery"]
+    assert delivery["state"] == "dead"
+    assert delivery["failure_code"] == "owner_private_policy_workspace_unavailable"
+    assert delivery["mcp_authority_boundary"] == "not_crossed"
+    assert not delivery["launch_ticket_consumed"]
+    assert not delivery["safe_to_redeliver"]
+    assert work["state"] == "waiting_supervisor"
+    assert len(work["open_boundaries"]) == 1
+    assert "Directory" in work["open_boundaries"][0]["summary"]
+    assert str(directory) not in json.dumps(work)
+    assert not service.db.fetchone("SELECT id FROM runtime_enrollment_tickets WHERE state = 'pending'")

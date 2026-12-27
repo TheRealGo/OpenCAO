@@ -526,6 +526,9 @@ class A2AServer:
                 managed_worker_thread_id=metadata.get("managedWorkerThreadId"),
                 managed_worker_thread_generation=metadata.get("managedWorkerThreadGeneration"),
                 expected_purpose_version=metadata.get("expectedPurposeVersion"),
+                prediction=metadata.get("prediction"),
+                purpose_contribution=metadata.get("purposeContribution"),
+                initial_future=metadata.get("initialFuture"),
                 requester_id=(
                     str(metadata.get("requesterId")) if metadata.get("requesterId") else None
                 ),

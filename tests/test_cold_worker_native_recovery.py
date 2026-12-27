@@ -36,6 +36,7 @@ def _failed_cold_thread(system, tmp_path):
     worker = _new_thread(service, actor, tmp_path, suffix="cold-recovery")
     route = _thread_route(service, worker)
     instructed = service.instruct_worker_thread(actor, InstructWorkerThreadInput(
+        prediction="The assigned result will be reproducible under the stated conditions.",
         worker_thread_id=worker, expected_purpose_version=1,
         instruction="Complete the finite local verification checkpoint.", idempotency_key="cold-first-input"))
     work = service.get_work(instructed["task"]["work_item_id"])
@@ -108,6 +109,7 @@ def test_distinct_work_replaces_only_a_proven_unused_handle_and_preserves_old_ev
     prior_delivery = dict(service.db.fetchone("SELECT d.* FROM message_deliveries d JOIN messages m ON m.id=d.message_id "
         "WHERE m.attempt_id=? AND m.kind='assignment'", (work["current_attempt"]["id"],)))
     successor = service.instruct_worker_thread(actor, InstructWorkerThreadInput(
+        prediction="The assigned result will be reproducible under the stated conditions.",
         worker_thread_id=worker, expected_purpose_version=1,
         instruction="Complete the distinct next finite checkpoint within the same purpose.", idempotency_key="cold-next-input"))
     next_route = _thread_route(service, worker)

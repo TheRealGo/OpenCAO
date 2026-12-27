@@ -55,6 +55,8 @@ class NativeChangeFeed:
         return self.connection_revision, self.thread_revisions.get(thread_id, 0)
 
     async def _request(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+        if self._rpc is None:
+            raise ConnectionError("native_change_subscription_unavailable")
         identity = self._next_id
         self._next_id += 1
         future: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
@@ -145,6 +147,44 @@ class NativeChangeFeed:
                     self.service._event(connection, "cao.native_capability_observed", "cao_attachment", attachment["id"], "", {"digest": digest})
         self._renew(thread)
 
+    async def _latest_turn(self, thread: str) -> dict[str, Any] | None:
+        result = await self._request("thread/turns/list", {
+            "threadId": thread, "itemsView": "summary", "limit": 1, "sortDirection": "desc",
+        })
+        turns = result.get("data") if isinstance(result, dict) else None
+        return turns[0] if isinstance(turns, list) and turns and isinstance(turns[0], dict) else None
+
+    async def predecessor_review(self, predecessor: str) -> list[str]:
+        """Flag a changed native head after full handoff, without transferring chat content."""
+        try:
+            row = self.service.db.fetchone(
+                "SELECT a.native_thread_id,unixepoch(e.created_at) FROM cao_session_attachments a "
+                "JOIN events e ON e.aggregate_id=a.id AND e.aggregate_type='cao_session_attachment' "
+                "WHERE a.id=? AND a.state='revoked' AND e.event_type='cao.conversation_closed'",
+                (predecessor,),
+            )
+            if not row or not row[0] or row[1] is None:
+                return ["unverified"]
+            async with asyncio.timeout(3):
+                turn = await self._latest_turn(row[0])
+        except asyncio.CancelledError:
+            # Disconnect cancels outstanding feed requests. Respect caller cancellation.
+            task = asyncio.current_task()
+            if task and task.cancelling():
+                raise
+            return ["unverified"]
+        except (OSError, RuntimeError, ValueError, sqlite3.Error):
+            return ["unverified"]
+        if not turn or not turn.get("id") or type(turn.get("startedAt")) is not int:
+            return ["unverified"]
+        # Both clocks have second precision. A tie cannot establish ordering.
+        if turn["startedAt"] >= row[1]:
+            return ["turn_since_close"]
+        if (turn.get("status") != "completed" or type(turn.get("completedAt")) is not int
+                or turn["completedAt"] < row[1]):
+            return ["unverified"]
+        return []
+
     async def _synchronize(self) -> None:
         rows = self.service.db.fetchall(
             "SELECT native_thread_id AS thread_id FROM cao_session_attachments WHERE state='active' "
@@ -186,17 +226,13 @@ class NativeChangeFeed:
             # This read has an actual foreign-writer storage event, not a
             # clock tick. Coalesced events share one bounded head transfer.
             try:
-                result = await self._request("thread/turns/list", {
-                    "threadId": thread, "itemsView": "summary", "limit": 1, "sortDirection": "desc",
-                })
+                turn = await self._latest_turn(thread)
             except ValueError:
                 # Exact-thread absence degrades this observation, not another
                 # conversation's change stream or ordinary lifecycle control.
                 continue
-            turns = result.get("data", [])
-            if not isinstance(turns, list) or not turns or not isinstance(turns[0], dict):
+            if turn is None:
                 continue
-            turn = turns[0]
             head = tuple(turn.get(key) for key in ("id", "status", "startedAt", "completedAt"))
             previous = self._foreign_heads.get(thread)
             self._foreign_heads[thread] = head

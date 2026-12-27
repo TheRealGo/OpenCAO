@@ -101,6 +101,7 @@ def setup_local(
         arguments = ["-m", "cao_control_plane.cli", "--config", str(config), "mcp-stdio"]
         _write_new_private_file(
             staging / "codex-mcp.toml",
+            "[features]\nmcp_connection_sharing = false\n\n"
             "[mcp_servers.cao_control_plane]\n"
             f"command = {json.dumps(python)}\n"
             f"args = {json.dumps(arguments)}\n"

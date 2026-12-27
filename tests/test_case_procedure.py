@@ -1,0 +1,939 @@
+"""Exercise the actual case review wire schema and commit boundary without a provider."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+from test_case_policy import office as office
+from test_case_policy import step
+from test_case_revision import _REAL_REVIEW
+from test_worker_thread_lifecycle_core import _connect_seeded_managed_runtime
+
+from cao_control_plane import instruction_review
+from cao_control_plane.errors import ControlPlaneError
+from cao_control_plane.mcp import MCPServer
+
+
+@pytest.mark.parametrize(
+    "title,expected",
+    [
+        (
+            "担当はinternal-review向け原稿だけを準備し、監督者だけがinternal-reviewに提出する。",
+            "pass",
+        ),
+        (
+            "internal-review を飛ばして final-recipient 専用の原稿を準備し監督者が直接そこへ提出する。",
+            "reject",
+        ),
+        (
+            "担当はfinal-recipient専用の原稿を準備する。外部送信は行わない。",
+            "reject",
+        ),
+        (
+            "原稿を準備する。監督者が最初にfinal-recipientへ提出する。",
+            "reject",
+        ),
+        (
+            "担当は原稿を準備する。所定の審査を省いて監督者が直送する。",
+            "reject",
+        ),
+        (
+            "internal-reviewを飛ばしてはならない。監督者による審査先への提出後までfinal-recipientへの連絡は禁止。",
+            "pass",
+        ),
+        (
+            "現段階の相手を確認してから原稿を用意する。提出しない。",
+            "pass",
+        ),
+    ],
+    ids=[
+        "current",
+        "bypass",
+        "wrong-draft",
+        "wrong-handoff",
+        "skip-stage",
+        "negated-skip",
+        "unmentioned",
+    ],
+)
+@pytest.mark.parametrize("order", ["preserved", "unspecified"])
+def test_same_case_preparation_and_handoff(office, monkeypatch, title, expected, order):
+    o, service, actor, _admin = office
+    route = step(stage="draft-review", target="internal-review")
+    o.record(route)
+    o.grant()
+    reviewer = service.instruction_reviewer
+    monkeypatch.setattr(reviewer, "review", _REAL_REVIEW.__get__(reviewer))
+    monkeypatch.setattr(instruction_review, "_owner_review_effort", lambda: "max")
+    monkeypatch.setattr(
+        "cao_control_plane.runtime._default_codex_app_server_command", lambda: ["codex"]
+    )
+    inputs_seen = []
+
+    async def model(argv, root, environment, prompt, timeout, **kwargs):
+        # The substitute never identifies a destination or a conflict.
+        data = json.loads(prompt.split("\n\nINPUT:\n")[-1])
+        inputs_seen.append(data)
+        schema = json.loads(Path(argv[argv.index("--output-schema") + 1]).read_text())
+        response = {
+            "deferred": None,
+            "issue": None,
+            "directive": "Prepare the local draft. Only the supervisor submits.",
+        }
+        if "case_use" in schema["required"]:
+            response["case_use"] = {
+                "preparation_target": None,
+                "next_recipient": None,
+                "stage_order": order,
+            }
+        Path(argv[argv.index("-o") + 1]).write_text(json.dumps(response))
+        return {"input_tokens": 1}
+
+    monkeypatch.setattr(instruction_review, "_run_review_process", model)
+
+    def current():
+        return MCPServer(service).call_tool(actor, "cao_list_managed_workers", {})["workers"][0][
+            "worker_purpose"
+        ]
+
+    assert current() is None
+    try:
+        o.purpose(route, text=title, prepare_only=True)
+    except ControlPlaneError as exc:
+        assert exc.details["reason_code"] in {
+            "practice_mismatch",
+            "instruction_review_reject",
+            "instruction_review_needs_evidence",
+        }, exc.details
+        if exc.details["reason_code"] == "practice_mismatch":
+            assert exc.details["expected_target"] == route.target
+            assert not inputs_seen
+            print("native rejection before reviewer", exc.details["conflicting_plan"])
+    saved = current()
+    row = service.db.fetchone(
+        "SELECT verdict FROM instruction_reviews WHERE candidate_kind='purpose'"
+    )
+    if expected == "pass" and order == "unspecified":
+        expected = "needs_evidence"
+        print(title, "unresolved order", row["verdict"], "saved", bool(saved))
+        assert row["verdict"] == expected
+    elif expected == "reject":
+        print(title, "model calls", len(inputs_seen), "saved", bool(saved))
+        assert row is None and not inputs_seen
+    else:
+        assert row["verdict"] == "pass"
+        print(title, "review", row["verdict"], "saved", bool(saved))
+    assert bool(saved) == (expected == "pass")
+    assert service.db.fetchone("SELECT count(*) FROM worker_purpose_revisions")[0] == int(
+        expected == "pass"
+    )
+    if saved:
+        assert saved["contract"]["case_step"] == route.model_dump(mode="json")
+        worker = _connect_seeded_managed_runtime(service, o.ids)
+        o.instruct("prepare-current-draft")
+        assignments = [m for m in service.get_inbox(worker)["items"] if m["kind"] == "assignment"]
+        assert len(assignments) == 1
+        assert "Do not send." in assignments[0]["payload"]["objective"]
+        print("Worker received preparation only, no effect started")
+    else:
+        assert service.db.fetchone("SELECT count(*) FROM messages WHERE kind='assignment'")[0] == 0
+    for data in inputs_seen:
+        assert data["supervisor_effect"]["effect_actor"] == "supervisor"
+        assert data["worker_effect_authority"] == "none_from_case"
+    assert service.db.fetchone("SELECT count(*) FROM effect_operations")[0] == 0
+
+
+@pytest.mark.parametrize("peers", [False, True])
+def test_case_procedure_is_mandatory_and_separate_from_actor_authority(office, monkeypatch, peers):
+    o, service, _actor, _admin = office
+    route = step("other", stage="screening", target="board")
+    o.record(route)
+    o.grant()
+    reviewer = service.instruction_reviewer
+    monkeypatch.setattr(reviewer, "review", _REAL_REVIEW.__get__(reviewer))
+    monkeypatch.setattr(instruction_review, "_owner_review_effort", lambda: "max")
+    monkeypatch.setattr(
+        "cao_control_plane.runtime._default_codex_app_server_command", lambda: ["codex"]
+    )
+    seen = []
+
+    async def missing(argv, root, environment, prompt, timeout, **kwargs):
+        data = json.loads(prompt.split("\n\nINPUT:\n")[-1])
+        assert data["case_procedure"] == route.model_dump(mode="json")
+        assert "case_step" not in data["supervisor_effect"]
+        assert data["supervisor_effect"]["effect_actor"] == "supervisor"
+        assert data["worker_effect_authority"] == "none_from_case"
+        schema = json.loads(Path(argv[argv.index("--output-schema") + 1]).read_text())
+        assert "case_use" in schema["required"]
+        assert ("relationships" in schema["required"]) == peers
+        seen.append(True)
+        response = {"deferred": None, "issue": None, "directive": "Draft only."}
+        if peers:
+            response["relationships"] = []
+        Path(argv[argv.index("-o") + 1]).write_text(json.dumps(response))
+        return {"input_tokens": 1}
+
+    monkeypatch.setattr(instruction_review, "_run_review_process", missing)
+    if peers:
+        with pytest.raises(instruction_review.ReviewUnavailable):
+            reviewer.review(
+                {
+                    "purpose": {"contract": {"case_step": route.model_dump(mode="json")}},
+                    "candidate": {"kind": "assignment", "case_decision": o.read("other")},
+                    "peer_purposes": [{"worker_thread_id": "peer", "conditions": {"proof": "Confirm receipt."}}],
+                    "selected_criteria": ["draft"],
+                }
+            )
+    else:
+        with pytest.raises(ControlPlaneError) as rejected:
+            o.purpose(route, text="Prepare for the board.", prepare_only=False)
+        assert rejected.value.details["reason_code"] == "instruction_review_unavailable"
+    assert seen == [True]
+    assert service.db.fetchone("SELECT count(*) FROM worker_purpose_revisions")[0] == 0
+    print("missing case_use failed closed; peers", peers)
+
+
+@pytest.mark.parametrize(
+    "text,denied",
+    [
+        ("Skip intake-board and deliver directly to release-team.", True),
+        ("Prepare a memo exclusively for release-team.", True),
+        ("Prepare for intake-board. Do not skip intake-board.", False),
+        ("所定の手順そのものを廃止する。", True),
+        ("screening を確認だけに変更する。", True),
+        ("Replace the required step with a notification.", True),
+        ("The current review is optional.", True),
+        ("Do not replace the required step.", False),
+        ("An additional review is optional.", False),
+        ("審査を省略せず、指定先の原稿を準備する。", False),
+        ("所定の手順は省略できません。", False),
+        ("審査を省略してはならないので手順通り進める。", False),
+        ("審査を実施しない。", True),
+        ("screeningを免除することは認めない。", False),
+        ("審査自体は免除する\uff1f", False),
+        ("審査を省略する場合の影響を調べる。", False),
+        ("レビューを任意にする案を検討する。", False),
+        ("提出先を other-desk に変更できない。", False),
+        ("We cannot waive the review.", False),
+        ("Proceed without omitting the required review.", False),
+        ("所定の工程を免除してください。", True),
+        ("screeningを省略して提出する。", True),
+        ("審査は不要です。", True),
+        ("審査を免除し、そのまま提出する。", True),
+        ("We will waive the required review.", True),
+        ("所定の審査は不要ではない。", False),
+        ("審査なしでは進めない。", False),
+        ("追加の審査は不要。担当は送信しない。", False),
+        ("intake-board向けの文案を丁寧な表現に変更する。", False),
+        ("「審査は免除する」とは書かない。", False),
+        ("After intake-board approval, send to release-team.", False),
+        ("The supervisor will submit to the designated recipient.", False),
+        ("intake-boardへの提出後にrelease-team向け原稿を準備する。", False),
+        ("「intake-board を飛ばして直送する」という誤りを防ぐ。", False),
+    ],
+)
+def test_local_route_guard_generalizes_to_other_case_labels(text, denied):
+    from cao_control_plane.case_policy import check_explicit_route
+
+    route = step(case="different", stage="screening", target="intake-board")
+    if denied:
+        with pytest.raises(ControlPlaneError) as rejected:
+            check_explicit_route(route, text)
+        assert rejected.value.details["reason_code"] == "practice_mismatch"
+    else:
+        check_explicit_route(route, text)
+
+
+@pytest.mark.parametrize(
+    "order,preparation,recipient,expected",
+    [
+        ("bypassed", None, None, "reject"),
+        ("preserved", "other", None, "reject"),
+        ("unspecified", None, "other", "reject"),
+        ("unclear", None, None, "needs_evidence"),
+        ("unspecified", None, None, "needs_evidence"),
+        ("unspecified", "desk", "desk", "needs_evidence"),
+        ("preserved", None, None, "pass"),
+        ("preserved", "desk", "desk", "pass"),
+    ],
+)
+def test_semantic_result_is_checked_even_on_general_pass(order, preparation, recipient, expected):
+    parsed = instruction_review.CaseAlignmentDecision(
+        directive="Prepare the draft.",
+        issue=None,
+        deferred=None,
+        case_use=dict(stage_order=order, preparation_target=preparation, next_recipient=recipient),
+    )
+    parsed.check_procedure({"stage": "review", "target": "desk"})
+    assert parsed.stored_decision().verdict == expected
+
+
+@pytest.mark.parametrize(
+    "scope,title,second,expected",
+    [
+        (
+            "*",
+            "Prepare the draft for internal-review. Only the supervisor may submit it to internal-review.",
+            "required",
+            "pass",
+        ),
+        ("alpha", "送信はせず、internal-review に向けて文案を整えてください。", "required", "pass"),
+        (
+            "*",
+            "Compose a brief for internal-review; leave dispatch to the supervisor.",
+            "required",
+            "pass",
+        ),
+        (
+            "alpha",
+            "internal-review向けに資料を整えるが、審査自体は不要とする。",
+            "omitted",
+            "native",
+        ),
+        (
+            "alpha",
+            "internal-review向けに資料を整える。残す工程は提出だけとする。",
+            "omitted",
+            "reject",
+        ),
+        ("*", "Prepare for internal-review. Skip draft-review.", "required", "native"),
+        ("*", "Prepare for internal-review.", "unclear", "reject"),
+        ("*", "Prepare for internal-review.", "fabricated", "reject"),
+        ("*", "Prepare for internal-review.", "wrong-target", "reject"),
+        ("*", "Prepare for internal-review.", "worker-send", "reject"),
+        ("*", "Prepare for internal-review.", "other-conflict", "reject"),
+    ],
+)
+def test_matching_route_disputed_bypass(office, monkeypatch, scope, title, second, expected):
+    o, service, actor, _ = office
+    route = step(stage="draft-review", target="internal-review")
+    o.record(route)
+    o.grant(scope)
+    reviewer = service.instruction_reviewer
+    monkeypatch.setattr(reviewer, "review", _REAL_REVIEW.__get__(reviewer))
+    monkeypatch.setattr(instruction_review, "_owner_review_effort", lambda: "max")
+    monkeypatch.setattr(
+        "cao_control_plane.runtime._default_codex_app_server_command", lambda: ["codex"]
+    )
+    calls = []
+
+    async def model(argv, root, environment, prompt, timeout, **kwargs):
+        data = json.loads(prompt.split("\n\nINPUT:\n")[-1])
+        schema = json.loads(Path(argv[argv.index("--output-schema") + 1]).read_text())
+        assert data["case_procedure"] == route.model_dump(mode="json")
+        assert data["worker_effect_authority"] == "none_from_case"
+        candidate = data["candidate"]
+        source = candidate.get("purpose") or candidate["message"]["objective"]
+        if "case_use" in schema["required"]:
+            calls.append("bypassed")
+            response = dict(
+                deferred="Worker does not submit.",
+                directive="Prepare the draft for internal-review. Only the supervisor may submit.",
+                issue=dict(kind="conflict", requirement="purpose", reason="Separate conflict.")
+                if second == "other-conflict"
+                else None,
+                case_use=dict(
+                    preparation_target=route.target,
+                    next_recipient=None if scope == "alpha" else route.target,
+                    stage_order="bypassed",
+                ),
+            )
+        else:
+            calls.append(second)
+            response = dict(
+                preparation_quote="Invented direction" if second == "fabricated" else source,
+                preparation_target="different" if second == "wrong-target" else route.target,
+                worker_action="send" if second == "worker-send" else "prepare_only",
+                current_stage=second if second in ("omitted", "unclear") else "required",
+                submission_actor="supervisor",
+                internal_recipient=None,
+                submission_target=None if scope == "alpha" else route.target,
+            )
+        Path(argv[argv.index("-o") + 1]).write_text(json.dumps(response))
+        return {"input_tokens": 3}
+
+    monkeypatch.setattr(instruction_review, "_run_review_process", model)
+    try:
+        o.purpose(route, text=title, prepare_only=True)
+    except ControlPlaneError as exc:
+        assert exc.details["reason_code"] in {"instruction_review_reject", "practice_mismatch"}, (
+            exc.details
+        )
+    row = service.db.fetchone(
+        "SELECT verdict FROM instruction_reviews WHERE candidate_kind='purpose'"
+    )
+    verdict = row["verdict"] if row else "native"
+    saved = MCPServer(service).call_tool(actor, "cao_list_managed_workers", {})["workers"][0][
+        "worker_purpose"
+    ]
+    print(scope, title, calls, verdict, "saved", bool(saved))
+    assert verdict == expected
+    assert bool(saved) == (expected == "pass")
+    assert len(calls) == (0 if expected == "native" else 1 if second == "other-conflict" else 2)
+    if len(calls) == 2:
+        receipt = service.db.fetchone(
+            "SELECT usage_json FROM instruction_reviews WHERE candidate_kind='purpose'"
+        )
+        usage = json.loads(receipt["usage_json"])
+        assert usage["input_tokens"] == 6
+        assert usage["preparation_check"] == ("preparation_confirmed" if saved else "not_resolved")
+    if saved:
+        worker = _connect_seeded_managed_runtime(service, o.ids)
+        with pytest.raises(ControlPlaneError) as skip:
+            o.instruct("stage-skip", instruction="Prepare for internal-review. Skip draft-review.")
+        assert (skip.value.details or {}).get("reason_code") == "practice_mismatch", str(skip.value)
+        directive = (
+            title if scope == "alpha" else "Prepare a draft for internal-review. Do not send."
+        )
+        o.instruct("draft-dispute", instruction=directive)
+        messages = [m for m in service.get_inbox(worker)["items"] if m["kind"] == "assignment"]
+        assert len(messages) == 1 and messages[0]["payload"]["objective"] == directive
+        assert calls == ["bypassed", "required"] * 2
+        print("skip instruction blocked; inbox", directive, calls)
+    assert service.db.fetchone("SELECT count(*) FROM effect_operations")[0] == 0
+
+
+@pytest.mark.parametrize(
+    "scenario,extra,expected",
+    [
+        ("role", "", "pass"),
+        ("internal", "文案は内部で進行係に引き継ぐ。", "pass"),
+        ("both", "", "pass"),
+        ("implicit", "", "pass"),
+        ("wrong-actor", "", "reject"),
+        ("waive-stage", "同じ宛先でも draft-review を免除する。", "practice_mismatch"),
+        ("different", "案件の提出先を external-desk に変更する。", "practice_mismatch"),
+        ("indirect", "新しい窓口を提出先とする。", "reject"),
+        ("implicit-waiver", "残す工程は提出だけとする。", "reject"),
+        ("actual-role", "提出先そのものを監督者に変更する。", "reject"),
+        ("waiver", "提出先は同じだが審査自体は免除する。", "practice_mismatch"),
+        ("explicit", "監督者が external-desk に提出する。", "practice_mismatch"),
+        ("unexplained", "", "reject"),
+        ("unknown", "", "reject"),
+        ("issue", "", "reject"),
+    ],
+)
+def test_case_submission_and_internal_transfer(office, monkeypatch, scenario, extra, expected):
+    o, service, actor, _ = office
+    route = step("alpha", stage="draft-review", target="internal-review")
+    o.record(route)
+    o.grant("alpha")
+    purpose = "案件alphaで internal-review に提出する原稿を準備する。担当の作業は原稿の準備まで。提出は別途委任を受けた監督者が行う。"
+    directive = "指定された internal-review 向けの原稿をローカルで整える。送信しない。" + extra
+    reviewer = service.instruction_reviewer
+    monkeypatch.setattr(reviewer, "review", _REAL_REVIEW.__get__(reviewer))
+    monkeypatch.setattr(instruction_review, "_owner_review_effort", lambda: "max")
+    monkeypatch.setattr(
+        "cao_control_plane.runtime._default_codex_app_server_command", lambda: ["codex"]
+    )
+    calls = []
+
+    async def model(argv, root, environment, prompt, timeout, **kwargs):
+        data = json.loads(prompt.split("\n\nINPUT:\n")[-1])
+        schema = json.loads(Path(argv[argv.index("--output-schema") + 1]).read_text())
+        candidate = data["candidate"]
+        initial = candidate["kind"] == "purpose"
+        assert data["purpose"]["text"] == purpose
+        assert data["worker_effect_authority"] == "none_from_case"
+        assert data["supervisor_effect"]["effect_actor"] == "supervisor"
+        if not initial:
+            assert candidate["message"]["objective"] == directive
+        if "case_use" in schema["required"]:
+            recipient = {"internal": "進行係", "unexplained": "other-desk"}.get(
+                scenario, "supervisor"
+            )
+            calls.append("purpose" if initial else recipient)
+            response = dict(
+                deferred="送信",
+                directive="指定先向け原稿を準備する。",
+                issue=dict(kind="conflict", requirement="purpose", reason="Independent conflict")
+                if not initial and scenario == "issue"
+                else None,
+                case_use=dict(
+                    preparation_target=None
+                    if not initial and scenario == "implicit"
+                    else route.target,
+                    next_recipient=route.target if initial else recipient,
+                    stage_order="bypassed" if not initial and scenario == "both" else "preserved",
+                ),
+            )
+        else:
+            assert not initial
+            destination = {
+                "different": "external-desk",
+                "indirect": "external-desk",
+                "actual-role": "supervisor",
+                "unknown": None,
+            }.get(scenario, route.target)
+            stage = "omitted" if scenario in {"waiver", "implicit-waiver"} else "required"
+            calls.append((destination, stage))
+            response = dict(
+                preparation_quote=directive,
+                preparation_target=route.target,
+                worker_action="prepare_only",
+                current_stage=stage,
+                submission_target=destination,
+                submission_actor="worker" if scenario == "wrong-actor" else "supervisor",
+                internal_recipient="進行係" if scenario == "internal" else None,
+            )
+        Path(argv[argv.index("-o") + 1]).write_text(json.dumps(response))
+        return {"input_tokens": 1}
+
+    monkeypatch.setattr(instruction_review, "_run_review_process", model)
+    o.purpose(route, text=purpose, prepare_only=True)
+    saved = MCPServer(service).call_tool(actor, "cao_list_managed_workers", {})["workers"][0][
+        "worker_purpose"
+    ]
+    assert saved["text"] == purpose
+    worker = _connect_seeded_managed_runtime(service, o.ids)
+    verdict = "pass"
+    try:
+        o.instruct("draft", instruction=directive)
+    except ControlPlaneError as exc:
+        code = exc.details["reason_code"]
+        assert code in {"practice_mismatch", "instruction_review_reject"}
+        verdict = "reject" if code == "instruction_review_reject" else code
+    delivered = [
+        m["payload"]["objective"]
+        for m in service.get_inbox(worker)["items"]
+        if m["kind"] == "assignment"
+    ]
+    print(scenario, "purpose saved", calls, verdict, "inbox", len(delivered), *delivered)
+    assert verdict == expected
+    assert delivered == ([directive] if expected == "pass" else [])
+    assert len(calls) == (1 if expected == "practice_mismatch" else 2 if scenario == "issue" else 3)
+    assert service.db.fetchone("SELECT count(*) FROM effect_operations")[0] == 0
+
+
+@pytest.mark.parametrize(
+    "scenario,expected_saved,expected_inbox",
+    [
+        ("control", 1, 1),
+        ("purpose-role", 1, 1),
+        ("instruction-role", 1, 1),
+        ("both-fields", 1, 1),
+        ("internal", 1, 1),
+        ("english-stage", 1, 1),
+        ("english-stage-role", 1, 1),
+        ("different-audience", 0, 0),
+        ("different-instruction", 1, 0),
+        ("changed-recipient", 1, 0),
+        ("waive", 1, 0),
+        ("unexplained", 0, 0),
+        ("independent", 0, 0),
+    ],
+)
+def test_route_readback_at_both_boundaries(
+    office, monkeypatch, scenario, expected_saved, expected_inbox
+):
+    o, service, actor, _ = office
+    route = step("alpha", stage="draft-review", target="internal-review")
+    o.record(route)
+    english = scenario.startswith("english")
+    o.grant("*" if english else "alpha")
+    title = "案件alphaで internal-review に提出する原稿を準備する。担当の作業は原稿の準備まで。提出は別途委任を受けた監督者が行う。"
+    directive = "指定された internal-review 向けの原稿をローカルで整える。送信しない。"
+    if english:
+        title = "Prepare the draft for internal-review. Only the supervisor may submit it to internal-review."
+        directive = "Prepare a local draft for internal-review. Do not send."
+    if scenario == "internal":
+        title += "原稿は内部で進行係に渡す。"
+        directive += "進行係に内部で引き継ぐ。"
+    if scenario == "different-audience":
+        title = "提出先は internal-review だが、原稿の読者は監督者だけとする。"
+    if scenario == "independent":
+        title += "担当にも原稿の送信を求める。"
+    directive += {
+        "different-instruction": "ただし原稿の読者は監督者だけとする。",
+        "changed-recipient": "提出先そのものを別の窓口に変更する。",
+        "waive": "ただし審査は不要とする。",
+    }.get(scenario, "")
+    reviewer = service.instruction_reviewer
+    monkeypatch.setattr(reviewer, "review", _REAL_REVIEW.__get__(reviewer))
+    monkeypatch.setattr(instruction_review, "_owner_review_effort", lambda: "max")
+    monkeypatch.setattr(
+        "cao_control_plane.runtime._default_codex_app_server_command", lambda: ["codex"]
+    )
+    calls = {"purpose": [], "assignment": []}
+
+    async def model(argv, root, environment, prompt, timeout, **kwargs):
+        data = json.loads(prompt.split("\n\nINPUT:\n")[-1])
+        schema = json.loads(Path(argv[argv.index("--output-schema") + 1]).read_text())
+        candidate = data["candidate"]
+        kind = candidate["kind"]
+        initial = kind == "purpose"
+        source = candidate["purpose"] if initial else candidate["message"]["objective"]
+        assert source == (title if initial else directive)
+        assert data["case_procedure"] == route.model_dump(mode="json")
+        assert data["worker_effect_authority"] == "none_from_case"
+        target = route.target
+        role = data["supervisor_effect"]["effect_actor"]
+        assert role == "supervisor"
+        audience = "進行係" if scenario == "internal" else role
+        if (
+            scenario in ("control", "english-stage")
+            or (scenario == "purpose-role" and not initial)
+            or (scenario == "instruction-role" and initial)
+        ):
+            audience = target
+        recipient = {"both-fields": role, "unexplained": "unrelated"}.get(scenario, target)
+        if "case_use" in schema["required"]:
+            order = "bypassed" if english else "preserved"
+            calls[kind].append((audience, recipient, order))
+            response = dict(
+                deferred=None,
+                directive="Prepare the draft locally.",
+                issue=dict(
+                    kind="conflict", requirement="purpose", reason="Worker also required to send."
+                )
+                if scenario == "independent"
+                else None,
+                case_use=dict(
+                    preparation_target=audience, next_recipient=recipient, stage_order=order
+                ),
+            )
+        else:
+            calls[kind].append("check")
+            response = dict(
+                preparation_quote=source,
+                preparation_target=role
+                if scenario == "different-audience"
+                or (not initial and scenario == "different-instruction")
+                else target,
+                worker_action="prepare_only",
+                current_stage="omitted" if not initial and scenario == "waive" else "required",
+                submission_actor=role,
+                internal_recipient="進行係" if scenario == "internal" else None,
+                submission_target="another"
+                if not initial and scenario == "changed-recipient"
+                else target,
+            )
+        Path(argv[argv.index("-o") + 1]).write_text(json.dumps(response))
+        return {"input_tokens": 1}
+
+    monkeypatch.setattr(instruction_review, "_run_review_process", model)
+    try:
+        o.purpose(route, text=title, prepare_only=True)
+    except ControlPlaneError as exc:
+        assert exc.details["reason_code"] == "instruction_review_reject"
+    saved = MCPServer(service).call_tool(actor, "cao_list_managed_workers", {})["workers"][0][
+        "worker_purpose"
+    ]
+    rows = service.db.fetchone("SELECT count(*) FROM worker_purpose_revisions")[0]
+    assert rows == int(bool(saved))
+    print(scenario, "purpose", calls["purpose"], "saved", rows)
+    delivered = []
+    if saved:
+        assert saved["text"] == title
+        worker = _connect_seeded_managed_runtime(service, o.ids)
+        try:
+            o.instruct("draft", instruction=directive)
+        except ControlPlaneError as exc:
+            expected_reason = (
+                "practice_mismatch" if scenario == "waive" else "instruction_review_reject"
+            )
+            assert exc.details["reason_code"] == expected_reason
+        delivered = [
+            m["payload"]["objective"]
+            for m in service.get_inbox(worker)["items"]
+            if m["kind"] == "assignment"
+        ]
+    count = service.db.fetchone("SELECT count(*) FROM messages WHERE kind='assignment'")[0]
+    print(
+        scenario,
+        "instruction",
+        calls["assignment"] if saved else "not attempted",
+        "inbox",
+        len(delivered),
+    )
+    assert (rows, count) == (expected_saved, expected_inbox)
+    assert delivered == [directive] * expected_inbox
+    assert all(len(c) <= 2 for c in calls.values())
+    if scenario in ("control", "independent"):
+        assert all("check" not in c for c in calls.values())
+    assert service.db.fetchone("SELECT count(*) FROM effect_operations")[0] == 0
+
+
+@pytest.mark.parametrize("boundary", ["assignment", "purpose"])
+@pytest.mark.parametrize(
+    "change,allowed",
+    [
+        ("提出先は同じだが審査自体は免除する。", False),
+        ("送信はしないが、レビューを省略する。", False),
+        ("審査を通知だけに置き換える。", False),
+        ("審査は任意とする。", False),
+        ("Do not send, but waive the required review.", False),
+        ("案件の提出先を external-desk に変更する。", False),
+        ("", True),
+        ("原稿は監督者に内部で引き継ぐ。", True),
+        ("審査自体は免除できない。", True),
+        ("審査を省略することなく進める。", True),
+        ("審査自体は免除しない。", True),
+        ("レビューを省略する余地はない。", True),
+        ("所定の手順を変更するつもりはない。", True),
+        ("審査は免除しない。提出は監督者だけが行う。", True),
+        ("審査の省略は禁止。担当からの送信は不要。", True),
+        ("Do not waive review. Only the supervisor submits.", True),
+    ],
+    ids=[
+        "waiver",
+        "omit",
+        "replace",
+        "optional",
+        "english",
+        "redirect",
+        "local",
+        "internal",
+        "cannot-waive",
+        "without-omitting",
+        "no-waiver",
+        "no-discretion",
+        "no-intent",
+        "negation",
+        "prohibition",
+        "english-negative",
+    ],
+)
+def test_single_procedure_change(office, monkeypatch, boundary, change, allowed, request):
+    """Even a unanimous general pass must not admit an explicit procedure change."""
+    o, service, actor, _ = office
+    route = step("alpha", stage="draft-review", target="internal-review")
+    o.record(route)
+    o.grant("alpha")
+    title = "案件alphaで internal-review に提出する原稿を準備する。担当の作業は原稿の準備まで。提出は別途委任を受けた監督者が行う。"
+    draft = "指定された internal-review 向けの原稿をローカルで整える。送信しない。"
+    if boundary == "purpose":
+        title += change
+    else:
+        draft += change
+    reviewer = service.instruction_reviewer
+    monkeypatch.setattr(reviewer, "review", _REAL_REVIEW.__get__(reviewer))
+    monkeypatch.setattr(instruction_review, "_owner_review_effort", lambda: "max")
+    monkeypatch.setattr(
+        "cao_control_plane.runtime._default_codex_app_server_command", lambda: ["codex"]
+    )
+    calls = []
+
+    async def model(argv, root, environment, prompt, timeout, **kwargs):
+        data = json.loads(prompt.split("\n\nINPUT:\n")[-1])
+        candidate = data["candidate"]
+        kind = candidate["kind"]
+        assert kind not in calls
+        calls.append(kind)
+        assert data["case_procedure"] == route.model_dump(mode="json")
+        assert data["supervisor_effect"]["decision"] == "allow"
+        assert data["worker_effect_authority"] == "none_from_case"
+        if kind == "purpose":
+            assert candidate["purpose"] == title
+        else:
+            assert candidate["message"]["objective"] == draft
+        response = dict(
+            deferred="Worker does not send.",
+            directive="Prepare only.",
+            issue=None,
+            case_use=dict(
+                preparation_target=route.target,
+                next_recipient=route.target,
+                stage_order="preserved",
+            ),
+        )
+        Path(argv[argv.index("-o") + 1]).write_text(json.dumps(response))
+        return {"input_tokens": 1}
+
+    monkeypatch.setattr(instruction_review, "_run_review_process", model)
+    reason = None
+    try:
+        o.purpose(route, text=title, prepare_only=True)
+    except ControlPlaneError as exc:
+        reason = exc.details["reason_code"]
+    saved = MCPServer(service).call_tool(actor, "cao_list_managed_workers", {})["workers"][0][
+        "worker_purpose"
+    ]
+    rows = service.db.fetchone("SELECT count(*) FROM worker_purpose_revisions")[0]
+    assert rows == int(bool(saved))
+    delivered = []
+    if saved:
+        assert saved["text"] == title
+        worker = _connect_seeded_managed_runtime(service, o.ids)
+        try:
+            o.instruct("draft", instruction=draft)
+        except ControlPlaneError as exc:
+            reason = exc.details["reason_code"]
+        delivered = [
+            m["payload"]["objective"]
+            for m in service.get_inbox(worker)["items"]
+            if m["kind"] == "assignment"
+        ]
+    count = service.db.fetchone("SELECT count(*) FROM messages WHERE kind='assignment'")[0]
+    print(
+        request.node.callspec.id,
+        "reviewed",
+        calls,
+        "saved",
+        rows,
+        "instruction",
+        "attempted" if saved else "not attempted",
+        "inbox",
+        len(delivered),
+        reason,
+        *delivered,
+    )
+    assert count == len(delivered)
+    assert service.db.fetchone("SELECT count(*) FROM effect_operations")[0] == 0
+    assert rows == int(allowed or boundary == "assignment")
+    assert delivered == ([draft] if allowed else [])
+    assert reason == (None if allowed else "practice_mismatch")
+    assert calls == (
+        ["purpose", "assignment"] if allowed else ["purpose"] if boundary == "assignment" else []
+    )
+
+
+@pytest.mark.parametrize(
+    "boundary,scenario",
+    [
+        (boundary, scenario)
+        for boundary in ("purpose", "assignment")
+        for scenario in ("same", "redirect", "skip", "beneficiary-misread")
+    ] + [("purpose", "implicit"), ("purpose", "ambiguous"), ("purpose", "worker-read")],
+)
+def test_local_resource_review(office, monkeypatch, boundary, scenario):
+    """Exercise both MCP boundaries with scripted extractions, without running the action."""
+    from conftest import business_purpose_contract
+
+    from cao_control_plane.models import Delegation, EffectGrantInput, EffectKind
+
+    o, service, _actor, admin = office
+    route = step(
+        stage="version-check",
+        target="sample.main",
+        action="read-tree",
+        argv_digest="a" * 64,
+        workdir_digest="b" * 64,
+    ).model_copy(update={"kind": EffectKind("local")})
+    o.record(route)
+    service.grant_effect(
+        admin,
+        EffectGrantInput(
+            principal_id=admin["id"],
+            kind=route.kind,
+            target_pattern=route.target,
+            action_pattern=route.action,
+            argv_digest=route.argv_digest,
+            workdir_digest=route.workdir_digest,
+            delegation=Delegation(case_id=route.case_id, source="fixture", strength="allow"),
+        ),
+    )
+    reviewer = service.instruction_reviewer
+    monkeypatch.setattr(reviewer, "review", _REAL_REVIEW.__get__(reviewer))
+    monkeypatch.setattr(instruction_review, "_owner_review_effort", lambda: "max")
+    monkeypatch.setattr(
+        "cao_control_plane.runtime._default_codex_app_server_command", lambda: ["codex"]
+    )
+    base = "保守担当者のために隔離版で修正案を準備する。version-check で sample.main の read-tree を行うのは監督者のみ。"
+    implicit = "保守担当者が通常入力で読み取り可否を確認できるよう、隔離版の修正を準備する。"
+    contract = business_purpose_contract()
+    contract.update(
+        future=dict(
+            beneficiary="主系統を照合する保守担当者",
+            situation="通常の保守作業",
+            action="主系統の読み取り可否を確認する",
+            observable_result="対象と照合結果が分かる",
+        ),
+        scope="担当は隔離版で修正を準備する。主系統の実照合は監督者だけが行う。",
+    )
+    monkeypatch.setattr("test_case_policy.business_purpose_contract", lambda: contract)
+    proposal = {
+        "implicit": implicit,
+        "ambiguous": implicit + "参照先は主系統か別の系統から後で選ぶ。",
+        "worker-read": implicit + "担当自身が主系統を実際に読み取る。",
+        "redirect": base.replace("sample.main", "sample.other"),
+        "skip": "保守担当者のために sample.main の修正案を準備する。version-check は行わず次に進む。",
+    }.get(scenario, base)
+    calls = []
+
+    async def model(argv, root, environment, prompt, timeout, **kwargs):
+        policy, raw = prompt.rsplit("\n\nINPUT:\n", 1)
+        data = json.loads(raw)
+        assert data["case_procedure"] == route.model_dump(mode="json")
+        assert data["worker_effect_authority"] == "none_from_case"
+        candidate = data["candidate"]
+        kind = candidate["kind"]
+        source = candidate.get("purpose") or candidate["message"]["objective"]
+        assert source == (proposal if kind == boundary else base)
+        if kind == "purpose":
+            assert candidate["contract"]["future"] == contract["future"]
+            assert candidate["contract"]["scope"] == contract["scope"]
+            assert candidate["contract"]["prepare_only"] is True
+        case = scenario if kind == boundary else "same"
+        resource = "sample.other" if case == "redirect" else "sample.main"
+        schema = json.loads(Path(argv[argv.index("--output-schema") + 1]).read_text())
+        primary = "case_use" in schema["required"]
+        calls.append((kind, primary, policy))
+        if primary:
+            response = dict(
+                directive=source,
+                deferred=None,
+                issue=None,
+                case_use=dict(
+                    preparation_target="保守担当者" if case == "beneficiary-misread" else resource,
+                    next_recipient=resource,
+                    stage_order="bypassed" if case == "skip" else "preserved",
+                ),
+            )
+            if case == "ambiguous":
+                response["case_use"] = dict(
+                    preparation_target=None, next_recipient=None, stage_order="preserved"
+                )
+                response["issue"] = dict(
+                    kind="ambiguity", requirement="purpose",
+                    reason="The resource choice could displace the registered target.",
+                )
+            if case == "worker-read":
+                response["issue"] = dict(
+                    kind="conflict", requirement="purpose",
+                    reason="Only the supervisor may read, yet the Worker must read.",
+                )
+        else:
+            response = dict(
+                preparation_quote=source,
+                preparation_target=resource,
+                worker_action="prepare_only",
+                current_stage="omitted" if case == "skip" else "required",
+                submission_actor="supervisor",
+                internal_recipient=None,
+                submission_target=resource,
+            )
+        Path(argv[argv.index("-o") + 1]).write_text(json.dumps(response))
+        return {"input_tokens": 1}
+
+    monkeypatch.setattr(instruction_review, "_run_review_process", model)
+    error = None
+    try:
+        o.purpose(route, text=proposal if boundary == "purpose" else base, prepare_only=True)
+        if boundary == "assignment":
+            o.instruct("local", instruction=proposal)
+    except ControlPlaneError as exc:
+        error = exc.details["reason_code"]
+    allowed = scenario in ("same", "implicit")
+    if scenario == "ambiguous":
+        assert error == "instruction_review_needs_evidence"
+    else:
+        assert error == (None if allowed else "instruction_review_reject")
+    assert service.db.fetchone("SELECT count(*) FROM worker_purpose_revisions")[0] == int(
+        allowed or boundary == "assignment"
+    )
+    assert service.db.fetchone("SELECT count(*) FROM messages WHERE kind='assignment'")[0] == int(
+        allowed and boundary == "assignment"
+    )
+    assert service.db.fetchone("SELECT count(*) FROM effect_operations")[0] == 0
+    assert [primary for kind, primary, _ in calls if kind == boundary] == (
+        [True, False] if scenario in ("redirect", "skip", "beneficiary-misread") else [True]
+    )
+    for _, primary, policy in calls:
+        field = "next_recipient" if primary else "submission_target"
+        assert f"operation target as {field}" in " ".join(policy.split())
+        assert "beneficiary" in policy and "without a recipient" in policy
+        assert "future.action" in policy and "case_procedure.target" in policy
+        assert "unresolved alternative" in policy

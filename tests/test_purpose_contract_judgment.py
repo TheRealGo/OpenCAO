@@ -69,7 +69,8 @@ def test_purpose_change_keeps_old_task_judgment_and_records_its_basis(system):
     current = service.get_work(work["id"], cao)
     assert current["purpose_alignment"]["status"] == "changed"
     assert current["assignment_purpose"] == original
-    values = dict(attempt_id=current["current_attempt"]["id"], verdict="ok",
+    values = dict(prediction_check={"verdict": "matched", "outcome": "direct_success", "observed": "Measurement reproduced."},
+                  attempt_id=current["current_attempt"]["id"], verdict="ok",
         summary="The bounded measurement is verified; the continuing purpose remains.",
         expected_purpose_version=2,
         criterion_assessments=[{"criterion_id": "task_1", "verdict": "met", "evidence": "The recorded measurement was inspected."}])

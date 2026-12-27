@@ -1,3 +1,6 @@
+# Manual server reference only. For a new local installation run cao-a2a setup.
+# It enables the Dashboard and supplies matching private files for run-local.
+# Copying this example to the setup destination would block initialization.
 [server]
 state_dir = "~/.local/state/cao-a2a"
 host = "127.0.0.1"

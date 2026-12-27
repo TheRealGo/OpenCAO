@@ -35,8 +35,10 @@ from starlette.middleware.base import RequestResponseEndpoint
 from .cloudflare_access import CloudflareAccessJWTValidator, CloudflareAccessSettings
 from .dashboard_history import HISTORY_KINDS, HISTORY_REFERENCE, full_operator_text
 from .dashboard_presentation import local_timestamp_display
+from .dashboard_purpose import public_card
 from .dashboard_status import ATTENTION_REASONS, CAO_SUPERVISION_STATES
 from .projection import sanitize_operator_text
+from .provider_models import MANAGED_REASONING_EFFORTS as _REASONING_EFFORTS
 from .provider_models import model_identifier
 
 _API_PREFIX = "/api/v1/dashboard/v1"
@@ -60,7 +62,6 @@ _CAO_REVIEW_DECISIONS = frozenset({"ok", "needs-work", "pending"})
 _ARTIFACT_PRESERVATION_STATES = frozenset({"preserved", "pending"})
 _CLEANUP_STATES = frozenset({"verified", "pending", "unknown"})
 _RUNNER_ADAPTERS = frozenset({"codex-app-server", "claude", "subprocess", "webhook"})
-_REASONING_EFFORTS = frozenset({"low", "medium", "high", "xhigh", "max", "ultra"})
 _RUNNER_AVAILABILITY = frozenset({"available", "unavailable"})
 _RUNNER_SPEC_STATES = frozenset(
     {
@@ -895,7 +896,12 @@ def _worker_items(value: object) -> list[dict[str, Any]]:
         worker_label = sanitize_operator_text(raw_worker.get("worker_label"))
         workers.append(
             {
+                **({"card_ref": _safe_digest(raw_worker.get("card_ref")),
+                    "card_action": _safe_enum(raw_worker.get("card_action")),
+                    "request_status": _safe_enum(raw_worker.get("request_status"))}
+                   if _safe_digest(raw_worker.get("card_ref")) else {}),
                 "worker_label": worker_label or f"Worker {index}",
+                **public_card(raw_worker.get("purpose_card")),
                 "purpose_text": full_operator_text(raw_worker.get("purpose_text")),
                 "purpose_status": (
                     raw_worker.get("purpose_status")
@@ -1312,11 +1318,41 @@ def create_dashboard_edge(
         except (httpx.HTTPError, ValueError):
             return _edge_error(502, "dashboard upstream is unavailable")
 
+    @app.post("/dashboard/api/requests", include_in_schema=False)
+    async def send_card_request(request: Request) -> Response:
+        assertion = request.headers.get("cf-access-jwt-assertion", "")
+        if (not settings.public_origin or request.headers.get("origin") != settings.public_origin
+                or request.headers.get("content-type") != "application/json"
+                or not access_validator or not await access_validator.authorized(assertion)):
+            return Response(status_code=403)
+        raw = bytearray()
+        async for part in request.stream():
+            if len(raw) + len(part) > 8192:
+                return Response(status_code=413)
+            raw.extend(part)
+        try:
+            async with _async_client(settings) as client:
+                response = await client.post("/api/v1/dashboard/v1/requests", content=bytes(raw),
+                    headers={"cf-access-jwt-assertion": assertion, "content-type": "application/json"})
+        except httpx.HTTPError:
+            return Response(status_code=502)
+        return Response(status_code=response.status_code if response.status_code in
+                        (202, 400, 403, 409) else 502)
+
     @app.get("/dashboard/api/snapshot", include_in_schema=False)
     async def snapshot(request: Request) -> Response:
-        if not await require_session(request):
+        owner = access_validator is not None and await access_validator.authorized(
+            request.headers.get("cf-access-jwt-assertion", "")
+        )
+        if not owner and not sessions.valid(request.cookies.get(_SESSION_COOKIE, "")):
             return _edge_error(401, "dashboard session is required")
-        return await upstream_json(f"{_API_PREFIX}/snapshot", {})
+        response = await upstream_json(f"{_API_PREFIX}/snapshot", {})
+        if response.status_code == 200 and settings.public_origin and owner:
+            body = json.loads(bytes(response.body))
+            if any(item.get("card_ref") for group in body["operator"].values()
+                   if isinstance(group, list) for item in group if isinstance(item, dict)):
+                return JSONResponse({**body, "can_request": True})
+        return response
 
     @app.get("/dashboard/api/history", include_in_schema=False)
     async def history(request: Request, after: str = "", limit: int = 100) -> Response:

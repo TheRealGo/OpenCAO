@@ -106,7 +106,17 @@ for dynamic placement and retains the final allow/deny decision.
 The registry is not a Worker selector and grants no standing delegation or
 cleanup authority. A missing, replaced, non-directory, policy-denied, or
 integrity-mismatched entry fails before launch with a generic non-location
-error. The CAO attachment project is not a placement constraint: it continues
+error. If a managed Assignment loses its registered Directory before dispatch,
+the dispatcher records the existing terminal delivery and reports a failure
+boundary in that same cycle. The CAO can read the path-free
+`owner_private_policy_workspace_unavailable` code under
+`current_attempt.assignment_delivery.failure_code`. That code alone cannot
+distinguish a move from a replacement or a missing mount. Verify the identity
+at the private edge. On a confirmed move, use the authorized new location
+and a fresh registration through New. Do not retry against the stale binding.
+This diagnosis grants no authority to replay an input.
+
+The CAO attachment project is not a placement constraint: it continues
 to bind supervision authority while the registered Directory is independently
 selected by the requester and owner policy.
 

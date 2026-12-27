@@ -599,6 +599,7 @@ def test_schema35_backfills_historical_goal_runtime_from_sealed_pre_close_epoch(
     work = service.instruct_worker_thread(
         actor,
         InstructWorkerThreadInput(
+            prediction="The assigned result will be reproducible under the stated conditions.",
             worker_thread_id=managed["worker_thread_id"],
             expected_generation=managed["thread_generation"],
             objective="Keep historical Goal and Task packets valid after attachment reopen.",

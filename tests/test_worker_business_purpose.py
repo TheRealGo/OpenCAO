@@ -65,6 +65,7 @@ def _instruction(service, cao, ids, text, *, version=1, **fields):
     result = service.instruct_worker_thread(
         cao,
         InstructWorkerThreadInput(
+            prediction=fields.pop("prediction", "The assigned result will be reproducible under the stated conditions."),
             worker_thread_id=ids["thread_id"],
             instruction=text,
             expected_purpose_version=version,
@@ -128,6 +129,7 @@ def test_each_instruction_confirms_current_purpose_without_rewriting_prior_work(
         service.instruct_worker_thread(
             cao,
             InstructWorkerThreadInput(
+                prediction="The assigned result will be reproducible under the stated conditions.",
                 worker_thread_id=ids["thread_id"],
                 instruction="Consider a mitigation.",
                 idempotency_key="missing-purpose-confirmation",
@@ -237,6 +239,7 @@ def test_failed_review_keeps_checkpoint_and_next_instruction_uncommitted(system)
     turn = _turn(service, cao, work)
     review = {
         "attempt_id": attempt_id, "expected_purpose_version": 1, "verdict": "ok",
+        "prediction_check": {"verdict": "unverified", "outcome": "not_tested", "observed": "Missing deliverable."},
         "summary": "Check the reported measurement against its required deliverable.",
         "criterion_assessments": [
             {"criterion_id": "task_1", "verdict": "met", "evidence": "The Worker reported the measurement."}
@@ -302,7 +305,8 @@ def test_allocation_judgment_reaches_worker_work_and_next_decision_context(syste
         assert ALLOCATION_GUIDANCE in context["supervision_guidance"]
         assert PURPOSE_AUTHORING_GUIDANCE in context["supervision_guidance"]
         assert "compares native requester direction" not in context["supervision_guidance"]
-        assert "CAO-only next decisions do not invoke another AI" in context["supervision_guidance"]
+        assert "Only an actual Worker instruction receives independent Codex alignment review" in context["supervision_guidance"]
+        assert "Futura simulates the use case before planning and checks actual evidence" in context["supervision_guidance"]
         assert context["worker_purpose"] == work["worker_purpose"]
 
 
@@ -326,6 +330,7 @@ def test_completion_reviews_current_purpose_but_never_completes_or_replaces_it(s
         service, cao, ids, text="Sustain reliable service during regional expansion.", version=1
     )
     review = ReviewInput(
+        prediction_check={"verdict": "matched", "outcome": "direct_success", "observed": "The reported test reproduced the expected result."},
         attempt_id=work["current_attempt"]["id"],
         verdict="ok",
         summary="The measured result is verified and informs reliability decisions.",
@@ -415,6 +420,7 @@ def test_task_revision_alias_preserves_worker_purpose_and_confirms_version(syste
     values = dict(
         work_item_id=work["id"],
         expected_version=1,
+        prediction="The regional breakdown isolates failures.",
         instruction="Measure failures by region.",
         maturity="exploring",
         reason="The regional breakdown is the next useful checkpoint.",

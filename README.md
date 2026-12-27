@@ -82,12 +82,12 @@ truth.
 ## Install on macOS with Codex Desktop
 
 This distribution targets **macOS and Codex Desktop**. Install Python 3.11 or
-later and Codex Desktop, sign in to Codex with your own account, and keep the
+later, Git and Codex Desktop, sign in to Codex with your own account, and keep the
 app running. The managed runner uses the Desktop app's bundled Codex executable
-before a separate CLI on `PATH`. The release check uses Codex app-server
-0.153.4 and its experimental persistent thread queue; older hosts without
-`thread/queue/add` are unsupported. The live check below verifies compatibility
-with the host actually installed on your Mac.
+before a separate CLI on `PATH`. The host must support the experimental
+persistent thread queue, including `thread/queue/add`. Check compatibility
+on your Mac with the opt-in live test below. Check [model access](#model-access)
+before assigning work.
 
 Clone the repository and install it:
 
@@ -104,7 +104,13 @@ cao-a2a run-local
 `setup` creates a new, private installation. It refuses to overwrite an existing
 configuration or state directory. Keep the terminal running; Ctrl+C stops the
 Control Plane and Dashboard together. Restart them later with `cao-a2a run-local`.
-No Cloudflare account, domain, tunnel, Docker, or remote server is required.
+Wait for the ready message before connecting Codex. A first installation needs
+no existing daemon, service manager, Cloudflare account, tunnel or remote server.
+Do not pre-copy `config.example.toml` to the destination. It describes manual
+configuration and leaves the Dashboard disabled. For an existing installation,
+keep the private config and state, stop its foreground launcher before updating,
+reinstall the package in the same environment and restart with the same config.
+Back up private state before upgrading. Do not rerun `setup` over it.
 
 | Created locally | Purpose |
 | --- | --- |
@@ -142,10 +148,12 @@ can load [AGENTS.md](AGENTS.md) and the [project hook](.codex/hooks.json).
 A conversation in an unrelated project can reach the same server without
 receiving these instructions or the polling protection.
 
-Merge the generated server section into this project's local
+Merge both generated sections into this project's local
 `.codex/config.toml`. Preserve other settings and update any existing
-`cao_control_plane` entry in place. Also merge the setting from
-[the project example](.codex/config.example.toml) into the same file.
+`cao_control_plane` entry in place. The generated file includes the following
+[project setting](.codex/config.example.toml). Add it manually for older
+snippets. Do not paste a second copy of either table or register the same
+server at both user and project scope.
 
 ```toml
 [features]
@@ -175,59 +183,106 @@ with its `.venv` active.
 checkout. It uses Git to locate `.venv/bin/python`. Keep the checkout and
 virtual environment together. During a delegated task it blocks checks such as
 `git status` in that Worker's directory. The supervisor can still read other
-reports. See [what the hook covers](docs/cao-operator-runbook.md#operate-as-one-bounded-loop).
+reports and inspect Git objects pinned to immutable commit IDs.
 
-**Enable personal preference capture and recall.** To use this feature, print
-the definitions for this installation. For a custom installation, substitute
-the same config file you passed to `setup`.
+**Enable notification supervision.** Generate the two additional commands
+using the same virtual environment and absolute config path as the bridge.
 
 ```bash
 cao-adaptation --control-plane-config "$HOME/.config/cao-a2a/config.toml" hooks-config
 ```
 
-This prints JSON. It does not install hooks. Review the commands and merge the
-four event entries under `hooks` into your local Codex hooks file (normally
-`~/.codex/hooks.json`). Keep existing handlers and register each command only
-once. Leave the project's `PreToolUse` in place. Never commit generated paths,
-trust records or preferences. In [Codex `/hooks`](https://learn.chatgpt.com/docs/hooks),
-review and trust the exact commands for `UserPromptSubmit`, `Stop`,
-`SessionStart` and `PostCompact`. Review them again if the installation moves.
+This prints JSON and changes no registration. Review the paths. Merge the
+two groups under `hooks` in your user hooks file (`~/.codex/hooks.json` by
+default). If it does not exist, use the generated JSON as the whole file.
+If already registered in project scope, update those handlers there instead.
+Leave the shipped Bash group in the project. Never commit local commands, trust or state.
+In [Codex `/hooks`](https://learn.chatgpt.com/docs/hooks), inspect both scopes
+and trust each intended command once. Reload the project and check the list.
 
-After connecting with `cao_start` and listing Workers, give CAO a harmless
-formatting preference. Check that it records the preference and recalls it
-on a related request in a fresh attached conversation. CAO decides what to
-retain. [Personal preferences](docs/cao-operator-runbook.md#capture-personal-feedback-at-the-conversation-boundary)
-are private to the owner. [Work memory](docs/cao-operator-runbook.md#recall-experience-before-deciding)
-also supports explicit search without these hooks.
+| Event | What it prevents |
+| --- | --- |
+| Project `PreToolUse` matching Bash | Stops the supervisor polling an active Worker's directory while the Worker owns the task. It reads the project's MCP config and is independent of the generated hooks. |
+| Generated `UserPromptSubmit` | Matches the exact delivered notification and active attachment before binding a supervision turn. Pasting a similar label cannot claim a delivery. A prior unresolved failure can surface on a later input. |
+| Generated `Stop` | Checks the bound turn against outstanding decisions and can request continuation so actionable gaps are not silently dropped. It never dispatches Work itself. |
+
+**Upgrade from four events.** Check project and user files before merging.
+Remove only old OpenCAO handlers for `SessionStart` and `PostCompact` (now
+no-ops). Replace old OpenCAO commands for `UserPromptSubmit` and `Stop` in
+place, including any stale paths. Keep one of each across both scopes, even
+after repeated generation. Preserve unrelated handlers in the same arrays.
+Recheck trust after changes. Leave existing private receipts in place.
+
+No personal skill is required. Ordinary prompts are not saved as preferences
+by these hooks. The operator runbook linked below covers optional
+explicit preference management and project memory.
+For a local regression without provider turns, install the development
+dependencies below and run `python -m pytest tests/test_local_setup.py tests/test_supervisor_shell.py tests/test_personal_adaptation.py`.
 
 ### Check the supervisor connection
 
 In the supervisor conversation, ask CAO to use this sequence:
 
 1. Read the current `CODEX_THREAD_ID`, call `cao_start` with that exact ID, and
-   confirm attachment with `cao_list_managed_workers`.
+   confirm attachment with `cao_list_managed_workers`. Repeat in a second
+   conversation using its own ID. Both lists must remain usable. A ready
+   server or working Dashboard alone cannot confirm either attachment.
 2. Use `cao_new_worker_thread` with the existing project directory you selected.
    The default runner is Codex. Private placement configuration is generated
    locally on first use; no author's workspace registry is needed.
 3. Define the Worker's business purpose with `cao_set_worker_purpose`, including
    its target outcome, acceptance evidence, scope, completion condition, authority
    and action when outcomes remain unmet (`contract.unmet_action`).
-   Use `expected_purpose_version=0` for a new Worker.
+   Describe actual use in `contract.future` with `beneficiary`, `situation`,
+   `action` and `observable_result`. Use `expected_purpose_version=0` for a new Worker.
 4. Give that exact `worker_thread_id` a bounded instruction using
    `cao_instruct_worker_thread` and the current `expected_purpose_version`.
-   Provide acceptance conditions and scope limits. To revise an unclaimed queued
+   Include acceptance conditions, scope limits and a `prediction` of the
+   observable result under stated conditions. For multiple purpose criteria
+   supply `purpose_contribution.criterion_ids` and its `reason`. To revise an unclaimed queued
    task, use `cao_revise_task`; this preserves executing Work and its evidence.
-5. Read the full Worker result, perform CAO review, and record your acceptance
-   separately. Finish or delete the exact disposable Worker when appropriate.
+5. Read all complete final outputs. In `cao_review`, assess each
+   `review_criteria` ID with a verdict and evidence. Compare the prediction
+   with observations in `prediction_check` (verdict, outcome, observed and a
+   lesson for a miss or direct failure). A proxy alone cannot establish actual
+   use. At acceptance assess the linked purpose criteria in `next_action`,
+   using their business IDs. Record the requester's explicit decision separately. Finish or delete the exact disposable Worker when appropriate.
 
 For a first check, use an empty directory and ask a Worker to reply with one
 fixed marker without editing files or using external services. Verify that the
 result appears in the conversation and Dashboard. A queued instruction or a
 Worker completion claim alone is not evidence of accepted completion.
 
-Model access belongs to your Codex or Claude account. Pass an exact provider
-model ID or alias when creating a Worker; no CAO model registration is required.
-The built-in profiles use the provider’s default model and effort when omitted.
+### Model access
+
+**Worker.** With the built-in profiles, omitting `model` and `reasoning_effort`
+in `cao_new_worker_thread` uses the provider's defaults. An explicit model ID
+or alias takes precedence for that Worker only.
+
+**Independent review.** OpenCAO runs a separate Codex review even when the
+Worker uses another model. With the built-in Codex profile
+(`default_model = "default"`), the reviewer requests `gpt-5.6-terra`.
+Changing the Worker's model does not change the reviewer.
+
+If your account cannot use that review model, edit your local OpenCAO
+`config.toml` created by `setup`. Copy the following table once or update
+the existing table in place. Replace `your-model-id` with an exact Codex model
+ID your account can use for review.
+
+```toml
+[runtime.managed_worker_profiles.codex]
+adapter = "codex-app-server"
+default_model = "your-model-id"
+reasoning_efforts = ["default", "low", "medium", "high", "xhigh", "max", "ultra"]
+```
+
+This also sets the model for new Codex Workers that omit `model`. The profile
+table replaces the built-in set, so keep any other profiles you need, including
+the Claude table from [config.example.toml](config.example.toml) if applicable.
+If set, `CAO_A2A_MANAGED_WORKER_PROFILES` supplies the full profile map as
+JSON and takes precedence over TOML. Restart your local `run-local` process
+with the same config after changing the effective settings.
+
 See [managed Worker provisioning](docs/managed-worker-provisioning.md)
 for profile and lifecycle details. Administrative `agent create`, `runtime
 register`, and `work assign` commands are advanced interfaces; ordinary Work
@@ -280,9 +335,12 @@ author.
 
 ## Verify and distribute the source
 
+Run these commands from the Git checkout root with Git on PATH. Create
+`.venv` with Python 3.11 or later as above, then activate it in each new shell.
 For development and the ordinary offline-model checks:
 
 ```bash
+source .venv/bin/activate
 python -m pip install -e '.[dev]'
 python tools/check_repository_hygiene.py
 python tools/check_publication.py
@@ -291,25 +349,49 @@ mypy src/cao_control_plane
 pytest
 ```
 
-The opt-in [real Codex release check](docs/runtime-adapters.md#live-vendor-acceptance)
+The opt-in [real Codex release check](tests/test_public_codex_install.py)
 starts a fresh local installation and an actual managed Worker. It uses your
 subscription capacity, has no file-changing objective, and verifies captured
 output, independent fixture review, requester acceptance, Dashboard access and
-Worker cleanup. A skipped live test is not a passed compatibility check.
-
-[tools/check_publication.py](tools/check_publication.py) checks the distributable
-file set for private file types, owner paths and credential patterns. It also
-creates a source-only archive with a SHA-256 manifest:
+Worker cleanup. A skipped live test leaves compatibility unverified.
+With the development dependencies installed, Codex CLI on `PATH`, ChatGPT
+subscription authentication and Codex Desktop running, opt in for this test
+alone. It explicitly requests `gpt-5.6-terra` for both the disposable
+conversation (high effort) and the Worker (low effort). It requires access
+to that model even if you configured another review model locally. It uses
+a fresh installation and a deterministic MCP client for the supervisor.
+The [multi-provider test](docs/runtime-adapters.md#live-vendor-acceptance)
+has additional Claude requirements.
 
 ```bash
+env -u OPENAI_API_KEY -u ANTHROPIC_API_KEY CAO_RUN_LIVE_VENDOR_E2E=1 python -m pytest tests/test_public_codex_install.py
+```
+
+[tools/check_publication.py](tools/check_publication.py) scans tracked working
+files and non-ignored untracked files for unexpected paths, links, private
+file types and credential patterns. This check can block an export even when
+the offending file would be excluded. Review fixtures and docs manually too.
+Pattern checks cannot detect every kind of private information.
+
+For distribution, commit the reviewed source first and verify that HEAD is
+the intended commit. From the same activated checkout, run:
+
+```bash
+git rev-parse HEAD
 python tools/check_publication.py --archive ../OpenCAO-source.zip
 ```
 
-The archive contains no Git history, virtual environment, private state or
-ignored operational files. The checker refuses an existing output archive and
-refuses suspicious or unexpected source files. Review new fixtures and docs
-before publication as pattern checks cannot prove the absence of every kind of
-private information.
+Export repeats the working tree check and independently checks the committed
+files. Only HEAD supplies ZIP paths, bytes and executable modes. Staged edits,
+unstaged edits and untracked files never supply archive content. The two file
+counts can therefore differ. The tool refuses an existing output file.
+
+Unlike an automatic GitHub source download, this tool adds
+`OpenCAO/PUBLICATION-MANIFEST.json` with
+SHA-256 hashes of the archived sources. It omits Git history and the virtual environment.
+Use an extractor that preserves Unix executable bits for runtime hooks.
+Use a Git clone for installation and export. An unpacked ZIP lacks the Git
+checkout used by the Codex hooks, and a fresh `git init` has no reviewed HEAD.
 
 ## A2A behavior
 
@@ -374,4 +456,19 @@ warnings enabled; Python 3.13 can report a leaked connection during a later test
 
 ## License
 
-Apache-2.0.
+OpenCAO's own code is licensed under [Apache-2.0](LICENSE). Every package
+also includes an adapted Microsoft Memora MemoryBuilder subset under MIT,
+even without the optional `memora` extra. See [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt)
+for the upstream revision, changes, copyright and full permission notice.
+The combined distribution declares `Apache-2.0 AND MIT`. Keep both files when
+redistributing it. In a wheel, look under `.dist-info/licenses/`.
+
+Python dependencies are installed separately under their own terms. See
+`pyproject.toml` for runtime requirements, optional ChromaDB (`memora`),
+development tools (`dev`) and build requirements. The source ZIP includes
+`uv.lock` with direct and transitive versions across environments. A regular
+`pip install .` may select different versions. The separate index builder
+also needs upstream Memora and OmegaConf. Python, Codex Desktop and any
+other external tools are not bundled. Before shipping an environment,
+check the exact packages and native libraries for notices and source
+requirements, including any MPL-covered files.

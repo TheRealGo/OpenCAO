@@ -277,7 +277,10 @@ def test_codex_runner_is_ephemeral_has_no_cao_environment_and_validates_final_ou
         if mode in {"missing", "malformed"}:
             assert raised.value.code == ("review_output_missing" if mode == "missing" else "review_output_invalid")
             assert raised.value.model == "gpt-5.6-terra"
-            assert raised.value.diagnostics == {"exit_code": 0}
+            assert raised.value.diagnostics == {
+                "exit_code": 0, "output_stage": "read" if mode == "missing" else "parse",
+                "output_cause": "missing" if mode == "missing" else "json",
+            }
     if mode == "timeout":
         assert len(stopped) == 1
     assert "CAO_PRIVATE_BEARER" not in captured["env"] and "CODEX_THREAD_ID" not in captured["env"]
@@ -335,6 +338,22 @@ async def test_native_review_failures_have_bounded_diagnostics_and_never_accept_
     assert failure.diagnostics["exit_code"] == exit_code
     assert failure.diagnostics["event_count"] == len(events)
     assert "private" not in json.dumps(failure.diagnostics)
+
+
+@pytest.mark.asyncio
+async def test_review_sums_usage_across_completed_turns(tmp_path):
+    import os
+    import sys
+
+    from cao_control_plane.instruction_review import _run_review_process
+
+    events = [
+        {"type": "turn.completed", "usage": {"input_tokens": 90, "output_tokens": 5}},
+        {"type": "turn.completed", "usage": {"input_tokens": 35, "output_tokens": 3}},
+    ]
+    script = f"import json,sys; sys.stdin.read(); [print(json.dumps(e)) for e in {events!r}]"
+    usage = await _run_review_process([sys.executable, "-c", script], tmp_path, dict(os.environ), "input", 3)
+    assert usage == {"input_tokens": 125, "output_tokens": 8}
 
 
 @pytest.mark.asyncio

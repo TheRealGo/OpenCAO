@@ -13,13 +13,16 @@ from test_managed_worker_command_admission import (
     _thread_route,
 )
 
+from cao_control_plane.database import Database
 from cao_control_plane.errors import ConflictError
 from cao_control_plane.models import BoundaryDispositionInput, CloseCAOConversationInput
 from cao_control_plane.runtime import Dispatcher
+from cao_control_plane.service import ControlPlane
 
 
 @pytest.mark.parametrize("replace_route", [False, True])
-def test_controlled_stop_releases_desktop_wake_but_preserves_unknown_receipt(system, replace_route):
+@pytest.mark.parametrize("route_state", ["busy", "waiting"])
+def test_controlled_stop_releases_desktop_wake_but_preserves_unknown_receipt(system, replace_route, route_state):
     service = system["service"]
     attachment = _attach(system, thread_id="restart-desktop-wake")
     actor = service.authenticate(attachment["context_token"])
@@ -32,7 +35,7 @@ def test_controlled_stop_releases_desktop_wake_but_preserves_unknown_receipt(sys
         "lease_until='2001-01-01T00:00:00Z' WHERE message_id=? AND recipient_id=?",
         (wake["message_id"], actor["id"]),
     )
-    service.db.execute("UPDATE runtime_sessions SET state='busy' WHERE id=?", (runtime,))
+    service.db.execute("UPDATE runtime_sessions SET state=? WHERE id=?", (route_state, runtime))
 
     def delivery():
         return dict(service.db.fetchone("SELECT * FROM message_deliveries WHERE message_id=? AND recipient_id=?",
@@ -44,10 +47,10 @@ def test_controlled_stop_releases_desktop_wake_but_preserves_unknown_receipt(sys
         service.close_cao_conversation(actor, close)
     # A live autonomous CAO capability is independent of the Desktop queue.
     service._retire_worker_connections_after_shared_stop(restart_plan_digest="a" * 64)
-    assert service.db.fetchone("SELECT state FROM runtime_sessions WHERE id=?", (runtime,))["state"] == "busy"
+    assert service.db.fetchone("SELECT state FROM runtime_sessions WHERE id=?", (runtime,))["state"] == route_state
     service.revoke_cao_runtime_launch_ticket(ticket["ticket_id"])
     # The Desktop queue handoff reserves this route without a runtime ticket.
-    service.db.execute("UPDATE runtime_sessions SET state='busy' WHERE id=?", (runtime,))
+    service.db.execute("UPDATE runtime_sessions SET state=? WHERE id=?", (route_state, runtime))
     service._retire_worker_connections_after_shared_stop(restart_plan_digest="b" * 64)
     assert service.db.fetchone("SELECT state FROM runtime_sessions WHERE id=?", (runtime,))["state"] == "stopped"
     if replace_route:
@@ -246,7 +249,10 @@ def test_restart_keeps_ambiguous_assignment_in_reconciliation(system, tmp_path, 
 
 
 @pytest.mark.parametrize("source_state", ["handled", "dispatched"])
-def test_restart_parks_each_untouched_followup_behind_a_submitted_work(system, tmp_path, source_state):
+@pytest.mark.parametrize("termination", ["restart", "rate_limit", "legacy_dead", "legacy_single"])
+def test_retirement_parks_each_followup_behind_a_submitted_work(
+    system, tmp_path, monkeypatch, source_state, termination,
+):
     service = system["service"]
     actor = _attached(service, suffix="restart-siblings")
     thread = _new_thread(service, actor, tmp_path, suffix="restart-siblings")
@@ -256,8 +262,9 @@ def test_restart_parks_each_untouched_followup_behind_a_submitted_work(system, t
     service.db.execute("UPDATE runtime_sessions SET native_session_id='fixture-native' WHERE id=?", (runtime,))
     service.db.execute("UPDATE message_deliveries SET state=? WHERE message_id IN "
                        "(SELECT id FROM messages WHERE kind='assignment' AND attempt_id=?)", (source_state, source))
-    followups = [_instruct(service, actor, thread, suffix=name)["task"]["work_item_id"]
-                 for name in ("second", "third")]
+    names = ("second",) if termination == "legacy_single" else ("second", "third")
+    followups = [_instruct(service, actor, thread, suffix=name)["task"]["work_item_id"] for name in names]
+    legacy = termination in {"legacy_dead", "legacy_single"}
 
     def assignment(work_id):
         return dict(service.db.fetchone(
@@ -266,7 +273,26 @@ def test_restart_parks_each_untouched_followup_behind_a_submitted_work(system, t
         ))
 
     deliveries = {work_id: assignment(work_id) for work_id in [first, *followups]}
-    service._retire_worker_connections_after_shared_stop(restart_plan_digest="e" * 64)
+    if termination == "restart":
+        service._retire_worker_connections_after_shared_stop(restart_plan_digest="e" * 64)
+    else:
+        with monkeypatch.context() as patch:
+            if legacy:
+                patch.setattr("cao_control_plane.service._retired_queued_assignment_is_proven", lambda *_: False)
+            failure = service.fail_runtime_enrollment_and_recover_provider_rate_limit(
+                runtime, delivery=deliveries[first],
+            )
+        assert failure and failure["work_item_id"] == first
+        deliveries[first] = assignment(first)
+        assert deliveries[first]["last_error"] == "runtime_provider_rate_limited"
+        if legacy:
+            for work_id in followups:
+                service.db.execute(
+                    "UPDATE message_deliveries SET state='dead',attempts=5,last_error='runtime_unavailable' "
+                    "WHERE message_id=?", (deliveries[work_id]["message_id"],),
+                )
+                deliveries[work_id] = assignment(work_id)
+            service._retire_worker_connections_after_shared_stop(restart_plan_digest="e" * 64)
     for work_id in followups:
         current = service.get_work(work_id)
         assert current["state"] == "waiting_supervisor"
@@ -278,11 +304,20 @@ def test_restart_parks_each_untouched_followup_behind_a_submitted_work(system, t
     assert len(recovered_source["open_boundaries"]) == 1
     assert not recovered_source["current_attempt"]["assignment_delivery"]["safe_to_redeliver"]
     assert assignment(first) == deliveries[first]
-    assert service._retire_worker_connections_after_shared_stop(restart_plan_digest="e" * 64) == 0
+    service = ControlPlane(Database(system["settings"]), system["settings"])
+    if termination != "rate_limit":
+        assert service._retire_worker_connections_after_shared_stop(restart_plan_digest="e" * 64) == 0
     service.db.execute("UPDATE message_deliveries SET next_attempt_at='2999-01-01T00:00:00Z' "
                        "WHERE message_id IN (SELECT id FROM messages WHERE kind<>'assignment')")
     dispatcher = Dispatcher(service, system["settings"])
     assert dispatcher._claim_delivery() is None
+
+    if legacy:
+        for work_id in followups:
+            [held] = service.get_work(work_id)["open_boundaries"]
+            assert held["recovery_action"] == "system_reconciliation"
+            assert assignment(work_id) == deliveries[work_id]
+        return
 
     # Once the supervisor closes the source and an obsolete followup, the
     # surviving sealed Work remains eligible through the ordinary recovery path.

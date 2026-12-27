@@ -31,7 +31,7 @@ def _busy_with_queued_task(system, tmp_path):
 
 
 def _revision():
-    return GoalRevision(expected_version=1, expected_purpose_version=1,
+    return GoalRevision(prediction="The assigned result will be reproducible under the stated conditions.", expected_version=1, expected_purpose_version=1,
         instruction="Produce the bounded result under the fixed criteria.", maturity="defined",
         acceptance=["Return the recorded result and its source."],
         reason="The requester clarified the unstarted checkpoint.", idempotency_key="queued-revision")

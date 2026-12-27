@@ -14,7 +14,6 @@ from cao_control_plane.errors import AuthorizationError, ConflictError, NotFound
 from cao_control_plane.mcp import MCPServer
 from cao_control_plane.models import (
     BoundaryDispositionInput,
-    BoundaryDispositionKind,
     CloseCAOConversationInput,
     InstructWorkerThreadInput,
     ReportInput,
@@ -94,8 +93,11 @@ def test_get_work_distinguishes_unsent_followup_from_delivered_assignment(system
         return mcp.call_tool(actor, "cao_get_work", {"work_item_id": work["id"]})["current_attempt"]
 
     assert "last_unissued_followup" not in current_attempt()
-    request = request.model_copy(update={"kind": BoundaryDispositionKind(command)})
-    decision = service.dispose_boundary(actor, boundary["id"], request)
+    decision = mcp.call_tool(actor, "cao_dispose_boundary", {
+        "work_item_id": work["id"], "boundary_id": boundary["id"],
+        **request.model_dump(mode="json", exclude_unset=True), "kind": command,
+    })
+    assert decision["id"]
     assert decision["kind"] == "wait_system"
     expected = {"kind": command, "outcome": "not_issued", "boundary_id": boundary["id"],
                 "disposition_id": decision["id"]}
@@ -153,6 +155,7 @@ def test_retired_other_work_unknown_delivery_cannot_veto_current_work(system, tm
             worker_thread_id=thread, idempotency_key="resume-historical",
         ))
     instructed = service.instruct_worker_thread(actor, InstructWorkerThreadInput(
+        prediction="The assigned result will be reproducible under the stated conditions.",
         worker_thread_id=thread, objective="Produce independent new evidence.",
         idempotency_key="new-independent-work", expected_purpose_version=1,
     ))
@@ -211,20 +214,33 @@ def test_progress_burst_is_recorded_without_wake_and_decision_still_wakes(system
     assert len(service.get_work(work["id"])["open_boundaries"]) == 1
 
 
-def test_conversation_close_preserves_unknown_on_failed_current_worker_route(system, tmp_path):
+@pytest.mark.parametrize("terminal", ["failed", "missing"])
+def test_conversation_close_preserves_unknown_on_failed_current_worker_route(system, tmp_path, terminal):
+    from cao_control_plane.database import utc_after
+
     service, actor, work, _, _, assignment = _blocked_command(system, tmp_path)
     runtime_id = work["current_attempt"]["runtime_session_id"]
     close = CloseCAOConversationInput(idempotency_key="close-after-worker-failure")
     delivery_sql = "SELECT * FROM message_deliveries WHERE message_id = ?"
     unknown = dict(service.db.fetchone(delivery_sql, (assignment,)))
 
-    # A failed runtime alone does not establish that its enrollment was fenced.
-    service.db.execute("UPDATE runtime_sessions SET state = 'failed' WHERE id = ?", (runtime_id,))
+    # A failed or missing runtime alone does not fence enrollment.
+    service.db.execute("UPDATE runtime_sessions SET state = ? WHERE id = ?", (terminal, runtime_id))
     with pytest.raises(ConflictError) as caught:
         service.close_cao_conversation(actor, close)
     assert caught.value.details["blockers"] == {"unknown_delivery": 1}
 
-    service.fail_runtime_enrollment(runtime_id, reason="runtime_provider_rate_limited")
+    if terminal == "missing":
+        service.db.execute("UPDATE runtime_sessions SET state='waiting', lease_expires_at=? WHERE id=?",
+                           (utc_after(-60), runtime_id))
+        service.expire_runtime_leases()
+        service.db.execute("UPDATE runtime_sessions SET lease_expires_at=? WHERE id=?", (utc_after(60), runtime_id))
+        with pytest.raises(ConflictError) as caught:
+            service.close_cao_conversation(actor, close)
+        assert caught.value.details["blockers"] == {"unknown_delivery": 1}
+        service.db.execute("UPDATE runtime_sessions SET lease_expires_at=? WHERE id=?", (utc_after(-60), runtime_id))
+    else:
+        service.fail_runtime_enrollment(runtime_id, reason="runtime_provider_rate_limited")
     epoch_sql = "SELECT * FROM managed_worker_thread_epochs WHERE runtime_session_id = ?"
     epoch = dict(service.db.fetchone(epoch_sql, (runtime_id,)))
     assert epoch["retired_at"] is None

@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=75", "wheel"]
+requires = ["setuptools>=77.0.3", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -8,8 +8,8 @@ version = "1.0.0"
 description = "OpenCAO: open-source agent supervision for macOS and Codex"
 readme = "README.md"
 requires-python = ">=3.11"
-license = "Apache-2.0"
-license-files = ["LICENSE"]
+license = "Apache-2.0 AND MIT"
+license-files = ["LICENSE", "THIRD_PARTY_NOTICES.txt"]
 authors = [{ name = "TheRealGo" }]
 keywords = ["mcp", "a2a", "agents", "orchestration", "control-plane"]
 classifiers = [
@@ -37,6 +37,7 @@ Repository = "https://github.com/TheRealGo/OpenCAO"
 Issues = "https://github.com/TheRealGo/OpenCAO/issues"
 
 [project.optional-dependencies]
+memora = ["chromadb==1.5.9"]
 dev = [
   "mcp-types==2.1.0",
   "httpx2>=2.12,<3",

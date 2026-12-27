@@ -31,7 +31,10 @@ jobs:
       - run: uv run pytest
       - run: uv run python -m compileall -q src
       - if: matrix.python-version == '3.13'
-        run: uv run python -m build
+        run: |
+          uv run python -m build
+          uv run python tools/check_publication.py --archive dist/source.zip
+          uv run python tests/check_distribution.py dist
 
   mcp-inspector:
     runs-on: ubuntu-latest

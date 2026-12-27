@@ -55,6 +55,32 @@ def test_task_packet_accepts_explicit_http_routes_in_japanese_prose(text):
 
 
 @pytest.mark.parametrize("text", [
+    "対話用 /usage で残量を確認。",
+    "スラッシュコマンド ／usage を確認。",
+    "Run the slash command /usage twice.",
+])
+def test_explicit_usage_command_survives_admission_and_readback(text):
+    _require_worker_safe_task_payload({"instruction": text})
+    assert sanitize_operator_text(text) == unicodedata.normalize("NFKC", text)
+
+
+@pytest.mark.parametrize("text", [
+    "参照先 /usage",
+    "対話用 /usage/cache",
+    "対話用 /usage.log",
+    "対話用 /usage-backup",
+    "対話用 /private",
+    "対話用\n/usage",
+    "対話用 /usage と /owner/file.txt",
+    "slash command /usage /private/data",
+])
+def test_command_context_does_not_exempt_paths(text):
+    with pytest.raises(ValidationError, match="private locator"):
+        _require_worker_safe_task_payload({"instruction": text})
+    assert "[path-redacted]" in sanitize_operator_text(text)
+
+
+@pytest.mark.parametrize("text", [
     "/owner/private/evidence.txt",
     "確認済み)/owner/private/evidence.txt",
     "50%/owner/private/evidence.txt",

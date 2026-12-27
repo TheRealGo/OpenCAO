@@ -20,6 +20,7 @@ from cao_control_plane.models import (
     BoundaryDispositionInput,
     BoundaryDispositionKind,
     DeliveryResolveInput,
+    GoalRevision,
     PrincipalCreate,
     ReportInput,
     RuntimeDispatchResult,
@@ -1478,6 +1479,83 @@ def test_failed_provider_exit_is_scoped_to_its_source_work(
     else:
         assert service.get_runtime(runtime["id"])["state"] == "failed"
         assert service.get_work(source["id"])["open_boundaries"]
+
+
+@pytest.mark.parametrize("exit_ok", [False, True])
+@pytest.mark.parametrize("receipt", ["accepted", "restart", "queued", "late", "missing_exit", "new_generation"])
+def test_accepted_revision_survives_retired_launch(system, exit_ok, receipt):
+    service, runtime = system["service"], system["runtime"]
+    work = service.assign_work(system["cao"], WorkAssignment(
+        worker_id=system["worker"]["id"], runtime_session_id=runtime["id"],
+        title="Revised in flight", objective="Check the initial draft.", acceptance=["Report findings."],
+    ))
+
+    class RevisingAdapter(EnrollmentHandshakeAdapter):
+        async def dispatch(self, runtime, message):
+            result = await super().dispatch(runtime, message)
+            actor = self.actors[-1]
+            service.acknowledge(actor, AckInput(message_ids=[message["id"]]))
+            service.report(actor, message["attempt_id"], ReportInput(
+                kind="progress", expected_goal_version=work["goal_version"],
+                expected_goal_packet_digest=work["current_attempt"]["goal_packet_digest"],
+                expected_task_packet_digest=work["current_attempt"]["task_packet_digest"],
+                expected_generation=work["generation"], summary="The original draft was opened.",
+            ))
+            service.revise_goal(system["cao"], work["id"], GoalRevision(
+                expected_version=1, objective="Check the revised draft.",
+                maturity="defined", acceptance=["Report findings for the selected version."],
+                reason="The selected draft changed.",
+            ))
+            [latest] = service.get_inbox(actor)["items"]
+            assert latest["goal_version"] == 2
+            if receipt != "queued":
+                service.acknowledge(actor, AckInput(message_ids=[latest["id"]]))
+            if exit_ok:
+                return result
+            return RuntimeDispatchResult(success=False, state="failed", error="runtime_turn_failed")
+
+    adapter = RevisingAdapter(service)
+    dispatcher = Dispatcher(service, system["settings"], registry=EnrollmentHandshakeRegistry(adapter))
+    assert asyncio.run(dispatcher.run_once()) == 1
+    current = service.get_work(work["id"])["current_attempt"]
+    assignment = service.db.fetchone(
+        "SELECT id FROM messages WHERE attempt_id=? AND kind='assignment'", (current["id"],),
+    )["id"]
+    assert current["state"] == ("assigned" if receipt == "queued" else "accepted")
+    if receipt == "late":
+        with service.db.transaction() as connection:
+            connection.execute("DELETE FROM events WHERE event_type='message.acknowledged' AND aggregate_id=?",
+                               (assignment,))
+            service._event(connection, "message.acknowledged", "message", assignment,
+                           system["worker"]["id"], {}, causation_id=assignment)
+    elif receipt == "missing_exit":
+        service.db.execute("DELETE FROM events WHERE causation_id=? AND event_type IN "
+                           "('runtime.retired_worker_dispatch_failed','runtime.message_delivered')",
+                           (adapter.deliveries[0]["message_id"],))
+    elif receipt == "new_generation":
+        service.db.execute("UPDATE worker_enrollments SET generation=generation+1 WHERE runtime_session_id=?",
+                           (runtime["id"],))
+    if receipt == "restart":
+        service._retire_worker_connections_after_shared_stop(restart_plan_digest="a" * 64)
+    else:
+        assert service.reconcile_completed_worker_turns() == int(receipt == "accepted")
+    assert service.reconcile_completed_worker_turns() == 0
+    observed = service.get_work(work["id"])
+    assert len(adapter.deliveries) == 1
+    if receipt not in ("accepted", "restart"):
+        assert observed["state"] == "active" and not observed["open_boundaries"]
+        if receipt == "queued":
+            assert dispatcher._claim_delivery()["message_id"] == assignment
+        return
+    [boundary] = observed["open_boundaries"]
+    assert observed["state"] == "waiting_supervisor"
+    assert boundary["metadata"]["reason"] == "worker_turn_completed_without_terminal_report"
+    assert boundary["attempt_id"] == current["id"] and boundary["goal_version"] == 2
+    assert boundary["recovery_action"] == "system_reconciliation"
+    [notice] = service.get_inbox(system["cao"])["items"]
+    assert notice["payload"]["boundary_id"] == boundary["id"]
+    assert service.db.fetchone("SELECT state FROM message_deliveries WHERE message_id=?",
+                               (assignment,))["state"] == "acknowledged"
 
 
 def test_background_reconciliation_uses_persisted_provider_dispatch_lineage(system, monkeypatch):

@@ -112,6 +112,60 @@ def test_push_checks_intermediate_history_even_after_tip_removal(repository, tmp
     assert git(repo, "ls-remote", "origin", "HEAD").stdout == before
 
 
+@pytest.mark.parametrize("bare", [False, True])
+def test_guarded_init_preserves_template_reference_hook(tmp_path, bare):
+    template = tmp_path / "template"
+    hook = template / "hooks/reference-transaction"
+    hook.parent.mkdir(parents=True)
+    hook.write_text(
+        "#!/bin/sh\n"
+        'echo "$1" >> "$GIT_DIR/seen"\n'
+        'cat >> "$GIT_DIR/seen"\n'
+        'test "$1" != prepared || test -z "$VETO"\n'
+    )
+    hook.chmod(0o700)
+    env = guarded_env()
+    args = ["init", "-q", f"--template={template}"]
+    if bare:
+        args.append("--bare")
+    control = tmp_path / "control"
+    git(tmp_path, *args, str(control))
+    reference = (control if bare else control / ".git") / "seen"
+    repo = tmp_path / "cache"
+    result = git(tmp_path, *args, str(repo), env=env, check=False)
+    assert result.returncode == 0, result.stderr
+    git_dir = repo if bare else repo / ".git"
+    assert (git_dir / "HEAD").read_text().startswith("ref: refs/heads/")
+    # Older Git versions do not run reference-transaction during init.
+    if reference.exists():
+        seen = (git_dir / "seen").read_text()
+        assert seen == reference.read_text()
+        rejected = git(tmp_path, *args, "denied", env=dict(env, VETO="1"), check=False)
+        assert rejected.returncode != 0
+        denied = tmp_path / "denied"
+        rejected_dir = denied if bare else denied / ".git"
+        assert not (rejected_dir / "HEAD").exists()
+        assert "prepared" in (rejected_dir / "seen").read_text()
+
+        # An explicit hooksPath must still win over a template veto.
+        hooks = tmp_path / "custom"
+        hooks.mkdir()
+        inherited = dict(os.environ, GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="core.hooksPath",
+                         GIT_CONFIG_VALUE_0=str(hooks), VETO="1")
+        git(tmp_path, *args, "custom-repo", env=claude_launch_policy(TERMS, inherited)[1])
+
+
+def test_reference_hook_outside_repository_still_rejects(tmp_path):
+    result = subprocess.run(
+        [sys.executable, "-m", "cao_control_plane.publication_guard",
+         "git", "reference-transaction", "prepared"],
+        cwd=tmp_path, env=dict(guarded_env(), GIT_DIR=str(tmp_path)),
+        input="0" * 40 + " ref:refs/heads/main HEAD\n",
+        text=True, capture_output=True, check=False,
+    )
+    assert result.returncode == 2 and "Publication blocked" in result.stderr
+
+
 def test_original_git_hook_and_inherited_config_preserved(repository):
     hooks = repository / "existing-hooks"
     hooks.mkdir()

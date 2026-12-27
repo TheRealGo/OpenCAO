@@ -18,7 +18,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from .artifact_preservation_edge import OwnerPrivateArtifactPreservation
 from .canonical import canonical_sha256 as _digest
@@ -48,22 +48,27 @@ from .goal_packets import (
     goal_packet_digest,
     task_packet_digest,
 )
+from .provider_models import MANAGED_REASONING_EFFORTS as _MANAGED_REASONING_EFFORTS
 from .provider_models import model_identifier
-from .purpose_continuation import worker_summary_tx
+from .purpose_continuation import progress_tx, worker_summary_tx
 from .requester_escalation import requester_escalation_tx, system_recovery_tx
 from .security import (
     canonical_json,
     matches,
     redact_control_plane_secrets,
-    split_label_comparisons,
+    split_non_path_slashes,
 )
 from .supervision_control import pause_view_tx
 from .worker_purpose import (
+    CONTRIBUTION_KEY,
     purpose_display_text,
     purpose_row_view,
     readable_worker_purpose_tx,
     work_purpose_tx,
 )
+
+if TYPE_CHECKING:
+    from .dashboard_purpose import CardNote
 
 _FORMAT = "cao-control-plane-projection/v1"
 _TERMINAL_RUNTIME_STATES = ("stopped", "failed", "missing")
@@ -110,7 +115,6 @@ _OPERATOR_REPORT_KINDS = frozenset(
     {"progress", "question", "blocker", "artifact", "completion_claim", "worker_output"}
 )
 _MANAGED_RUNNER_ADAPTERS = frozenset({"codex-app-server", "claude"})
-_MANAGED_REASONING_EFFORTS = frozenset({"low", "medium", "high", "xhigh", "max", "ultra"})
 _RECOVERY_ACTIONS = frozenset(
     {
         "dispose_continue_or_correct",
@@ -321,7 +325,14 @@ def build_operator_snapshot(
         connection.execute("BEGIN")
         try:
             authority = _authority_projection(connection)
-            workers = _operator_workers_projection(connection)
+            from .card_requests import inventory
+            from .dashboard_purpose import read_notes
+
+            workers = _operator_workers_projection(connection, notes=read_notes(database.settings.state_dir))
+            cards = inventory(connection, database.settings)
+            for worker in workers:
+                if worker["principal_id"] in cards:
+                    worker["card_request"] = cards[worker["principal_id"]][0]
             worker_ids = [
                 worker["principal_id"] for worker in workers
                 if worker["operator_scope"] == "production"
@@ -1405,6 +1416,7 @@ def _work_items_projection(
                ) AS provider_retry_after_at,
                goal.title AS operator_work_title,
                goal.objective AS operator_objective,
+               goal.metadata_json AS operator_goal_metadata,
                goal.packet_json AS operator_goal_packet_json,
                a.completion_claim_json AS current_completion_claim_json,
                (
@@ -1608,7 +1620,8 @@ def _work_items_projection(
                     "work_title": sanitize_operator_text(row["operator_work_title"]),
                     "objective_summary": sanitize_operator_text(row["operator_objective"]),
                     "purpose_text": _operator_work_purpose_text(
-                        connection, str(row["id"]), int(row["goal_version"])
+                        connection, str(row["id"]), int(row["goal_version"]),
+                        (_json_object(row["operator_goal_metadata"]) or {}).get(CONTRIBUTION_KEY),
                     ),
                     "objective_text": sanitize_operator_text(
                         row["operator_objective"], limit=None, collapse_whitespace=False
@@ -1801,18 +1814,21 @@ def _snapshot(
 
 
 def _operator_work_purpose_text(
-    connection: sqlite3.Connection, work_item_id: str, goal_version: int
+    connection: sqlite3.Connection, work_item_id: str, goal_version: int,
+    contribution: Mapping[str, Any] | None = None,
 ) -> str | None:
     try:
         purpose = work_purpose_tx(connection, work_item_id, goal_version)
     except (ConflictError, TypeError, ValueError):
         return None
     return sanitize_operator_text(
-        purpose_display_text(purpose), limit=None, collapse_whitespace=False
+        purpose_display_text(purpose, contribution=contribution), limit=None, collapse_whitespace=False
     )
 
 
-def _operator_workers_projection(connection: sqlite3.Connection) -> list[dict[str, Any]]:
+def _operator_workers_projection(
+    connection: sqlite3.Connection, *, notes: dict[tuple[str, int], CardNote] | None = None,
+) -> list[dict[str, Any]]:
     """Project every Worker as a first-class, scope-bearing inventory row.
 
     This projection is still internal to the Control Plane and therefore keeps
@@ -1906,14 +1922,25 @@ def _operator_workers_projection(connection: sqlite3.Connection) -> list[dict[st
                 ),
             }
         scope = str(row["operator_scope"] or "unclassified")
+        progress = progress_tx(connection, purpose, None) or {}
+        card = {}
+        if notes is not None and scope == "production" and purpose and progress:
+            from .dashboard_purpose import purpose_card_tx
+
+            card = purpose_card_tx(connection, purpose, progress, notes)
         raw_label = sanitize_operator_text(row["operator_label"])
         label = raw_label if raw_label else None
         workers.append(
             {
                 "principal_id": str(row["principal_id"]),
+                **card,
                 "worker_purpose": purpose,
                 "purpose_status": purpose_status,
                 "purpose_supervision": worker_summary_tx(connection, str(row["worker_thread_id"] or "")),
+                "purpose_verdicts": {
+                    key: {"verdict": item["verdict"]}
+                    for key, item in progress.get("criteria", {}).items()
+                },
                 "operator_scope": scope,
                 "operator_label": label,
                 "principal_enabled": bool(row["principal_enabled"]),
@@ -2504,14 +2531,14 @@ def sanitize_operator_text(
     if not isinstance(value, str):
         return None
     normalized = unicodedata.normalize("NFKC", value)
-    if collapse_whitespace:
-        normalized = " ".join(normalized.split())
     normalized = str(redact_control_plane_secrets(normalized))
     normalized = _OPERATOR_URL.sub("[uri-redacted]", normalized)
     normalized = "/".join(
         _OPERATOR_PATH.sub("[path-redacted]", part)
-        for part in split_label_comparisons(normalized)
+        for part in split_non_path_slashes(normalized)
     )
+    if collapse_whitespace:
+        normalized = " ".join(normalized.split())
     normalized = _OPERATOR_SECRET.sub("[secret-redacted]", normalized)
     normalized = _OPERATOR_GITHUB_TOKEN.sub("[secret-redacted]", normalized)
     normalized = _OPERATOR_INTERNAL_ID.sub("[internal-id-redacted]", normalized)
@@ -4863,6 +4890,35 @@ def _delivery_violations(
                 delivery.recipient_attachment_id IS NOT work.supervisor_attachment_id
             WHEN message.kind = 'system' AND json_valid(message.payload_json) THEN
                 CASE json_extract(message.payload_json, '$.action')
+                WHEN 'assignment_review' THEN NOT EXISTS (
+                    SELECT 1 FROM messages source
+                    JOIN message_deliveries origin ON origin.message_id = source.id
+                    WHERE source.id = message.causation_id AND source.sequence < message.sequence
+                      AND message.idempotency_key = 'assignment-review:' || source.id
+                      AND json_extract(message.payload_json, '$.reason') = 'supervision_action_missing'
+                      AND message.sender_id = delivery.recipient_id AND origin.recipient_id = delivery.recipient_id
+                      AND origin.recipient_attachment_id = delivery.recipient_attachment_id
+                      AND origin.delivered_at IS NOT NULL
+                      AND (origin.state IN ('handled', 'acknowledged') OR (
+                          -- A later recovery can retire an acknowledged source.
+                          -- Verify its state at review creation by event order.
+                          origin.state='dead' AND origin.acknowledged_at IS NOT NULL
+                          AND EXISTS (
+                              SELECT 1 FROM events ack
+                              JOIN events issued ON issued.aggregate_type='message'
+                                AND issued.aggregate_id=message.id AND issued.event_type='message.created'
+                                AND issued.actor_id=delivery.recipient_id AND issued.sequence>ack.sequence
+                              JOIN events retired ON retired.aggregate_type='message'
+                                AND retired.aggregate_id=source.id AND retired.event_type='message.delivery_superseded'
+                                AND retired.actor_id=origin.recipient_id AND retired.sequence>issued.sequence
+                              WHERE ack.aggregate_type='message' AND ack.aggregate_id=source.id
+                                AND ack.event_type='message.acknowledged' AND ack.actor_id=origin.recipient_id
+                          )
+                      ))
+                      AND CASE WHEN json_valid(source.payload_json)
+                               THEN coalesce(json_extract(source.payload_json, '$.action'), '') <> 'assignment_review'
+                               ELSE 0 END
+                )
                 WHEN 'purpose_observation_due' THEN NOT EXISTS (
                     SELECT 1 FROM events h
                     WHERE h.id = message.causation_id AND h.event_type = 'cao.timed_observation_handed_over'
@@ -4871,6 +4927,45 @@ def _delivery_violations(
                       AND h.actor_id = message.sender_id AND h.actor_id = delivery.recipient_id
                       AND json_extract(h.data_json, '$.to_attachment_id') = delivery.recipient_attachment_id
                 )
+                WHEN 'worker_start_diagnosed' THEN NOT EXISTS (
+                    SELECT 1 FROM events diagnosis
+                    JOIN attempts a ON a.id=diagnosis.aggregate_id
+                    JOIN work_items w ON w.id=a.work_item_id
+                    WHERE diagnosis.sequence=CAST(substr(message.idempotency_key,
+                        length('worker-start-diagnosed:') + instr(substr(message.idempotency_key,
+                            length('worker-start-diagnosed:') + 1), ':') + 1) AS INTEGER)
+                      AND message.idempotency_key='worker-start-diagnosed:' || a.id || ':' || diagnosis.sequence
+                      AND diagnosis.event_type='attempt.provider_start_diagnosed'
+                      AND diagnosis.aggregate_type='attempt'
+                      AND json_extract(diagnosis.data_json,'$.probe_stage')='provider_capacity'
+                      AND json_extract(diagnosis.data_json,'$.reason_code')=json_extract(message.payload_json,'$.provider_capacity')
+                      AND w.managed_worker_thread_id=json_extract(message.payload_json,'$.worker_thread_id')
+                      AND w.supervisor_id=message.sender_id AND message.sender_id=delivery.recipient_id
+                      AND delivery.recipient_attachment_id IN (
+                          WITH RECURSIVE successors(id) AS (
+                              SELECT w.supervisor_attachment_id
+                              UNION
+                              SELECT json_extract(h.data_json,'$.to_attachment_id')
+                              FROM successors JOIN events h ON h.aggregate_id=successors.id
+                              WHERE h.event_type='cao.supervision_handed_over'
+                                AND h.aggregate_type='cao_session_attachment'
+                                AND h.actor_id=w.supervisor_id AND h.sequence<diagnosis.sequence
+                          )
+                          SELECT id FROM successors WHERE id<>w.supervisor_attachment_id
+                            AND NOT EXISTS (SELECT 1 FROM events later
+                                WHERE later.aggregate_id=successors.id AND later.actor_id=w.supervisor_id
+                                  AND later.event_type='cao.supervision_handed_over'
+                                  AND later.aggregate_type='cao_session_attachment'
+                                  AND later.sequence<diagnosis.sequence)
+                      )
+                )
+                WHEN 'dashboard_request' THEN
+                    delivery.recipient_attachment_id IS NULL
+                    OR delivery.recipient_attachment_id IS NOT json_extract(message.payload_json, '$.target_attachment')
+                    OR message.causation_id IS NOT ('card:' || json_extract(message.payload_json, '$.worker_thread_id'))
+                    OR message.idempotency_key IS NOT ('card:' || json_extract(message.payload_json, '$.card_ref'))
+                    OR NOT EXISTS (SELECT 1 FROM principals sender
+                                   WHERE sender.id=message.sender_id AND sender.role='dashboard')
                 WHEN 'cao_command_result_available' THEN
                     message.sender_id <> delivery.recipient_id OR delivery.recipient_attachment_id IS NULL
                     OR message.idempotency_key IS NOT (

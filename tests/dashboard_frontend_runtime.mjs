@@ -39,6 +39,10 @@ class Element {
   setAttribute(name, value) {
     this.attributes.set(name, value);
   }
+
+  removeAttribute(name) {
+    this.attributes.delete(name);
+  }
 }
 
 const elements = new Map();

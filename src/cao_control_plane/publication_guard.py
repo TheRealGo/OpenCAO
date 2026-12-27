@@ -113,10 +113,21 @@ def _previous_hook(name: str, args: list[str], stdin: str) -> int:
     )
     if configured.returncode not in (0, 1):
         raise PublicationRejected(_UNREADABLE)
-    directory = configured.stdout.strip() if configured.returncode == 0 else _git(
-        "rev-parse", "--git-path", "hooks", env=env
-    ).strip()
-    path = Path(directory) / name
+    if configured.returncode == 0:
+        directory = Path(configured.stdout.strip())
+    elif (
+        name == "reference-transaction"
+        and (git_dir := env.get("GIT_DIR"))
+        and re.fullmatch(r"0+ ref:refs/heads/\S+ HEAD\n?", stdin)
+        and (Path(git_dir) / "config").is_file()
+        and not (Path(git_dir) / "commondir").exists()
+    ):
+        # During git init the first HEAD transaction precedes repository
+        # discovery: even at "committed", objects/ may not exist yet.
+        directory = Path(env.get("GIT_COMMON_DIR", git_dir)) / "hooks"
+    else:
+        directory = Path(_git("rev-parse", "--git-path", "hooks", env=env).strip())
+    path = directory / name
     if path.resolve() == (_HOOKS / name).resolve():
         raise PublicationRejected(_UNREADABLE)
     if not path.is_file() or not os.access(path, os.X_OK):

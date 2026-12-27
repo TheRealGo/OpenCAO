@@ -199,6 +199,11 @@ def test_a2a_managed_assignment_uses_the_exact_logical_thread_pair(system):
                     "managedWorkerThreadId": ids["thread_id"],
                     "managedWorkerThreadGeneration": 1,
                     "expectedPurposeVersion": 1,
+                    "prediction": "The first generation queues the task in its own session.",
+                    "purposeContribution": {
+                        "criterion_ids": ["reliability"],
+                        "reason": "Verify dispatch to the assigned session.",
+                    },
                     "acceptance": ["The generation-1 Assignment stays queued."],
                 },
             },
@@ -206,6 +211,10 @@ def test_a2a_managed_assignment_uses_the_exact_logical_thread_pair(system):
         },
     )
     work = system["service"].get_work(str(task["metadata"]["workItemId"]))
+    assert work["purpose_contribution"]["prediction"] == (
+        "The first generation queues the task in its own session."
+    )
+    assert work["purpose_contribution"]["reason"] == "Verify dispatch to the assigned session."
     exact = system["service"].db.fetchone(
         """
         SELECT work.managed_worker_thread_id,

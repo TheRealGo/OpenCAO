@@ -775,3 +775,48 @@ def test_actual_recall_failure_preserves_public_work_and_reasoner_lease(
         assert memory["history"]["boundary_count"] == 1
         assert memory["recall_status"] == "unavailable" and memory["recall"] is None
         assert "unavailable-memory-index" not in json.dumps(result)
+
+
+def test_equivalent_recall_consolidates_across_sessions_without_new_work(memory_protocol_case):
+    from cao_control_plane.models import CloseCAOConversationInput
+
+    case = memory_protocol_case
+    service = case["service"]
+
+    def save(title, cue):
+        return _success(_call(case, "cao_remember_memory", {
+            "work_item_id": case["work"]["id"], "primary_abstraction": title,
+            "scope": "project", "cue_anchors": [cue], "value": "Observe the visible result.",
+            "idempotency_key": cue,
+        }))["memory_id"]
+
+    a = save("窓の表示を確認する", "windowcheck")
+    b = save("座標に加え表示を調べる", "occlusion")
+    c = save("窓の遮蔽を見落とさない", "foreground")
+    other = save("窓の操作権限を確認する", "permission")
+    service.close_cao_conversation(case["actor"], CloseCAOConversationInput(idempotency_key="transfer"))
+    successor = {**case, **_attached(service, "consolidate")}
+    args = dict(scope="project", memory_id=a, expected_revision=1, merge_from={b: 1, c: 1},
+                primary_abstraction="窓の表示を確認する", cue_anchors=["visibility"],
+                value="Confirm visibility, including occlusion.", idempotency_key="consolidate")
+    for key in (a, b, c):
+        assert _success(_call(successor, "cao_read_memory", {
+            "memory_id": key, "expected_revision": 1,
+        }))["complete"]
+    saved = _success(_call(successor, "cao_remember_memory", args))
+    assert saved["revision"] == 2 and saved["memory_id"] == a
+    assert _success(_call(successor, "cao_remember_memory", args)) == saved
+    service.db.initialize()
+    for query in ("windowcheck", "occlusion", "foreground", "座標に加え表示を調べる"):
+        hits = _success(_call(successor, "cao_search_memories", {"query": query}))["memories"]
+        assert hits[0]["memory_id"] == a
+        assert all(x["memory_id"] not in (b, c) and "source_work_item_id" not in x for x in hits)
+    assert _success(_call(successor, "cao_search_memories", {"query": "permission"}))["memories"][0]["memory_id"] == other
+    merged = _success(_call(successor, "cao_read_memory", {"memory_id": a, "expected_revision": 2}))
+    assert merged["content"] == args["value"] and merged["merged_from"] == {b: 1, c: 1}
+    for key in (a, b, c):
+        old = _success(_call(successor, "cao_read_memory", {"memory_id": key, "expected_revision": 1}))
+        assert old["content"] == "Observe the visible result."
+        if key != a:
+            assert old["lifecycle_state"] == "superseded" and old["merged_into"] == a
+    assert service.db.fetchone("SELECT count(*) FROM work_items")[0] == 1

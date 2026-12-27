@@ -17,6 +17,7 @@ class Element {
   replaceChildren(...nodes) { this.children = nodes; }
   setAttribute(key, value) { this.attributes.set(key, value); }
   removeAttribute(key) { this.attributes.delete(key); }
+  setCustomValidity(message) { this.validationMessage = message; }
   getAttribute(key) { return this.attributes.get(key); }
   set innerHTML(_) { throw new Error("Untrusted text must never become HTML"); }
 }
@@ -76,6 +77,25 @@ const idleWorker = api.workerCard({ worker_label: "Reliability Worker", purpose_
   purpose_status: "defined", current_work_items: [] });
 assert.match(text(idleWorker), /業務の目的/);
 assert.match(text(idleWorker), /Keep the service reliable/);
+const purposeItem = {
+  worker_label: "Offline editor", purpose_text: "Original contract",
+  purpose_card: {purpose: "Keep edits", outcome: "Changes survive reconnect",
+    conditions: [{verdict: "unmet", condition: "Offline edits", evidence: "An edit is missing",
+      required: "Compare versions", tasks: [{title: "Replay <script>", reason: "Locate the gap"}]},
+      {verdict: "met", condition: "Deletion", evidence: "Verified", required: "Check deletes", tasks: []},
+      {verdict: "unverified", condition: "Notifications", evidence: "", required: "Inspect notices", tasks: []}],
+    next_decision: "Investigate the gap"},
+};
+const purposeCard = api.workerCard(purposeItem);
+assert.match(text(purposeCard, true), /大目的.*Keep edits.*到達状態.*達成条件.*1 \/ 3 達成.*未達.*Offline edits.*達成.*Deletion.*未確認.*Notifications.*残課題と次の判断.*Investigate the gap/s);
+assert.doesNotMatch(text(purposeCard, true), /Replay|Original contract/);
+const firstCondition = find(purposeCard, n => n.className === "purpose-condition");
+firstCondition.open = true;
+firstCondition.ontoggle();
+assert.match(text(firstCondition, true), /判定の根拠.*An edit is missing.*必要な証拠.*Compare versions.*Replay <script>.*狙い.*Locate the gap/s);
+assert.doesNotMatch(text(firstCondition, true), /Verified|Deletion/);
+assert.match(text(api.workerCard(purposeItem), true), /Locate the gap/);
+assert.match(text(purposeCard), /Original contract/);
 const unsetWorker = api.workerCard({ worker_label: "Unassigned Worker", current_work_items: [work] });
 assert.match(text(unsetWorker), /業務の目的は未登録です/);
 const connectionWait = api.workerCard({ worker_label: "Waiting Supervisor",
@@ -179,3 +199,131 @@ for (const status of ["worker_busy", "ready", "assigned", "assigned_busy", "pend
   else assert.ok(elements.get("reader-status").textContent.includes(" · ", "0件の記録 · 古い順".length));
 }
 console.log("Reading, pagination, selection races and native session availability passed.");
+
+sandbox.Option = class { constructor(label, value) { this.label = label; this.value = value; } };
+const card = { worker_label:"Sample", card_ref:"a".repeat(64), current_work_items:[] };
+const draw = (group, item) => api.renderSnapshot({can_request:true, operator:{[group]:[item]}});
+const node = id => document.getElementById(id);
+function checkGroups(populated = "") {
+  for (const id of ["cao-processing", "user-confirmation", "stopped-or-failed", "working", "ready"]) {
+    const hasCard = id === populated;
+    assert.equal(node(id + "-link").hidden, false, id);
+    assert.equal(node(id + "-count").textContent, hasCard ? "1" : "0", id);
+    assert.equal(node(id + "-section").hidden, !hasCard, id);
+    assert.equal(node(id + "-link").getAttribute("href"), hasCard ? "#" + id + "-section" : undefined, id);
+  }
+  assert.equal(node("empty-current").hidden, Boolean(populated));
+}
+api.renderSnapshot({operator:{}});
+checkGroups();
+draw("working",card);
+checkGroups("working");
+node("request-dialog").showModal = () => {};
+node("request-dialog").close = () => {};
+const before = requests.length;
+const waitButton = find(node("working"), el => el.className === "request-wait");
+assert.equal(waitButton.textContent, "待機");
+assert.equal(waitButton.getAttribute("aria-label"), "Sample 待機");
+node("working").children[0].ondragstart({dataTransfer:{setData(){}}});
+node("ready-link").ondrop({preventDefault(){}});
+assert.equal(node("request-choice").value, "wait");
+assert.equal(node("request-choice").children.find(option => option.value === "wait").label, "待機");
+assert.match(node("request-help").textContent, /次の報告/);
+assert.equal(requests.length,before);
+assert.equal(node("working").children.length,1);
+node("request-cancel").onclick();
+draw("working",{...card,request_status:"pending",card_action:"wait"});
+assert.match(text(node("working")), /待機 · CAO対応待ち/);
+assert.equal(node("working").children[0].draggable,undefined);
+draw("ready",card);
+checkGroups("ready");
+assert.equal(node("working").children.length,0);
+assert.equal(node("ready").children.length,1);
+
+assert.equal(node("worker-count").textContent, "1");
+assert.equal(node("working-count").textContent, "0");
+assert.equal(node("ready-count").textContent, "1");
+const readyCard = node("ready").children[0];
+const checkbox = find(readyCard, el => el.type === "checkbox");
+checkbox.checked = true;
+checkbox.onchange();
+assert.equal(node("request-batch").disabled, false);
+assert.match(node("request-batch").textContent, /1件/);
+readyCard.ondragstart({ dataTransfer: { setData() {} } });
+node("working-link").ondragover({preventDefault() {}});
+assert.equal(node("working-link").getAttribute("data-drop"), "true");
+node("working-link").ondrop({preventDefault() {}});
+assert.equal(node("working-link").getAttribute("data-drop"), undefined);
+assert.equal(node("request-choice").value, "start");
+node("request-cancel").onclick();
+find(readyCard, el => el.className === "request-finish").onclick();
+assert.equal(node("request-send").textContent, "クローズを依頼");
+assert.match(node("request-help").textContent, /未完了/);
+node("request-choice").value = "comment";
+node("request-choice").onchange();
+assert.equal(node("request-note").required, true);
+assert.equal(node("request-send").textContent, "CAOへ送信");
+node("request-cancel").onclick();
+assert.equal(requests.length, before);
+api.renderSnapshot({operator:{ready:[card]}});
+assert.equal(node("request-tools").hidden, true);
+checkGroups("ready");
+assert.equal(node("ready").children[0].draggable, undefined);
+api.renderSnapshot({can_request:true, operator:{
+  working:[card], ready:[{...card, card_ref:"b".repeat(64)}],
+}});
+node("working").children[0].ondragstart({dataTransfer:{setData(){}}});
+node("ready-section").ondrop({preventDefault(){}});
+assert.equal(node("request-choice").value, "wait");
+node("request-cancel").onclick();
+assert.equal(requests.length, before);
+// A drop from the end of a long list is a single-card request, even with a batch selected.
+const longList = Array.from({length:40}, (_, i) => ({
+  ...card, worker_label:"Worker " + (i + 1), card_ref:(i + 1).toString(16).padStart(64,"0"),
+}));
+const drag = row => row.ondragstart({dataTransfer:{setData(){}}});
+const board = node("current-workers");
+for (const [source, target, action] of [["ready","working","start"],["working","ready","wait"]]) {
+  api.renderSnapshot({can_request:true, operator:{[source]:longList}});
+  const rows = node(source).children;
+  const first = find(rows[0], el => el.type === "checkbox");
+  first.checked = true;
+  first.onchange();
+  const last = rows.at(-1);
+  const zone = node(target + "-drop");
+  assert.equal(node(target + "-section").hidden, true);
+  drag(last);
+  assert.equal(board.getAttribute("data-dragging"), "true");
+  zone.ondragover({preventDefault(){}});
+  assert.equal(zone.getAttribute("data-drop"), "true");
+  last.ondragend();
+  assert.equal(board.getAttribute("data-dragging"), undefined);
+  assert.equal(zone.getAttribute("data-drop"), undefined);
+  drag(last);
+  zone.ondrop({preventDefault(){}});
+  assert.equal(board.getAttribute("data-dragging"), undefined);
+  assert.equal(node("request-names").textContent, "Worker 40");
+  assert.equal(node("request-choice").value, action);
+  assert.equal(node(source).children.at(-1), last);
+  assert.equal(node(target).children.length, 0);
+  node("request-cancel").onclick();
+  find(last, el => el.className === "request-" + action).onclick();
+  assert.equal(node("request-choice").value, action);
+  assert.equal(node("request-names").textContent, "Worker 40");
+  node("request-cancel").onclick();
+}
+draw("ready", card);
+drag(node("ready").children[0]);
+draw("ready", {...card,request_status:"pending"});
+assert.equal(board.getAttribute("data-dragging"), undefined);
+draw("ready", card);
+drag(node("ready").children[0]);
+api.renderSnapshot({operator:{ready:[card]}});
+assert.equal(board.getAttribute("data-dragging"), undefined);
+assert.equal(requests.length, before);
+for (const id of ["cao-processing", "user-confirmation", "stopped-or-failed"]) {
+  draw(id.replaceAll("-", "_"), card);
+  checkGroups(id);
+}
+api.renderSnapshot({can_request:true, operator:{}});
+checkGroups();

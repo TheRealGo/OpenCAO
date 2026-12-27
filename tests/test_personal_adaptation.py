@@ -49,15 +49,21 @@ def _event(name="UserPromptSubmit", **changes):
     }
 
 
-def test_calm_correction_is_pending_before_model_and_stop_recovers_omission(store):
-    response = store.hook(_event(), "local-adaptation")
-    context = response["hookSpecificOutput"]["additionalContext"]
-    assert "calmly expressed corrections" in context
-    pending = store.pending("native-owner")
-    assert len(pending) == 1 and pending[0]["id"] in context
-    continuation = store.hook(_event("Stop", stop_hook_active=False), "local-adaptation")
-    assert continuation["decision"] == "block" and pending[0]["id"] in continuation["reason"]
-    assert len(store.pending("native-owner")) == 1
+@pytest.mark.parametrize("prompt", ["review results", "Remember to verify review results.", "変更点を教えて"])
+def test_personal_adaptation_is_explicit_only(store, monkeypatch, prompt):
+    _record(store)
+    monkeypatch.setattr("cao_control_plane.adaptation.cao_hook_source", lambda *_: "requester")
+
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("native hooks must not intake, fetch or retrieve personal rules")
+
+    monkeypatch.setattr(store, "recall", forbidden)
+    monkeypatch.setattr(store, "intake", forbidden)
+    monkeypatch.setattr("cao_control_plane.adaptation.recover_native", forbidden)
+    for kind in ("UserPromptSubmit", "Stop", "SessionStart", "PostCompact"):
+        assert run_native_hook(store, _event(kind, prompt=prompt), None, "local-adaptation") == {}
+    assert not store.pending("native-owner")
+    assert not store.pending_native("native-owner")
 
 
 def test_capture_receipt_requires_a_real_verified_write_and_same_session(store):
@@ -75,7 +81,6 @@ def test_capture_receipt_requires_a_real_verified_write_and_same_session(store):
     )
     assert receipt["capsule_ids"] == ["review-evidence"]
     assert store.pending("native-owner") == []
-    assert store.hook(_event("Stop"), "local-adaptation") == {}
 
 
 def test_altered_or_retired_capsule_cannot_settle_capture(store):
@@ -100,40 +105,17 @@ def test_no_rule_requires_explicit_reason_and_erases_temporary_source(store):
     assert not store.capsules.exists()
 
 
-def test_restart_and_compaction_preserve_pending_without_repeating_capture(store):
-    event = _event()
-    store.hook(event, "local-adaptation")
-    store.hook(event, "local-adaptation")
+def test_old_receipts_survive_without_hook_prompts_or_automatic_recovery(store, monkeypatch):
+    old = store.intake("native-owner", "turn-a", "A preference entered before the update")
+    with store.transaction() as db:
+        db.execute("INSERT INTO native_inputs VALUES('native-owner', 'turn-old', 'pending')")
+    monkeypatch.setattr("cao_control_plane.adaptation.cao_hook_source", lambda *_: "requester")
     reopened = AdaptationStore(store.root)
-    assert len(reopened.pending("native-owner")) == 1
-    for kind in ("SessionStart", "PostCompact"):
-        response = reopened.hook(_event(kind), "local-adaptation")
-        assert "survived interruption" in response["hookSpecificOutput"]["additionalContext"]
+    for kind in ("SessionStart", "PostCompact", "Stop", "UserPromptSubmit"):
+        assert run_native_hook(reopened, _event(kind), None, "local-adaptation") == {}
+    assert [r["id"] for r in reopened.pending("native-owner")] == [old]
+    assert reopened.pending_native("native-owner") == ["turn-old"]
     assert reopened.pending("other-owner") == []
-
-
-def test_one_continuation_per_native_turn_and_continuation_is_not_feedback(store):
-    store.hook(_event(), "local-adaptation")
-    first = store.hook(_event("Stop"), "local-adaptation")
-    repeated = store.hook(_event("Stop"), "local-adaptation")
-    assert "decision" not in repeated and "unprocessed" in repeated["systemMessage"]
-    store.hook(_event(turn_id="continuation-turn", prompt=first["reason"]), "local-adaptation")
-    assert len(store.pending("native-owner")) == 1
-    assert store.hook(_event("Stop", turn_id="continuation-turn"), "local-adaptation") == {}
-    store.hook(
-        _event(turn_id="later-user-turn", prompt="A new concrete correction"), "local-adaptation"
-    )
-    assert len(store.pending("native-owner")) == 2
-    assert (
-        store.hook(_event("Stop", turn_id="later-user-turn"), "local-adaptation")["decision"]
-        == "block"
-    )
-
-
-def test_auto_wake_does_not_continue_an_older_unprocessed_user_turn(store):
-    store.hook(_event(), "local-adaptation")
-    assert store.hook(_event("Stop", turn_id="automatic-wake"), "local-adaptation") == {}
-    assert len(store.pending("native-owner")) == 1
 
 
 def test_steered_inputs_in_one_turn_are_independent_and_concurrent_repeats_deduplicate(store):
@@ -202,19 +184,12 @@ def test_recall_uses_primary_and_cues_not_rich_rule_and_excludes_archived_scopes
     assert store.recall("review results")["capsules"] == []
 
 
-def test_record_then_next_user_prompt_supplies_rule_for_judgment(store):
-    store.hook(_event(), "local-adaptation")
-    feedback = store.pending("native-owner")[0]["id"]
-    _record(store, feedback_id=feedback, session="native-owner")
-    store.resolve(feedback, "native-owner", "captured", "Used original evidence")
-    response = store.hook(
-        _event(turn_id="turn-b", prompt="Review results from this completion claim"),
-        "local-adaptation",
-    )
-    context = response["hookSpecificOutput"]["additionalContext"]
-    assert "Read the original evidence before accepting a result." in context
-    assert "lower priority than current explicit instructions" in context
-    assert "never external-effect authority" in context
+def test_skill_can_record_and_recall_without_feedback_id(store, capsys):
+    _record(store)
+    assert main(["--root", str(store.root), "recall", "Review results"]) == 0
+    [saved] = json.loads(capsys.readouterr().out)["capsules"]
+    assert saved["id"] == "review-evidence"
+    assert not store.pending("native-owner")
 
 
 def test_japanese_correction_recalls_a_rule_without_identical_sentence_or_spaces(store):
@@ -316,7 +291,7 @@ def test_cli_existing_writer_arguments_and_config_are_reviewable(store, capsys, 
     assert json.loads(capsys.readouterr().out)["id"] == "concise-status"
     assert main(["--root", str(store.root), "hooks-config"]) == 0
     config = json.loads(capsys.readouterr().out)
-    assert set(config["hooks"]) == {"UserPromptSubmit", "Stop", "SessionStart", "PostCompact"}
+    assert set(config["hooks"]) == {"UserPromptSubmit", "Stop"}
     assert not (store.root / "hooks.json").exists()
     monkeypatch.setattr("sys.stdin", io.StringIO('{"secret": "never echoed"}'))
     assert main(["--root", str(store.root), "hook"]) == 0
@@ -341,7 +316,7 @@ def test_native_hook_is_scoped_to_active_cao_and_cannot_inject_into_worker(syste
     assert service.db.commit_generation() == before
 
 
-def test_untrusted_delivery_label_alone_does_not_suppress_feedback(system, monkeypatch):
+def test_untrusted_delivery_label_alone_does_not_trigger_supervision(system, monkeypatch):
     from conftest import attach_cao_session_with_peer, current_cao_session_attachment
 
     service = system["service"]
@@ -355,7 +330,7 @@ def test_untrusted_delivery_label_alone_does_not_suppress_feedback(system, monke
     )
 
 
-def test_exact_delivered_notification_is_skipped_but_added_feedback_is_not(system, monkeypatch):
+def test_exact_delivery_only_is_treated_as_a_notification(system, monkeypatch):
     from test_cao_notification_queue import _queued_output
 
     service = system["service"]
@@ -374,6 +349,85 @@ def test_exact_delivered_notification_is_skipped_but_added_feedback_is_not(syste
     assert cao_hook_allowed(_event(session_id="output-supervisor", prompt=prompt), None)
 
 
+@pytest.mark.parametrize("order", ["early", "confirmed", "unconfirmed", "retry", "reattached"])
+def test_stop_verifies_the_original_notification_delivery(system, store, monkeypatch, tmp_path, order):
+    from test_managed_worker_command_admission import _attached, _new_thread
+    from test_purpose_continuation import _card_notice, _handle, _same_project_conversation
+
+    from cao_control_plane.mcp import MCPServer
+    from cao_control_plane.runtime import render_message
+
+    service = system["service"]
+    actor = _attached(service, suffix="order")
+    _same_project_conversation(service, actor, suffix="other")
+    thread = _new_thread(service, actor, tmp_path, suffix="order")
+    server = MCPServer(service)
+    message = _card_notice(system, actor, thread, "high")
+    row = service.db.fetchone("SELECT * FROM messages WHERE id=?", (message,))
+    prompt = render_message(service._message_view(row))
+    monkeypatch.setattr(Settings, "load", classmethod(lambda cls, path=None: service.settings))
+    session = "managed-command-admission-order"
+
+    def submit(turn, text, recipient=session):
+        event = _event(session_id=recipient, turn_id=turn, prompt=text)
+        assert run_native_hook(store, event, None) == {}
+
+    def stop(turn="original"):
+        return run_native_hook(store, _event("Stop", session_id=session, turn_id=turn), None)
+
+    # Model the dispatcher transitions without a provider or a live socket.
+    submit("still-queued", prompt)
+    service.db.execute(
+        "UPDATE message_deliveries SET state='dispatched' WHERE message_id=?", (message,)
+    )
+    submit("edited", prompt + " changed")
+    submit("other", prompt, "retained-checkpoint-other")
+    submit("ordinary", "Please check progress.")
+    if order != "confirmed":
+        submit("original", prompt)
+        assert stop() == {}
+        with store.transaction() as c:
+            assert not c.execute("SELECT 1 FROM notification_turns").fetchone()
+            pending, = c.execute("SELECT * FROM pending_notifications").fetchall()
+            assert pending["turn_id"] == "original" and pending["message_id"] == message
+            assert prompt not in str(dict(pending))
+        if order == "unconfirmed":
+            assert stop() == {}
+            return
+    if order == "retry":
+        service.db.execute(
+            "UPDATE message_deliveries SET generation=generation+1 WHERE message_id=?", (message,)
+        )
+    if order == "reattached":
+        service.db.execute(
+            "UPDATE cao_session_attachments SET generation=generation+1 WHERE id=?",
+            (actor["_cao_attachment_id"],),
+        )
+    service.db.execute(
+        "UPDATE message_deliveries SET state='delivered',delivered_at=created_at WHERE message_id=?",
+        (message,),
+    )
+    if order == "confirmed":
+        submit("original", prompt)
+    if order in {"retry", "reattached"}:
+        assert stop() == {}
+        with store.transaction() as c:
+            assert not c.execute("SELECT 1 FROM notification_turns").fetchone()
+        return
+    assert _handle(server, actor, message)["assignment_review"]["candidates"]
+    assert stop("edited") == stop("ordinary") == stop("still-queued") == stop("other-turn") == {}
+    blocked = stop()
+    assert blocked["decision"] == "block" and thread in blocked["reason"]
+    with store.transaction() as c:
+        receipt, = c.execute("SELECT * FROM notification_turns").fetchall()
+        assert (receipt["session_id"], receipt["turn_id"], receipt["message_id"]) == (
+            session, "original", message
+        )
+        assert not c.execute("SELECT 1 FROM pending_notifications").fetchone()
+    _handle(server, actor, _card_notice(system, actor, thread, "wait"))
+    assert stop() == {}
+
+
 def test_hook_cli_does_nothing_for_unattached_worker(store, monkeypatch, capsys):
     monkeypatch.setattr(
         "cao_control_plane.adaptation.cao_hook_source", lambda event, config: "unattached"
@@ -384,77 +438,46 @@ def test_hook_cli_does_nothing_for_unattached_worker(store, monkeypatch, capsys)
     assert not store.root.exists()
 
 
-def test_first_turn_before_attachment_is_recovered_once_at_native_stop(store, monkeypatch):
-    monkeypatch.setattr(
-        "cao_control_plane.adaptation.cao_hook_source", lambda event, config: "requester"
-    )
-    calls = []
-
-    async def recover(event, config):
-        calls.append((event["session_id"], event["turn_id"]))
-        return ["A correction submitted before attachment"]
-
+def test_first_stop_after_attachment_does_not_collect_user_input(store, monkeypatch):
+    monkeypatch.setattr("cao_control_plane.adaptation.cao_hook_source", lambda *_: "requester")
+    recover = AsyncMock()
     monkeypatch.setattr("cao_control_plane.adaptation.recover_initial_input", recover)
-    result = run_native_hook(store, _event("Stop"), None, "local-adaptation")
-    assert result["decision"] == "block"
-    assert calls == [("native-owner", "turn-a")]
-    run_native_hook(store, _event("Stop"), None, "local-adaptation")
-    assert len(calls) == 1 and len(store.pending("native-owner")) == 1
+    assert run_native_hook(store, _event("Stop"), None, "local-adaptation") == {}
+    recover.assert_not_called()
+    assert not store.pending_native("native-owner")
 
 
-def test_native_notification_does_not_trigger_catchup_or_continuation(store, monkeypatch):
+def test_native_notification_does_not_trigger_catchup_or_continuation(system, store, monkeypatch):
+    from test_cao_notification_queue import _queued_output
+
     async def unexpected(*args):
         raise AssertionError("a known notification must not read native history")
 
+    _, _, _, fixture = _queued_output(system)
+    monkeypatch.setattr(Settings, "load", classmethod(lambda cls, path=None: system["settings"]))
     monkeypatch.setattr("cao_control_plane.adaptation.recover_initial_input", unexpected)
-    monkeypatch.setattr(
-        "cao_control_plane.adaptation.cao_hook_source",
-        lambda event, config: (
-            "notification" if event["hook_event_name"] == "UserPromptSubmit" else "requester"
-        ),
-    )
-    assert run_native_hook(store, _event(), None, "local-adaptation") == {}
-    assert run_native_hook(store, _event("Stop"), None, "local-adaptation") == {}
-    assert store.pending("native-owner") == []
+    event = _event(session_id="output-supervisor", prompt=fixture["item"]["input"][0]["text"])
+    assert run_native_hook(store, event, None, "local-adaptation") == {}
+    assert run_native_hook(store, dict(event, hook_event_name="Stop"), None, "local-adaptation") == {}
+    assert store.pending("output-supervisor") == []
 
 
-def test_automatic_judgment_recalls_rules_without_capturing_worker_notification(
-    system, store, monkeypatch
-):
+def test_verified_report_retains_project_context_and_stop_receipt_only(system, store, monkeypatch):
     from test_cao_notification_queue import _queued_output
 
-    service = system["service"]
     _, _, _, fixture = _queued_output(system)
     _record(store)
-    monkeypatch.setattr(Settings, "load", classmethod(lambda cls, path=None: service.settings))
+    monkeypatch.setattr(Settings, "load", classmethod(lambda cls, path=None: system["settings"]))
+    monkeypatch.setattr("cao_control_plane.adaptation._experience_context", lambda *_: "project evidence")
+    monkeypatch.setattr(store, "recall", lambda *_a, **_kw: pytest.fail("unexpected personal recall"))
     event = _event(session_id="output-supervisor", prompt=fixture["item"]["input"][0]["text"])
     result = run_native_hook(store, event, None, "local-adaptation")
-    assert "Read the original evidence" in result["hookSpecificOutput"]["additionalContext"]
-    assert store.pending("output-supervisor") == []
-    assert (
-        run_native_hook(store, {**event, "hook_event_name": "Stop"}, None, "local-adaptation") == {}
-    )
-
-
-def test_unavailable_first_input_is_retained_without_automatic_retry(store, monkeypatch):
-    calls = []
-    monkeypatch.setattr(
-        "cao_control_plane.adaptation.cao_hook_source", lambda event, config: "requester"
-    )
-
-    async def unavailable(event, config):
-        calls.append(event["turn_id"])
-        raise RuntimeError("native input temporarily unavailable")
-
-    monkeypatch.setattr("cao_control_plane.adaptation.recover_initial_input", unavailable)
-    with pytest.raises(RuntimeError):
-        run_native_hook(store, _event("Stop"), None, "local-adaptation")
-    reopened = AdaptationStore(store.root)
-    assert reopened.pending_native("native-owner") == ["turn-a"]
-    assert run_native_hook(reopened, _event("Stop"), None, "local-adaptation") == {}
-    assert calls == ["turn-a"]
-    context = reopened.hook(_event("SessionStart"), "local-adaptation")
-    assert "turn-a" in context["hookSpecificOutput"]["additionalContext"]
+    context = result["hookSpecificOutput"]["additionalContext"]
+    assert "project evidence" in context and "review-evidence" not in context
+    assert not store.pending("output-supervisor")
+    with store.transaction() as db:
+        assert db.execute("SELECT message_id FROM notification_turns").fetchone()[0] == fixture["message_id"]
+    assert run_native_hook(store, {**event, "hook_event_name": "Stop"}, None, "local-adaptation") == {}
 
 
 @pytest.mark.parametrize("wrong_turn", [False, True])
@@ -535,7 +558,7 @@ def test_recover_native_resumed_turn_after_empty_history(store, monkeypatch):
     )
     monkeypatch.setattr("cao_control_plane.adaptation.cao_hook_source", lambda *_: "requester")
     with pytest.raises(ValueError, match="input is unavailable"):
-        run_native_hook(store, event, None, "local-adaptation")
+        recover_native(store, event, None)
     assert store.pending_native("native-owner") == ["turn-a"]
 
     recover_native(store, event, None)

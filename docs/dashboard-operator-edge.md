@@ -1,6 +1,6 @@
 # Dashboard operator edge
 
-The dashboard operator edge is a separate, read-only Web, text, and native
+The dashboard operator edge is a separate Web, text, and native
 Codex surface for
 the versioned Control Plane dashboard contract. It never reads the Control
 Plane SQLite database or imports its service, MCP, runtime, or generic REST
@@ -16,6 +16,34 @@ process startup and sends it only to these fixed upstream paths:
 - `GET /api/v1/dashboard/v1/history`
 - `GET /api/v1/dashboard/v1/stream`
 - `GET /api/v1/dashboard/v1/work-history`
+- `POST /api/v1/dashboard/v1/requests` requires an additional verified owner assertion.
+
+## Owner card requests
+
+Only an explicit submission from the configured public origin using JSON
+and the exact owner's Cloudflare Access JWT can enqueue a request. The API
+also validates that assertion. A viewing cookie or dashboard token alone
+cannot submit. The edge accepts no destination, session ID or Worker command.
+The Control Plane resolves the current CAO from the owner maintenance
+checkpoint and its single active project attachment. The entire selection
+must still match the rendered generation, purpose, latest Work and delivery.
+A stale or pending selection returns 409. Never replay an ambiguous POST.
+
+CAO reads each system notice by message ID. Check the exact Worker,
+current purpose and any later owner direction. Start includes resume.
+For wait, retain the decision through handoff, process the next report
+and withhold further assignments. Do not interrupt an execution. Close
+means Finish only. Comments and priority are requests to CAO. Record
+the decision before marking handled. A handled notice does not prove
+the Worker changed state. Group membership always follows the read model.
+
+For immediate rollback create `dashboard-requests.disabled` in the private
+state directory. This disables new submissions and hides controls on
+the next snapshot. Remove that file to enable again. Keep delivery
+verification for existing notices. Never restore an old database over
+intervening work.
+
+## Upstream
 
 The upstream origin must be loopback, a private IP address, or an explicitly
 configured private DNS host. Redirects are disabled. Browser requests cannot
@@ -102,7 +130,7 @@ Dashboard service, public access, browser authentication, viewer connection,
 rendered cursor, and local GUI state are read-only projection concerns. None
 of them may block, downgrade, retry, or repair a CAO attachment or Worker wake.
 They also cannot trigger a shared-service restart, browser launch, tab focus,
-or a Control Plane mutation.
+or a Control Plane mutation by viewing alone.
 
 `cao_start` verifies the exact conversation attachment, MCP catalog, and
 conversation-scoped Worker listing. It returns `ready` on that evidence alone.
@@ -143,6 +171,14 @@ Control Plane readiness and the server never reloads a client on its behalf.
 
 The responsive page renders the server-supplied `cao_processing`,
 `user_confirmation`, `stopped_or_failed`, `working`, and `ready` categories.
+The overview always shows all five counts in this order, including zeros.
+Only populated groups have board sections and navigation links. When card
+requests are enabled, the working and ready rows in the overview remain
+drop targets even at zero. While dragging a card the same two targets appear
+at the bottom of the viewport. Dropping opens the same single-card request
+dialog as the card buttons, even with other cards selected. Start includes
+resume. Wait takes effect at the next report. Only confirmation sends a
+request to CAO. Canceling a drag leaves the selection and board unchanged.
 When all are empty it says `現在稼働中の本番Workerはありません`. Current
 Worker cards lead with their enduring business purpose, including when no task
 is active. Work shows the instruction separately, with the purpose sealed at
@@ -448,6 +484,8 @@ The global readiness response remains degraded. All CAO service faults still
 block completion. Use the default full scope or separate `refresh-mcp` when the bridge or
 MCP configuration/catalog must change.
 
+For inherited provider-capacity notices, readiness verifies the diagnosis and the formal successor at the time of diagnosis. Handling a notice or later handing over supervision preserves that historical binding.
+
 The authorized workflow is fixed:
 
 1. re-read the database, release, owner plist, loaded LaunchAgent arguments,
@@ -551,7 +589,11 @@ A Desktop or owner-LaunchAgent backend may correctly omit `backend` and report
 a null `managedCodexVersion`. The plan binds the unique canonical owner
 LaunchAgent by label, owner plist path and content hash, exact ordered
 arguments, a digest of its bounded string-only environment, and fixed safe
-launch semantics. Optional hard/soft resource limits are accepted only for
+launch semantics. The job either runs at load with continuous KeepAlive or
+has RunAtLoad disabled and a single KeepAlive PathState that starts it when
+the canonical control socket is absent. When the signed app owns the listener,
+a dormant job grants no authority to restart that listener.
+Optional hard/soft resource limits are accepted only for
 launchd's known numeric resource keys, and a soft limit cannot exceed its hard
 limit. Raw environment values are never returned. Preflight binds the loaded launchd
 path, arguments, PID and ASID, the canonical socket's kernel-authenticated peer

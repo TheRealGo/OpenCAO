@@ -7,8 +7,12 @@ of private names. It is not forwarded into purposes or task packets. For managed
 Claude launches, a session-local Git hook path checks actual staged additions,
 commit messages and all newly pushed commits, including an intermediate commit
 whose text was removed at the tip. Deleted lines do not block a correction.
-Existing executable repository hooks still run; no repository or user-level
-configuration is edited. Diagnostic reads and private evidence remain available.
+Existing executable repository hooks still run. During `git init`, Git can
+invoke `reference-transaction` before `HEAD` and the object store are both ready. An explicit hook path
+still takes precedence. Otherwise the guard forwards that transaction to the
+initial repository's template hook under Git's supplied hooks directory,
+preserving its input and veto. No repository or user-level configuration is
+edited. Diagnostic reads and private evidence remain available.
 
 The launch-local `gh` command checks actual public-text arguments, body files
 and stdin, including calls from scripts. Body files are forwarded as the same
@@ -86,9 +90,12 @@ originating conversation attachment. It requests canonical readback and
 continuation; it never claims that an error proves no effect occurred.
 
 Long-running Worker turns occupy only their own concurrency slots. The
-background Dispatcher retains those active jobs and immediately refills free
-slots after a database commit, so a milestone report or later assignment does
-not wait for an unrelated model turn to exit. The administrative one-shot
+background Dispatcher retains those active jobs and refills free slots after
+a commit or job completion. When all slots were occupied, an eligible attached
+CAO notification gets the next free slot ahead of queued Worker assignments,
+even those submitted earlier. Each group keeps message sequence order among
+eligible deliveries. A completion still awaiting provider settlement cannot
+take that slot. No running turn is preempted. The administrative one-shot
 cycle still waits for every job it claimed before returning.
 Purpose reconciliation visits active owners. It reconsiders an assigned
 successor only if the Work failed or was canceled before its own accepted
@@ -97,14 +104,19 @@ checkpoint. Historical receipts stay available for handoff and review.
 A meaningful Worker progress, question, blocker, or completion report queues a
 wake for the exact attached CAO conversation. Each queue submission and resumed
 turn owns one exact durable Delivery ID and processes only that Delivery; it
-never drains later inbox entries. After transport accepts the owned Delivery,
+never drains later inbox entries. While a completion awaits its provider
+response, another ready notification can go first. Once leased, that submission
+owns the attachment's transport through dispatch, even if the older completion
+becomes ready in the meantime. After transport accepts the owned Delivery,
 the next queued notification can receive its own submission without waiting
 for the model to acknowledge or handle the earlier one. Artifact-only
 reports remain non-waking. If a CAO
 launch fails while its one-use runtime ticket is provably unconsumed, the exact
 Delivery stays queued with bounded backoff instead of waiting for requester
 activity. Once the ticket is consumed, a failed launch is an unknown outcome
-and remains fenced against blind retry.
+and remains fenced against blind retry. During a controlled shared stop, an
+unsettled Desktop submission stays on its retired route even if another
+submission returned the route to waiting. The receipt remains unchanged.
 
 For an existing CAO conversation, the Dispatcher connects to the canonical
 owner-local App Server over its local WebSocket; it never launches a second App
@@ -254,6 +266,17 @@ enrollment. Current execution failures and typed provider capacity limits
 retain their usual recovery paths; a stale enrollment generation cannot
 overwrite a newer launch.
 
+A Worker can acknowledge a revised assignment through its inbox while the
+previous turn of that Work is still running. When that launch ends, the
+Dispatcher checks the consumed ticket, the Worker's acknowledgment and the
+matching exit event in order. If the latest Attempt still owns execution
+without a terminal report, the existing reconciliation path notifies its
+supervising CAO once. This applies to both successful exits and failed exits
+of the superseded Attempt. The original result stays with its source. An
+unclaimed revision remains queued. No acknowledged input is sent again.
+Controlled restart performs the same check before retiring waiting connections
+so the supervisor can distinguish a missing report from a failed launch.
+
 Claude can finish the assigned input and continue processing background tasks
 in the same CLI process. If that process exits unsuccessfully after a typed
 provider quota rejection, use the existing provider-capacity recovery path.
@@ -371,6 +394,9 @@ diagnosis cannot suppress another Work's recovery. Unchanged evidence stays
 quiet across restart and repeated holds. Candidate pagination prevents older
 holds from starving later ones. Technical recovery needs no renewed requester
 approval, and diagnosis never establishes execution or business completion.
+A provider reset check follows the formal successor for the same active
+purpose. An assignment to that Worker after the refusal supersedes the check.
+A sibling already queued before the refusal does not.
 
 Provider stderr is discarded at the adapter boundary instead of being left
 in an unread pipe. JSON-RPC errors become fixed operational codes immediately;

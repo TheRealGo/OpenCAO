@@ -79,7 +79,11 @@ def test_claude_captures_only_exact_main_session_text_and_deduplicates_envelopes
     parser.observe(value)
     # Native API message IDs may be shared; envelope UUIDs remain distinct.
     parser.observe(_assistant("another response", item_id="another-envelope"))
-    parser.observe(_result())
+    parser.observe({**_result(), "usage": {
+        "input_tokens": 30, "cache_creation_input_tokens": 10, "cache_read_input_tokens": 50,
+        "output_tokens": 11,
+    }})
+    assert events[-1].token_usage == (90, 11)
     parser.observe(_assistant("late output", item_id="late-envelope", user_id="input-id"))
     parser.observe(_result())
 
@@ -368,6 +372,14 @@ for raw in sys.stdin:
     text = request['params']['input'][0]['text']
     emit('item/completed', {'threadId': 'other-thread', 'turnId': 'native-turn', 'item': {'type': 'agentMessage', 'id': 'wrong-thread', 'text': 'wrong-thread-output'}})
     emit('item/completed', {'threadId': 'native-thread', 'turnId': 'other-turn', 'item': {'type': 'agentMessage', 'id': 'wrong-turn', 'text': 'wrong-turn-output'}})
+    for tid, cost, total in [('native-turn', 12, 900), ('native-turn', 12, 900),
+                             ('other-turn', 60, 960), ('native-turn', 13, 913)]:
+        emit('thread/tokenUsage/updated', {
+            'threadId': 'native-thread', 'turnId': tid, 'tokenUsage': {
+                'last': {'inputTokens': cost, 'outputTokens': 7, 'cachedInputTokens': 9},
+                'total': {'inputTokens': total, 'outputTokens': 800},
+            },
+        })
     emit('turn/completed', {'threadId': 'other-thread', 'turn': {'id': 'native-turn', 'status': 'failed'}})
     emit('item/completed', {'threadId': 'native-thread', 'turnId': 'native-turn', 'item': {'type': 'reasoning', 'id': 'thought', 'text': 'private-reasoning'}})
     if 'empty' not in text:
@@ -413,6 +425,7 @@ def test_codex_authoritative_items_and_terminal_outcome_bind_exact_thread_and_tu
     assert "private-reasoning" not in str(events)
     assert "wrong-" not in str(events)
     assert "unfinished-delta" not in str(events)
+    assert events[-1].token_usage == (25, 14)
 
 
 def test_codex_managed_queue_binds_the_client_message_before_queue_ack(monkeypatch):

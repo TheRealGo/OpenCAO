@@ -10,6 +10,7 @@ from test_purpose_continuation import _checkpoint
 from cao_control_plane.api import _dispatcher_readiness
 from cao_control_plane.errors import ConflictError
 from cao_control_plane.instruction_review import _alignment_input
+from cao_control_plane.mcp import MCPServer
 from cao_control_plane.models import CheckpointNextInput, InstructWorkerThreadInput
 from cao_control_plane.native_changes import NativeChangeFeed
 from cao_control_plane.runtime import Dispatcher, _requester_source_items
@@ -28,9 +29,9 @@ def test_checkpoint_cannot_commit_without_a_next_state(system, tmp_path):
 
 def test_checkpoint_accepts_and_assigns_next_work_once_without_an_intermediate_notification(system, tmp_path):
     service, actor, thread, work, boundary, request = _checkpoint(system, tmp_path, accept=False)
-    action = CheckpointNextInput(kind='continue', reason='One unmet outcome remains.',
+    action = CheckpointNextInput(criterion_assessments=[{"criterion_id": "reliability", "verdict": "unverified", "evidence": "Only one checkpoint tested."}], kind='continue', reason='One unmet outcome remains.',
         evidence='The first verified checkpoint supplies the next outcome.',
-        next_instruction=InstructWorkerThreadInput(worker_thread_id=thread, expected_purpose_version=1,
+        next_instruction=InstructWorkerThreadInput(prediction="The assigned result will be reproducible under the stated conditions.", worker_thread_id=thread, expected_purpose_version=1,
             instruction='Implement the next distinct unmet outcome using the verified checkpoint.',
             completion_contract='no_artifact_expected', idempotency_key='atomic-next'))
     request = request.model_copy(update={'next_action': action})
@@ -44,10 +45,38 @@ def test_checkpoint_accepts_and_assigns_next_work_once_without_an_intermediate_n
     assert service.db.fetchone("SELECT count(*) FROM messages WHERE json_extract(payload_json,'$.purpose_continuation_id')=?", (continuation['id'],))[0] == 0
 
 
+def test_accepted_checkpoint_wait_for_input_has_no_separate_question_turn(system, tmp_path):
+    service, actor, _, work, boundary, request = _checkpoint(system, tmp_path, accept=False)
+    server = MCPServer(service)
+    [report] = service.get_inbox(actor)['items']
+    [notice] = server.call_tool(actor, 'cao_get_inbox', {'message_id': report['id']})['items']
+    action = CheckpointNextInput(
+        criterion_assessments=[{"criterion_id": "reliability", "verdict": "unverified", "evidence": "Only one checkpoint tested."}],
+        kind='wait_user', reason='The requester selects the remaining scope.',
+        evidence='The first checkpoint is complete.', requester_input_kind='business_direction',
+        resume_condition='The requester selects the next scope.',
+    )
+    decision = server.call_tool(actor, 'cao_dispose_boundary', {
+        'boundary_id': boundary['id'], 'work_item_id': work['id'],
+        **request.model_copy(update={'next_action': action}).model_dump(mode='json', exclude_unset=True),
+    })
+    assert decision['kind'] == 'accept'
+    current = service.get_work(work['id'])
+    assert current['purpose_continuations'][0]['state'] == 'user_needed'
+    assert current['requester_escalation'] is None
+    assert not service.db.fetchone(
+        "SELECT 1 FROM messages WHERE work_item_id=? AND json_extract(payload_json,'$.action')='requester_escalation'",
+        (work['id'],),
+    )
+    assert 'next_action.kind=wait_user' in notice['processing_instructions'][-430:]
+    assert 'ask once in this turn' in notice['processing_instructions'][-430:]
+    assert 'in the chat reply' in notice['processing_instructions'][-430:]
+
+
 def test_failed_successor_rolls_back_checkpoint_and_next_obligation(system, tmp_path):
     service, actor, thread, work, boundary, request = _checkpoint(system, tmp_path, accept=False)
-    action = CheckpointNextInput(kind='continue', reason='Continue within the fixed purpose.', evidence='Verified checkpoint.',
-        next_instruction=InstructWorkerThreadInput(worker_thread_id=thread, expected_purpose_version=1,
+    action = CheckpointNextInput(criterion_assessments=[{"criterion_id": "reliability", "verdict": "unverified", "evidence": "Only one checkpoint tested."}], kind='continue', reason='Continue within the fixed purpose.', evidence='Verified checkpoint.',
+        next_instruction=InstructWorkerThreadInput(prediction="The assigned result will be reproducible under the stated conditions.", worker_thread_id=thread, expected_purpose_version=1,
             instruction='Implement the remaining outcome.', idempotency_key='failed-atomic-next'))
     with (patch.object(service, '_create_work_tx', side_effect=OSError('owned persistence failure')),
           pytest.raises(OSError)):
@@ -109,8 +138,8 @@ def test_active_review_keeps_exact_decision_lease_then_restores_idle_window(syst
         review_activity_callback()('model_event')
         return outcome(verdict)
     monkeypatch.setattr(service.instruction_reviewer, 'review', judge)
-    action = CheckpointNextInput(kind='continue', reason='An outcome remains.', evidence='Verified source checkpoint.',
-        next_instruction=InstructWorkerThreadInput(worker_thread_id=thread, expected_purpose_version=1,
+    action = CheckpointNextInput(criterion_assessments=[{"criterion_id": "reliability", "verdict": "unverified", "evidence": "Only one checkpoint tested."}], kind='continue', reason='An outcome remains.', evidence='Verified source checkpoint.',
+        next_instruction=InstructWorkerThreadInput(prediction="The assigned result will be reproducible under the stated conditions.", worker_thread_id=thread, expected_purpose_version=1,
             instruction='Implement the next distinct unmet outcome.', completion_contract='no_artifact_expected',
             idempotency_key='review-lease-successor'))
     if verdict == 'pass':
@@ -445,6 +474,7 @@ def test_existing_successor_keeps_legacy_checkpoint_from_generating_a_duplicate_
     with patch.object(service, '_accept_checkpoint_next_tx', return_value=None):
         service.dispose_boundary(actor, boundary['id'], request)
     service.instruct_worker_thread(actor, InstructWorkerThreadInput(
+        prediction="The assigned result will be reproducible under the stated conditions.",
         worker_thread_id=thread, expected_purpose_version=1, instruction='Investigate the next unmet condition.',
         completion_contract='no_artifact_expected', idempotency_key='existing-pre-upgrade-successor'))
     before = service.db.fetchone('SELECT count(*) FROM messages')[0]

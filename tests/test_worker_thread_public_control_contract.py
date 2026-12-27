@@ -179,6 +179,20 @@ def test_models_keep_three_goal_maturities_and_resume_has_no_task_shape() -> Non
         )
 
 
+@pytest.mark.parametrize("fields", [{}, {"instruction": "First", "objective": "Second"}])
+def test_flat_instruction_schema_still_requires_one_task(fields: dict[str, str]) -> None:
+    service = WorkerControlContractService()
+    server = MCPServer(service)  # type: ignore[arg-type]
+    with pytest.raises(ControlPlaneError):
+        server.call_tool(
+            _actor(),
+            "cao_instruct_worker_thread",
+            {"worker_thread_id": "wth_public", "idempotency_key": "one-task",
+             "prediction": "One bounded task is recorded.", **fields},
+        )
+    assert service.instruction_request is None
+
+
 def test_new_instruction_resume_and_list_projections_are_privacy_safe() -> None:
     service = WorkerControlContractService()
     server = MCPServer(service)  # type: ignore[arg-type]
@@ -212,6 +226,7 @@ def test_new_instruction_resume_and_list_projections_are_privacy_safe() -> None:
             "worker_thread_id": "wth_public",
             "expected_generation": 1,
             "idempotency_key": "instruct-empty-worker",
+            "prediction": "The pending assignment is recorded for delivery.",
             "objective": "Queue one sealed instruction while disconnected.",
         },
     )
@@ -316,6 +331,7 @@ def test_instruction_refusal_exposes_only_known_purpose_state(
                 "worker_thread_id": "wth_public",
                 "instruction": "Perform one bounded verification.",
                 "idempotency_key": "refused-instruction",
+                "prediction": "The verification yields a reproducible result.",
             },
         )
     error = caught.value

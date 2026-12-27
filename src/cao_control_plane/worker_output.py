@@ -10,6 +10,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
+from . import submission_review
 from .artifact_preservation_edge import (
     ARTIFACT_CONTENT_MAX_BYTES,
     ArtifactPreservationProviderError,
@@ -53,6 +54,7 @@ class WorkerOutputEvent:
     complete: bool = True
     bind_native_thread: bool = True
     parent_result_id: str = ""
+    token_usage: tuple[int, int] | None = None
 
 
 def _digest(value: Any) -> str:
@@ -485,6 +487,14 @@ def observe_output(
         # Capture is evidence, not a request for another model invocation.
         # Canonical settlement below publishes a decision Boundary for terminal
         # output; structured questions/blockers/completion retain their wakes.
+        # Measurements accompany the exact receipt and never determine its identity.
+        usage: dict[str, Any] = {}
+        if event.kind == "turn_end" or event.parent_result_id:
+            usage["token_usage"] = None
+            if event.token_usage and len(event.token_usage) == 2 and all(
+                type(n) is int and n >= 0 for n in event.token_usage
+            ):
+                usage["token_usage"] = dict(input_tokens=event.token_usage[0], output_tokens=event.token_usage[1])
         service._event(
             connection,
             "worker_output.captured",
@@ -493,6 +503,7 @@ def observe_output(
             str(attempt["worker_id"]),
             {
                 "output_id": output_id,
+                **usage,
                 "kind": event.kind,
                 "turn_status": event.status,
                 "capture_state": capture_state,
@@ -506,6 +517,38 @@ def observe_output(
         return output_view(result)
 
 
+def _answered_in_same_turn_tx(
+    connection: sqlite3.Connection, stream: sqlite3.Row, boundary_id: str,
+) -> bool:
+    """A Worker can apply the reply through its inbox before this dispatch ends."""
+    # Keep the command lookup ahead of its event lookup in SQLite. Starting
+    # with all message events would scan unrelated history during settlement.
+    return connection.execute(
+        """SELECT 1 FROM messages command
+           CROSS JOIN events handled ON handled.aggregate_type = 'message' AND handled.aggregate_id = command.id
+             AND handled.event_type = 'message.handled'
+             AND json_extract(handled.data_json, '$.reason_code') = 'worker_report_incorporated_instruction'
+           JOIN events captured ON captured.aggregate_type = 'attempt' AND captured.aggregate_id = command.attempt_id
+             AND captured.event_type = 'worker_output.captured' AND captured.sequence > handled.sequence
+           JOIN worker_output_receipts reply ON reply.id = json_extract(captured.data_json, '$.output_id')
+           WHERE command.attempt_id = ? AND command.kind = 'instruction' AND command.idempotency_key = ?
+             AND reply.stream_id = ? AND (reply.phase = 'final' OR reply.event_kind = 'turn_end')
+             AND reply.capture_state = 'available' AND reply.complete = 1 AND reply.byte_count > 0
+           LIMIT 1""",
+        (stream["attempt_id"], f"boundary:{boundary_id}", stream["id"]),
+    ).fetchone() is not None
+
+
+def _complete_final_tx(connection: sqlite3.Connection, stream_id: str) -> bool:
+    rows = connection.execute(
+        "SELECT phase,complete,capture_state FROM worker_output_receipts WHERE stream_id=?", (stream_id,),
+    ).fetchall()
+    return (all(row["complete"] and row["capture_state"] not in {"partial", "withheld", "unavailable"}
+                for row in rows)
+            and any(row["phase"] in {"final", "unspecified"} and row["capture_state"] == "available"
+                    for row in rows))
+
+
 def finalize_capture_tx(
     service: ControlPlane,
     connection: sqlite3.Connection,
@@ -513,6 +556,7 @@ def finalize_capture_tx(
     runtime_id: str,
     attempt_id: str,
     delivery_message_id: str,
+    submission_check: str = "recovery",
 ) -> dict[str, Any] | None:
     """Publish the terminal outbox only after the source execution settles."""
 
@@ -644,14 +688,47 @@ def finalize_capture_tx(
             (attempt_id, attempt["worker_id"], stream["work_generation"], stream["id"], output["sequence"],
              work["supervisor_attachment_id"], enrollment["id"], stream["enrollment_generation"]),
         ).fetchone()
+        # A reply incorporated inline has no second dispatch. Its subsequent
+        # final answer needs the ordinary review below, not the resolved wake.
+        if (
+            boundary is not None and successful and pending is None and work["state"] == "active"
+            and boundary["kind"] in ("question", "blocker")
+            and _answered_in_same_turn_tx(connection, stream, boundary["id"])
+        ):
+            boundary = None
         if boundary is not None:
             notification_id = str(boundary["report_message_id"])
+    screening = {}
     if boundary is None and work["state"] == "active" and pending is None:
         # The exact successful runtime result permits review, never acceptance.
         connection.execute(
             "UPDATE attempts SET state = 'waiting_supervisor', updated_at = ? WHERE id = ?",
             (now, attempt_id),
         )
+        if work["managed_worker_thread_id"]:
+            if submission_check != "run":
+                screening = submission_review.escalated(submission_check)
+            elif (not successful or not _complete_final_tx(connection, stream["id"]) or not connection.execute(
+                "SELECT 1 FROM messages WHERE id=? AND kind IN ('assignment','instruction')",
+                (delivery_message_id,),
+            ).fetchone()):
+                screening = submission_review.escalated("not_a_complete_task_result")
+            else:
+                screening = submission_review.screen_tx(
+                    service, connection, work, attempt,
+                    outputs=_substantive_output_refs_tx(connection, str(stream["id"])),
+                )
+            if screening.get("verdict") == "revise":
+                feedback = submission_review.return_to_worker_tx(
+                    service, connection, work, attempt, runtime_id, output["id"], delivery_message_id, screening,
+                )
+                connection.execute("UPDATE attempts SET state='working', updated_at=? WHERE id=?", (now, attempt_id))
+                connection.execute("UPDATE worker_output_streams SET settled_at=? WHERE id=?", (now, stream["id"]))
+                service._event(connection, "worker_output.settled", "attempt", attempt_id, "", {
+                    "output_id": output["id"], "revision_message_id": feedback["id"],
+                    "response_evidence": response_evidence,
+                })
+                return output_view(output)
         connection.execute(
             "UPDATE work_items SET state = 'waiting_supervisor', attention_owner = 'cao', updated_at = ? WHERE id = ?",
             (now, work["id"]),
@@ -673,6 +750,7 @@ def finalize_capture_tx(
                 metadata={
                     "output_id": str(output["id"]),
                     "automatic_capture": True,
+                    **({"submission_review": screening} if screening else {}),
                     "turn_status": str(output["turn_status"]),
                 },
             ),
@@ -704,6 +782,7 @@ def finalize_capture_tx(
             causation_id=delivery_message_id,
             payload={
                 "action": "worker_output",
+                **({"submission_review": screening} if screening else {}),
                 "output_id": str(output["id"]),
                 "output_refs": _substantive_output_refs_tx(connection, str(stream["id"])),
                 "boundary_id": str(boundary["id"]) if boundary is not None else None,
@@ -830,6 +909,39 @@ def read_output(
         }
 
 
+def _final_outputs_tx(connection: sqlite3.Connection, stream_id: str) -> list[sqlite3.Row]:
+    return connection.execute(
+        """SELECT * FROM worker_output_receipts WHERE stream_id = ? AND capture_state = 'available'
+           AND phase IN ('final', 'unspecified') ORDER BY sequence""",
+        (stream_id,),
+    ).fetchall()
+
+
+def reviewed_answers_tx(
+    service: ControlPlane, connection: sqlite3.Connection, review: sqlite3.Row,
+) -> list[str]:
+    """Reopen the exact output already read and accepted by CAO, never a newer stream."""
+    claim = json.loads(review["completion_claim_json"] or "{}") or {}
+    if claim.get("source") != "cao_reviewed_worker_output":
+        return []
+    terminal = connection.execute(
+        """SELECT stream_id FROM worker_output_receipts WHERE id=? AND work_item_id=?
+           AND attempt_id=? AND goal_packet_digest=? AND event_kind='turn_end'
+           AND turn_status='completed' AND complete=1""",
+        (claim["output_id"], review["work_item_id"], review["attempt_id"], review["goal_packet_digest"]),
+    ).fetchone()
+    if not terminal:
+        return []
+    outputs = _final_outputs_tx(connection, terminal["stream_id"])
+    answers = []
+    for digest in dict.fromkeys(row["content_digest"] for row in outputs):
+        text = submission_review._read(service, digest)
+        if text is None:
+            return []
+        answers.append(text)
+    return answers
+
+
 def require_reviewable_output_tx(
     service: ControlPlane,
     connection: sqlite3.Connection,
@@ -853,11 +965,7 @@ def require_reviewable_output_tx(
     ).fetchone()
     if incomplete:
         raise ConflictError("Worker output capture is incomplete; completion cannot be inferred")
-    outputs = connection.execute(
-        """SELECT * FROM worker_output_receipts WHERE stream_id = ? AND capture_state = 'available'
-           AND phase IN ('final', 'unspecified') ORDER BY sequence""",
-        (terminal["stream_id"],),
-    ).fetchall()
+    outputs = _final_outputs_tx(connection, terminal["stream_id"])
     if not outputs:
         raise ConflictError("Worker provider turn has no final output to review")
     verified: set[str] = set()

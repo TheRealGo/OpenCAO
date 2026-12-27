@@ -172,6 +172,7 @@ def _seed_managed_thread(
     actor: dict[str, Any],
     *,
     ordinal: int,
+    adapter: str = "codex-app-server",
     with_thread: bool = True,
     with_purpose: bool = True,
     spec_state: str = "enabled",
@@ -201,7 +202,7 @@ def _seed_managed_thread(
             "attachment_id": actor["_cao_attachment_id"],
             "attachment_generation": actor["_cao_attachment_generation"],
             "profile": "test-profile",
-            "adapter": "codex-app-server",
+            "adapter": adapter,
             "workspace_ref": f"workspace-{ordinal}",
             "model": "test-model",
             "reasoning_effort": "high",
@@ -232,11 +233,12 @@ def _seed_managed_thread(
             INSERT INTO runtime_sessions(
                 id, principal_id, adapter, endpoint, native_session_id, state,
                 lease_expires_at, heartbeat_at, metadata_json, created_at, updated_at
-            ) VALUES(?, ?, 'codex-app-server', '', ?, ?, ?, ?, '{}', ?, ?)
+            ) VALUES(?, ?, ?, '', ?, ?, ?, ?, '{}', ?, ?)
             """,
             (
                 ids["runtime_id"],
                 ids["principal_id"],
+                adapter,
                 native_session_id,
                 runtime_state,
                 utc_after(86400),
@@ -276,7 +278,7 @@ def _seed_managed_thread(
                 provider_scope_digest, catalog_target_id, state,
                 policy_binding_digest, input_digest, idempotency_key,
                 created_at, updated_at, stopped_at
-            ) VALUES(?, ?, ?, ?, ?, ?, 'test-profile', 'codex-app-server', ?,
+            ) VALUES(?, ?, ?, ?, ?, ?, 'test-profile', ?, ?,
                      'test-model', 'test-model', 'high', 'high', '', '', ?,
                      ?, ?, ?, ?, ?, ?)
             """,
@@ -287,6 +289,7 @@ def _seed_managed_thread(
                 ids["principal_id"],
                 ids["runtime_id"],
                 ids["enrollment_id"],
+                adapter,
                 f"workspace-{ordinal}",
                 spec_state,
                 policy_binding_digest,
@@ -340,6 +343,7 @@ def _seeded_managed_work_assignment(ids: dict[str, str], **fields: Any) -> WorkA
     """Build an assignment for the exact generation-1 thread seeded above."""
 
     fields.setdefault("expected_purpose_version", 1)
+    fields.setdefault("prediction", "The assigned service operation produces the declared result.")
     return WorkAssignment(
         worker_id=ids["principal_id"],
         runtime_session_id=ids["runtime_id"],
@@ -459,6 +463,7 @@ def _prepare_runtime_recovery(
     delivery_error: str = "",
     unsafe_kind: str = "",
     acquire_turn: bool = True,
+    queued_sibling: bool = False,
 ) -> tuple[
     dict[str, str],
     dict[str, Any],
@@ -470,6 +475,7 @@ def _prepare_runtime_recovery(
     instructed = service.instruct_worker_thread(
         actor,
         InstructWorkerThreadInput(
+            prediction="The assigned result will be reproducible under the stated conditions.",
             expected_purpose_version=1,
             worker_thread_id=ids["thread_id"],
             expected_generation=1,
@@ -481,6 +487,17 @@ def _prepare_runtime_recovery(
     )
     work = service.get_work(str(instructed["task"]["work_item_id"]))
     attempt = work["current_attempt"]
+    if queued_sibling:
+        service.instruct_worker_thread(
+            actor,
+            InstructWorkerThreadInput(
+                prediction="The assigned result will be reproducible under the stated conditions.",
+                worker_thread_id=ids["thread_id"],
+                expected_purpose_version=1,
+                objective="Check a separate result after the current input.",
+                idempotency_key=f"queued-sibling-{ordinal}",
+            ),
+        )
     if reason == "runtime_dispatch_failed":
         launch = service.issue_runtime_launch_ticket(ids["runtime_id"])
         if unsafe_kind == "credential":
@@ -1926,6 +1943,7 @@ def test_terminal_lifecycle_audits_each_attempt_against_its_own_goal_revision(
         actor,
         work["id"],
         GoalRevision(
+            prediction="The assigned result will be reproducible under the stated conditions.",
             expected_version=1,
             expected_purpose_version=1,
             instruction="Return the clarified local result.",
@@ -1999,6 +2017,7 @@ def test_terminal_transport_does_not_replace_logical_worker_thread(
     instructed = service.instruct_worker_thread(
         actor,
         InstructWorkerThreadInput(
+            prediction="The assigned result will be reproducible under the stated conditions.",
             expected_purpose_version=1,
             worker_thread_id=ids["thread_id"],
             expected_generation=1,
@@ -2286,6 +2305,7 @@ def test_attached_mcp_runs_complete_worker_thread_lifecycle(system) -> None:
             "expected_generation": 3,
             "idempotency_key": "mcp-instruct-resumed-thread",
             "expected_purpose_version": 1,
+            "prediction": "The fresh epoch receives the assignment.",
             "title": "MCP resumed Work",
             "objective": "Prove a later instruction uses the resumed Worker.",
             "maturity": "defined",

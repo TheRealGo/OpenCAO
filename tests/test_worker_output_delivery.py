@@ -9,6 +9,7 @@ from typing import Any
 import pytest
 from conftest import attach_cao_session_with_peer, current_cao_session_attachment
 
+from cao_control_plane import purpose_continuation
 from cao_control_plane.artifact_preservation_edge import ARTIFACT_CONTENT_MAX_BYTES
 from cao_control_plane.database import Database, utc_after, utc_now
 from cao_control_plane.errors import AuthorizationError, ConflictError, NotFoundError
@@ -405,6 +406,33 @@ def _begin_successor_capture(
         ),
     )
     return next_binding
+
+
+def test_worker_list_snapshot_allows_concurrent_output_capture(system, monkeypatch) -> None:
+    service = system["service"]
+    actor, work, binding = _capture_fixture(system)
+    server = MCPServer(service)
+    observations = purpose_continuation.inherited_observations_tx
+    query = "SELECT count(*) FROM worker_output_receipts WHERE attempt_id = ?"
+    params = (binding["attempt_id"],)
+
+    def capture_during_list(connection, attachment_id):
+        # Interleave a real second connection after the list has checked authority.
+        assert connection.execute(query, params).fetchone()[0] == 0
+        receipt = service.observe_worker_output(**binding, event=_event(phase="commentary"))
+        assert receipt["capture_state"] == "available"
+        assert connection.execute(query, params).fetchone()[0] == 0
+        return observations(connection, attachment_id)
+
+    monkeypatch.setattr(purpose_continuation, "inherited_observations_tx", capture_during_list)
+    stale = {**actor, "_cao_connection_generation": actor["_cao_connection_generation"] + 1}
+    with pytest.raises(AuthorizationError):
+        service.list_managed_workers(stale)
+    server.call_tool(actor, "cao_list_managed_workers", {})
+    assert service.db.fetchone(query, params)[0] == 1
+    output = server.call_tool(actor, "cao_get_work", {"work_item_id": work["id"]})["worker_outputs"][0]
+    read = server.call_tool(actor, "cao_read_worker_output", _read_request(work, output).model_dump(mode="json"))
+    assert read["complete"] and read["content"] == _event().text
 
 
 def test_output_is_durable_and_terminal_settlement_notifies_without_report(system) -> None:
@@ -1282,7 +1310,7 @@ def test_optional_structured_report_keeps_its_boundary_and_claim(system) -> None
     assert current["open_boundaries"][0]["kind"] == "completion"
 
 
-def _decide_report_during_capture(system, actor, work, kind):
+def _decide_report_during_capture(system, actor, work, kind, *, decision="correct"):
     service = system["service"]
     attempt = work["current_attempt"]
     report = service.report(system["worker"], attempt["id"], ReportInput(
@@ -1294,8 +1322,63 @@ def _decide_report_during_capture(system, actor, work, kind):
     notice = report["report_receipt"]["message_id"]
     boundary = report["open_boundaries"][0]["id"]
     service.acknowledge(actor, AckInput(message_ids=[notice]))
-    _dispose(service, actor, work, kind="correct")
+    _dispose(service, actor, work, kind=decision)
     return boundary, notice
+
+
+@pytest.mark.parametrize("answer", ["after", "result", "before", "commentary"])
+def test_same_turn_result_after_incorporating_a_decision(system, answer: str) -> None:
+    service = system["service"]
+    actor, work, binding = _capture_fixture(system)
+    worker = system["worker"]
+    service.acknowledge(worker, AckInput(message_ids=[binding["delivery_message_id"]]))
+    previous, question = _decide_report_during_capture(
+        system, actor, work, "blocker" if answer == "result" else "question", decision="continue",
+    )
+    command = service.db.fetchone(
+        "SELECT id FROM messages WHERE attempt_id=? AND idempotency_key=?",
+        (binding["attempt_id"], f"boundary:{previous}"),
+    )["id"]
+    if answer == "before":
+        service.observe_worker_output(**binding, event=_event())
+    service.acknowledge(worker, AckInput(message_ids=[command]))
+    attempt = work["current_attempt"]
+    service.report(worker, attempt["id"], ReportInput(
+        kind="artifact", expected_goal_version=work["goal_version"],
+        expected_goal_packet_digest=attempt["goal_packet_digest"],
+        expected_task_packet_digest=attempt["task_packet_digest"],
+        expected_generation=work["generation"], incorporated_message_ids=[command],
+        summary="Applied the clarification.",
+        artifacts=[ArtifactInput(
+            name="result", uri="data:application/octet-stream;base64,b2s=",
+            media_type="text/plain", digest=hashlib.sha256(b"ok").hexdigest(),
+        )],
+    ))
+    if answer in {"after", "commentary"}:
+        service.observe_worker_output(**binding, event=_event(
+            phase="final" if answer == "after" else "commentary",
+        ))
+    count = _row_count(service, "messages")
+    terminal = _terminal(service, binding, text=_event().text if answer == "result" else "")
+    if answer in {"before", "commentary"}:
+        assert (terminal["boundary_id"], terminal["notification_message_id"]) == (previous, question)
+        assert _row_count(service, "messages") == count
+        return
+    assert terminal["boundary_id"] != previous and terminal["notification_message_id"] != question
+    assert _row_count(service, "messages") == count + 1
+    assert service.reconcile_completed_worker_turns() == 0
+    current = service.get_work(work["id"])
+    assert [b["kind"] for b in current["open_boundaries"]] == ["worker_output"]
+    assert not current["current_attempt"]["completion_claim"]
+    server = MCPServer(service)
+    notice = server.call_tool(actor, "cao_get_inbox", {"message_id": terminal["notification_message_id"]})
+    ref, = notice["items"][0]["payload"]["output_refs"]
+    request = _read_request(work, terminal, output_id=ref["output_id"], expected_digest=ref["digest"])
+    response = server.call_tool(actor, "cao_read_worker_output", request.model_dump(mode="json"))
+    assert response["content"] == _event().text
+    _review(service, actor, work)
+    _dispose(service, actor, work, kind="accept")
+    assert service.get_work(work["id"])["state"] == "waiting_user"
 
 
 @pytest.mark.parametrize("kind", ["question", "blocker"])
@@ -1442,6 +1525,25 @@ def test_terminal_output_preserves_pending_same_attempt_input_until_its_own_turn
     service.observe_worker_output(**binding, event=_event())
     successor_id = _queued_successor(system, actor, work, kind=kind)
     first_terminal = _terminal(service, binding)
+    server = MCPServer(service)
+
+    def lookup(terminal):
+        [notice] = server.call_tool(actor, "cao_get_inbox", {
+            "message_id": terminal["notification_message_id"],
+        })["items"]
+        assert notice["id"] == terminal["notification_message_id"]
+        assert notice["payload"]["output_refs"]
+        assert notice["payload"]["output_refs"][0]["digest"] in notice["processing_instructions"]
+        return notice["processing_instructions"]
+
+    instructions = lookup(first_terminal)
+    assert "cao_review" not in instructions and "cao_dispose_boundary" not in instructions
+    assert "Do not duplicate" in instructions and "result notification" in instructions
+    message_id = first_terminal["notification_message_id"]
+    server.call_tool(actor, "cao_ack", {"message_ids": [message_id]})
+    server.call_tool(actor, "cao_mark_handled", {
+        "message_id": message_id, "evidence": "Preserved the pending input for its own turn.",
+    })
     current = service.get_work(work["id"])
     assert first_terminal["notification_message_id"]
     assert first_terminal["boundary_id"] == ""
@@ -1469,6 +1571,10 @@ def test_terminal_output_preserves_pending_same_attempt_input_until_its_own_turn
         event=_event(turn_id="successor-provider-turn", text="The successor's own result."),
     )
     final_terminal = _terminal(service, next_binding, turn_id="successor-provider-turn")
+    instructions = lookup(final_terminal)
+    assert "cao_review(verdict=needs_work)" in instructions and "kind=correct" in instructions
+    assert "cao_review(verdict=ok)" in instructions and "kind=accept" in instructions
+    assert "Yield without waiting" in instructions
     settled = service.get_work(work["id"])
     assert final_terminal["boundary_id"]
     assert settled["state"] == "waiting_supervisor"

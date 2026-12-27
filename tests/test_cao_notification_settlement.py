@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import asyncio
 import json
 from typing import Any
 
 import pytest
+from enrollment_helpers import enroll_ready_worker_runtime
 from test_cao_notification_delivery_lane import _attached, _report
 from test_worker_output_delivery import (
     _capture_fixture,
@@ -19,15 +21,19 @@ from cao_control_plane.models import (
     BoundaryDispositionInput,
     GoalRevision,
     MessageKind,
+    PrincipalCreate,
     ReportInput,
     ReviewInput,
+    RuntimeDispatchResult,
+    RuntimeState,
+    WorkAssignment,
 )
 from cao_control_plane.runtime import Dispatcher
 
 _PAST = "2000-01-01T00:00:00Z"
 
 
-def test_explicit_completion_waits_for_its_provider_response(system) -> None:
+def test_explicit_completion_waits_for_its_provider_response(system, monkeypatch) -> None:
     service = system["service"]
     actor, work, binding = _capture_fixture(system)
     attempt = work["current_attempt"]
@@ -63,15 +69,38 @@ def test_explicit_completion_waits_for_its_provider_response(system) -> None:
                      "summary": "An independent event is ready."},
             idempotency_key="independent-during-provider-response",
         )
-    assert dispatcher._claim_delivery()["message_id"] == unrelated["id"]
+    independent = dispatcher._claim_delivery()
+    assert independent["message_id"] == unrelated["id"]
 
     output = service.observe_worker_output(**binding, event=_event())
     _terminal(service, binding, settle=False)
     assert Dispatcher(service, system["settings"])._claim_delivery() is None
     _finalize_successful_capture(service, binding)
 
+    # The older completion is now ready. It must not overlap the newer
+    # notification, either while leased or during its queue submission.
+    other = Dispatcher(service, system["settings"])
+    assert other._claim_delivery() is None
+    submissions = []
+
+    async def submit(runtime, message):
+        submissions.append(message["id"])
+        assert other._claim_delivery() is None
+        return RuntimeDispatchResult(
+            success=True,
+            native_session_id=runtime["native_session_id"],
+            state=RuntimeState.READY,
+            metadata={"delivery_method": "thread_queue", "delivery_acceptance": "queued"},
+        )
+
+    monkeypatch.setattr(dispatcher.registry.get("codex-app-server"), "dispatch", submit)
+    asyncio.run(dispatcher._process_delivery(independent))
+    assert _delivery(service, unrelated["id"])["state"] == "delivered"
     claimed = dispatcher._claim_delivery()
     assert claimed is not None and claimed["message_id"] == message_id
+    asyncio.run(dispatcher._process_delivery(claimed))
+    assert submissions == [unrelated["id"], message_id]
+    assert _delivery(service, message_id)["state"] == "delivered"
     assert dispatcher._claim_delivery() is None
     current = service.get_work(work["id"])
     assert current["provider_response"]["current"]["record_availability"] == "recorded"
@@ -82,6 +111,55 @@ def test_explicit_completion_waits_for_its_provider_response(system) -> None:
         (attempt["id"], current["open_boundaries"][0]["id"]),
     )[0] == 1
     _review_and_accept(service, actor, work)
+
+
+@pytest.mark.parametrize("settled", [False, True])
+def test_next_free_slot_prioritizes_only_ready_supervisor_reports(system, settled) -> None:
+    service = system["service"]
+    actor, work, binding = _capture_fixture(system)
+    created = service.create_principal(
+        system["cao"], PrincipalCreate(name="independent-worker", role="worker")
+    )
+    runtime, worker, _ = enroll_ready_worker_runtime(
+        service, system["cao"], created["principal"]["id"]
+    )
+    service.assign_work(
+        actor,
+        WorkAssignment(
+            worker_id=worker["id"],
+            runtime_session_id=runtime["id"],
+            title="Independent long turn",
+            objective="Perform an independent check.",
+            acceptance=["Check recorded"],
+        ),
+    )
+    result = service.report(
+        system["worker"],
+        work["current_attempt"]["id"],
+        ReportInput(
+            kind="completion_claim",
+            expected_generation=work["generation"],
+            expected_goal_version=work["goal_version"],
+            expected_goal_packet_digest=work["current_attempt"]["goal_packet_digest"],
+            expected_task_packet_digest=work["current_attempt"]["task_packet_digest"],
+            summary="Ready for review.",
+            idempotency_key="completion-after-independent-assignment",
+        ),
+    )
+    report_id = result["report_receipt"]["message_id"]
+    service.observe_worker_output(**binding, event=_event())
+    _terminal(service, binding, settle=settled)
+    dispatcher = Dispatcher(service, system["settings"])
+    first = dispatcher._claim_delivery()
+    assert first is not None
+    if settled:
+        assert first["message_id"] == report_id
+        # A notification in flight does not reserve any other free slot.
+        assert dispatcher._claim_delivery()["recipient_id"] == worker["id"]
+    else:
+        assert first["recipient_id"] == worker["id"]
+        assert _delivery(service, report_id)["state"] == "queued"
+    assert dispatcher._claim_delivery() is None
 
 
 def test_completion_without_provider_capture_is_not_delayed(system) -> None:

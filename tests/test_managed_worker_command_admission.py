@@ -168,6 +168,7 @@ def _instruct(
     return service.instruct_worker_thread(
         actor,
         InstructWorkerThreadInput(
+            prediction="The assigned result will be reproducible under the stated conditions.",
             worker_thread_id=thread_id,
             expected_generation=1,
             objective="Produce the exact durable result.",
@@ -320,6 +321,7 @@ def _offline_revised_work(
             "expected_purpose_version": 1,
             "work_item_id": work_id,
             "expected_version": 1,
+            "prediction": "The revised output remains independently verifiable.",
             "objective": "Produce the revised exact durable result.",
             "maturity": GoalMaturity.DEFINED.value,
             "acceptance": ["The revised result is independently reviewable."],
@@ -877,6 +879,7 @@ def test_foreign_attachment_cannot_replay_cached_work_authority(
         waiting = _question(service, worker, work_id, suffix="cache-revise-goal")
         _wait_user(service, owner, waiting, suffix="cache-revise-goal")
         revision = GoalRevision(
+            prediction="The assigned result will be reproducible under the stated conditions.",
             expected_version=1,
             objective="Persist the exact owner-authorized revised objective.",
             maturity=GoalMaturity.DEFINED,
@@ -941,6 +944,7 @@ def test_foreign_attachment_cannot_replay_cached_assignment_result(
     thread_id = _new_thread(service, owner, tmp_path, suffix="cache-owner-assign")
     route = _thread_route(service, thread_id)
     request = WorkAssignment(
+        prediction="The assigned result will be reproducible under the stated conditions.",
         worker_id=str(route["principal_id"]),
         managed_worker_thread_id=thread_id,
         managed_worker_thread_generation=1,
@@ -1146,6 +1150,7 @@ def test_foreign_attachment_cannot_replay_cached_review_bundle(
         ),
     )
     request = ReviewInput(
+        prediction_check={"verdict": "matched", "outcome": "direct_success", "observed": "The reported test reproduced the expected result."},
         attempt_id=str(attempt["id"]),
         verdict=ReviewVerdict.NEEDS_WORK,
         summary="The owning conversation requests one exact correction.",
@@ -1913,6 +1918,7 @@ def test_resume_then_instruction_reuses_the_fresh_pending_epoch(
     instructed = service.instruct_worker_thread(
         actor,
         InstructWorkerThreadInput(
+            prediction="The assigned result will be reproducible under the stated conditions.",
             worker_thread_id=thread_id,
             expected_generation=3,
             title="Resumed exact task",
@@ -1967,6 +1973,7 @@ def test_generic_managed_assignment_cannot_guess_the_only_thread(
         service.assign_work(
             actor,
             WorkAssignment(
+                prediction="The assigned result will be reproducible under the stated conditions.",
                 worker_id=str(route["principal_id"]),
                 title="Ambiguous generic managed assignment",
                 objective="Do not guess a logical Worker thread.",
@@ -1992,6 +1999,7 @@ def test_full_assignment_model_requires_and_persists_the_exact_thread_pair(
     assigned = service.assign_work(
         actor,
         WorkAssignment(
+            prediction="The assigned result will be reproducible under the stated conditions.",
             worker_id=str(route["principal_id"]),
             runtime_session_id=str(route["runtime_session_id"]),
             managed_worker_thread_id=thread_id,
@@ -2044,6 +2052,7 @@ def test_managed_assignment_rejects_a_noncanonical_runtime_without_mutation(
         service.assign_work(
             actor,
             WorkAssignment(
+                prediction="The assigned result will be reproducible under the stated conditions.",
                 worker_id=str(route["principal_id"]),
                 runtime_session_id=str(system["runtime"]["id"]),
                 managed_worker_thread_id=thread_id,
@@ -2227,6 +2236,7 @@ def test_unsettled_execution_blockers_leave_every_command_row_unchanged(
             actor,
             work_id,
             GoalRevision(
+                prediction="The assigned result will be reproducible under the stated conditions.",
                 expected_version=1,
                 objective="This revision must not cross an unsettled outcome.",
                 maturity=GoalMaturity.DEFINED,
@@ -2264,6 +2274,7 @@ def test_concurrent_offline_revisions_advance_once_and_stale_loser_writes_nothin
                 actor,
                 work_id,
                 GoalRevision(
+                    prediction="The assigned result will be reproducible under the stated conditions.",
                     expected_version=1,
                     objective=f"Persist exactly one concurrent revision {ordinal}.",
                     maturity=GoalMaturity.DEFINED,
@@ -2340,6 +2351,7 @@ def test_two_authentic_connections_replay_same_offline_revision_once(
     _wait_user(service, actor_one, waiting, suffix="revise-same-key")
     _disconnect_with_native(service, runtime_id, native_session_id="native-revise-same-key")
     request = GoalRevision(
+        prediction="The assigned result will be reproducible under the stated conditions.",
         expected_version=1,
         objective="Persist this identical revision exactly once.",
         maturity=GoalMaturity.DEFINED,
@@ -2734,6 +2746,7 @@ def test_disposed_retry_replay_survives_later_legitimate_work_evolution(
         actor,
         work_id,
         GoalRevision(
+            prediction="The assigned result will be reproducible under the stated conditions.",
             expected_version=1,
             objective="Produce the later, independently revised result.",
             maturity=GoalMaturity.DEFINED,
@@ -3403,6 +3416,7 @@ def test_legacy_null_work_binding_never_guesses_its_unique_managed_thread(
                 actor,
                 work_id,
                 GoalRevision(
+                    prediction="The assigned result will be reproducible under the stated conditions.",
                     expected_version=1,
                     objective="Do not infer legacy logical authority.",
                     maturity=GoalMaturity.DEFINED,
@@ -3452,6 +3466,7 @@ def test_connected_commands_do_not_rotate_the_execution_connection(
                 actor,
                 work_id,
                 GoalRevision(
+                    prediction="The assigned result will be reproducible under the stated conditions.",
                     expected_version=1,
                     objective="Revise without rotating the live connection.",
                     maturity=GoalMaturity.DEFINED,

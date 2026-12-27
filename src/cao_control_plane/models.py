@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import re
 from enum import StrEnum
+from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
 from pydantic import (
     AliasChoices,
+    AwareDatetime,
     BaseModel,
     ConfigDict,
     Field,
@@ -360,6 +362,10 @@ class WorkerThreadLifecycleInput(APIModel):
 
 
 class PurposeCriterion(APIModel):
+    depends_on: list[str] = Field(
+        default_factory=list, max_length=15, exclude_if=lambda v: not v,
+        description="Other condition IDs needed for this result. Omit for independent conditions.",
+    )
     id: str = Field(pattern=r"^[a-z][a-z0-9_-]{0,63}$")
     condition: str = Field(min_length=1, max_length=2000, pattern=r"\S")
     evidence: str = Field(min_length=1, max_length=2000, pattern=r"\S")
@@ -370,8 +376,84 @@ class PurposeCriterion(APIModel):
         return value.strip()
 
 
+class FutureScene(APIModel):
+    """A concrete episode of successful use, independent of a proposed solution."""
+
+    beneficiary: str = Field(min_length=1, max_length=240, pattern=r"\S")
+    situation: str = Field(min_length=1, max_length=600, pattern=r"\S")
+    action: str = Field(min_length=1, max_length=600, pattern=r"\S")
+    observable_result: str = Field(min_length=1, max_length=800, pattern=r"\S")
+
+
+CaseLabel = Annotated[str, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.:@-]{0,95}$")]
+
+
+class CaseStep(APIModel):
+    case_id: CaseLabel
+    revision: int = Field(ge=1, strict=True)
+    stage: CaseLabel
+    kind: EffectKind
+    target: CaseLabel
+    action: CaseLabel
+    source: CaseLabel
+    content_digest: str = Field(default="", pattern=r"^(?:(?:sha256:)?[a-f0-9]{64})?$")
+    argv_digest: str = Field(default="", pattern=r"^(?:(?:sha256:)?[a-f0-9]{64})?$")
+    workdir_digest: str = Field(default="", pattern=r"^(?:(?:sha256:)?[a-f0-9]{64})?$")
+    cost: int = Field(default=0, strict=True, ge=0, le=2**63 - 1)
+    unit: CaseLabel | None = None
+
+    @model_validator(mode="after")
+    def check_cost(self) -> CaseStep:
+        if bool(self.cost) != bool(self.unit):
+            raise ValueError("Specify positive cost and its unit together")
+        return self
+
+
+class CasePractice(APIModel):
+    attachment_id: str = Field(min_length=1)
+    step: CaseStep
+    paused: bool = False
+    valid: bool | None = None
+    assessment_source: CaseLabel | None = None
+    valid_until: AwareDatetime | None = None
+
+    @model_validator(mode="after")
+    def check_assessment(self) -> CasePractice:
+        if self.valid is not None and not self.assessment_source:
+            raise ValueError("An assessment needs a source")
+        return self
+
+
+class Delegation(APIModel):
+    case_id: CaseLabel | Literal["*"]
+    source: CaseLabel
+    strength: Literal["allow", "ask", "deny", "stop"]
+    require_valid: bool = False
+    budget: int | None = Field(default=None, strict=True, ge=0, le=2**63 - 1)
+    unit: CaseLabel | None = None
+
+    @model_validator(mode="after")
+    def check_budget(self) -> Delegation:
+        if (self.budget is not None) != bool(self.unit):
+            raise ValueError("Specify budget and unit together")
+        return self
+
+
 class WorkerPurposeContract(APIModel):
     """Fixed business outcomes and judgment boundaries, not a chosen method."""
+
+    prepare_only: bool = Field(
+        default=False, strict=True, exclude_if=lambda v: not v,
+        description="Only local preparation for this case. No contact, spend or external effect.",
+    )
+    case_step: CaseStep | None = Field(
+        default=None, exclude_if=lambda v: v is None,
+        description="Use the current sourced case step returned by cao_list_managed_workers for case-bound work.",
+    )
+    future: FutureScene | None = Field(
+        default=None, exclude_if=lambda v: v is None,
+        description="Required on new definitions. Who, in what actual circumstances, does what and observes which end result?",
+    )
 
     outcome: str = Field(min_length=1, max_length=2000, pattern=r"\S")
     scope: str = Field(min_length=1, max_length=2000, pattern=r"\S")
@@ -387,9 +469,19 @@ class WorkerPurposeContract(APIModel):
 
     @model_validator(mode="after")
     def validate_fixed_contract(self) -> WorkerPurposeContract:
+        if self.prepare_only and not self.case_step:
+            raise ValueError("Case preparation requires its sourced procedure")
         ids = [criterion.id for criterion in self.criteria]
         if len(ids) != len(set(ids)):
             raise ValueError("purpose criterion ids must be unique")
+        for criterion in self.criteria:
+            deps = criterion.depends_on
+            if len(set(deps)) != len(deps) or not set(deps) <= set(ids):
+                raise ValueError("Use distinct prerequisite IDs from this purpose")
+        try:
+            TopologicalSorter({c.id: c.depends_on for c in self.criteria}).prepare()
+        except CycleError as exc:
+            raise ValueError("Purpose conditions cannot depend on themselves or form cycles") from exc
         size = sum(len(value) for value in (
             self.outcome, self.scope, self.completion, self.authority, self.unmet_action,
         )) + sum(len(item.id) + len(item.condition) + len(item.evidence) for item in self.criteria)
@@ -398,11 +490,24 @@ class WorkerPurposeContract(APIModel):
         return self
 
 
+class GoalLink(APIModel):
+    node: str = Field(pattern=r"^[a-z][a-z0-9_-]{0,63}$")
+    criterion_id: str = Field(pattern=r"^[a-z][a-z0-9_-]{0,63}$")
+    role: Literal["produce", "verify", "use"]
+
+
+class GoalParticipation(APIModel):
+    goal_id: str = Field(pattern=r"^[a-z][a-z0-9_-]{0,63}$")
+    expected_revision: int = Field(ge=1, strict=True)
+    links: list[GoalLink] = Field(min_length=1, max_length=32)
+
+
 class SetWorkerPurposeInput(WorkerThreadLifecycleInput):
     """Define the enduring business direction entrusted to this exact Worker."""
 
     purpose: str = Field(min_length=1, max_length=8000, pattern=r"\S")
     contract: WorkerPurposeContract
+    shared_goal: GoalParticipation | None = Field(default=None, exclude_if=lambda v: v is None)
     expected_purpose_version: int = Field(default=0, ge=0, strict=True)
     reason: str = Field(min_length=1, max_length=2000, pattern=r"\S")
 
@@ -424,8 +529,31 @@ class ResumeWorkerThreadInput(WorkerThreadLifecycleInput):
     """
 
 
-class InstructWorkerThreadInput(WorkerThreadLifecycleInput, PurposeCheckedInput):
+class PlannedTask(PurposeCheckedInput):
+    initial_future: FutureScene | None = Field(
+        default=None, exclude_if=lambda v: v is None,
+        description="Only for the first task against a pre-Futura purpose with no scene. Keep its original direction.",
+    )
+    prediction: str | None = Field(
+        default=None, exclude_if=lambda value: value is None, min_length=1, max_length=1000, pattern=r"\S",
+        description="For each managed task, predict an observable result and the conditions under which it should occur, before dispatch.",
+    )
+
+
+class PurposeContribution(APIModel):
+    """Required for multiple purpose criteria. Identify the conditions and expected contribution."""
+
+    criterion_ids: list[str] = Field(min_length=1, max_length=16)
+    reason: str = Field(min_length=1, max_length=2000, pattern=r"\S",
+                        description="What is missing and how this task changes or tests it.")
+
+
+class InstructWorkerThreadInput(WorkerThreadLifecycleInput, PlannedTask):
     """Record one sealed Work for an exact active managed Worker thread."""
+    purpose_contribution: PurposeContribution | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+        description="Required for multiple business criteria. A single criterion is linked automatically.",
+    )
 
     title: str | None = Field(default=None, min_length=1, max_length=300)
     purpose_continuation_id: str | None = Field(default=None, pattern=r"^pcn_[a-f0-9]{32}$")
@@ -514,7 +642,11 @@ class AssignmentDependency(StrEnum):
     DOCKER_API_PING = "docker_api_ping"
 
 
-class WorkAssignment(PurposeCheckedInput):
+class WorkAssignment(PlannedTask):
+    purpose_contribution: PurposeContribution | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+        description="Required for multiple business criteria. A single criterion is linked automatically.",
+    )
     worker_id: str
     title: str = Field(min_length=1, max_length=300)
     objective: str = Field(min_length=1, validation_alias=AliasChoices("instruction", "objective"))
@@ -679,7 +811,11 @@ class IntentDisposition(PurposeCheckedInput):
         return self
 
 
-class GoalRevision(PurposeCheckedInput):
+class GoalRevision(PlannedTask):
+    purpose_contribution: PurposeContribution | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+        description="Required for multiple business criteria. A single criterion is linked automatically.",
+    )
     expected_version: int = Field(ge=1)
     objective: str = Field(min_length=1, validation_alias=AliasChoices("instruction", "objective"))
     maturity: GoalMaturity
@@ -722,6 +858,10 @@ class ReasonerTurnAcquireInput(APIModel):
 
 
 class PurposeCriterionAssessment(APIModel):
+    verdict: Literal["met", "unmet", "unverified"] | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+        description="Explicit for partial progress. Achievement requires every condition met.",
+    )
     criterion_id: str = Field(pattern=r"^[a-z][a-z0-9_-]{0,63}$")
     evidence: str = Field(min_length=1, max_length=2000, pattern=r"\S")
 
@@ -824,7 +964,11 @@ class MemoryReadInput(APIModel):
 class MemoryWriteInput(APIModel):
     """Record CAO-curated memory without treating it as execution authority."""
 
-    work_item_id: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
+    work_item_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
+    merge_from: dict[str, Annotated[int, Field(strict=True, ge=1, le=2**63 - 1)]] = Field(
+        default_factory=dict, max_length=19,
+        description="For consolidation only, map each other equivalent memory ID to its exact revision. Omit work_item_id.",
+    )
     primary_abstraction: str = Field(min_length=1, max_length=512, pattern=r"\S")
     cue_anchors: list[Annotated[str, Field(min_length=1, max_length=256, pattern=r"\S")]] = Field(
         max_length=32, strict=True
@@ -834,6 +978,29 @@ class MemoryWriteInput(APIModel):
     memory_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
     expected_revision: int = Field(default=0, ge=0, le=2**63 - 1, strict=True)
     idempotency_key: str = Field(min_length=1, max_length=256, pattern=r"\S")
+
+    @model_validator(mode="after")
+    def validate_memory_source(self) -> MemoryWriteInput:
+        if self.merge_from:
+            if self.work_item_id is not None or not self.memory_id or not self.expected_revision:
+                raise ValueError("A merge requires a versioned destination and no new Work")
+            if self.memory_id in self.merge_from or any(
+                not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}", key) for key in self.merge_from
+            ):
+                raise ValueError("Use distinct valid source memory IDs")
+        elif not self.work_item_id:
+            raise ValueError("A source Work is required outside a merge")
+        return self
+
+
+class OwnerMemoryReflectionInput(MemoryWriteInput):
+    """An owner-selected lesson from a versioned Work in this project."""
+
+    work_item_id: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
+    attachment_id: str = Field(pattern=r"^cat_[0-9a-f]{32}$")
+    project_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
+    expected_goal_version: int = Field(ge=1, le=2**63 - 1, strict=True)
+    scope: Literal["project"]
 
 
 class WorkHistoryReadInput(APIModel):
@@ -1011,11 +1178,42 @@ class PurposeNextActionInput(PurposeCheckedInput):
     resume_at: str | None = Field(default=None, max_length=40)
     resume_condition: str = Field(default="", max_length=2000)
     requester_input_kind: Literal["new_authority", "budget", "business_direction", "private_information"] | None = None
-    criterion_assessments: list[PurposeCriterionAssessment] = Field(default_factory=list, max_length=16)
+    criterion_assessments: list[PurposeCriterionAssessment] = Field(default_factory=list, max_length=32)
     idempotency_key: str = Field(min_length=1, max_length=256)
 
 
+class PlanningLesson(APIModel):
+    """A safe, reusable project lesson curated by CAO. Never copy the report."""
+
+    primary_abstraction: str = Field(min_length=1, max_length=512, pattern=r"\S")
+    cue_anchors: list[Annotated[str, Field(min_length=1, max_length=256, pattern=r"\S")]] = Field(
+        min_length=1, max_length=8,
+    )
+    value: str = Field(min_length=1, max_length=2000, pattern=r"\S",
+                       description="What assumption failed and what to check earlier next time.")
+
+
+class PredictionCheck(APIModel):
+    outcome: Literal["direct_success", "direct_failure", "proxy_only", "not_tested"] = Field(
+        description="Separately judge the whole future scene. Direct requires the actual intended setting and end result.",
+    )
+    verdict: Literal["matched", "missed", "unverified"]
+    observed: str = Field(min_length=1, max_length=2000, pattern=r"\S",
+                          description="Observed result, setting and evidence. A proxy alone cannot verify real use.")
+    lesson: PlanningLesson | None = None
+
+    @model_validator(mode="after")
+    def learn_from_miss(self) -> PredictionCheck:
+        if (self.verdict == "missed" or self.outcome == "direct_failure") and self.lesson is None:
+            raise ValueError("A miss or direct failure requires a safe reusable planning lesson")
+        return self
+
+
 class ReviewInput(PurposeCheckedInput):
+    prediction_check: PredictionCheck | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+        description="Required for a predicted task, independent of the task verdict. For a miss or direct failure include a safe project lesson.",
+    )
     next_action: CheckpointNextInput | None = Field(default=None, exclude_if=lambda value: value is None)
     attempt_id: str
     verdict: ReviewVerdict
@@ -1148,6 +1346,7 @@ class PushNotificationConfigInput(APIModel):
 
 
 class EffectGrantInput(APIModel):
+    delegation: Delegation | None = Field(default=None, exclude_if=lambda v: v is None)
     principal_id: str
     kind: EffectKind
     target_pattern: str = Field(min_length=1)
@@ -1160,6 +1359,7 @@ class EffectGrantInput(APIModel):
 
 
 class EffectCheckInput(APIModel):
+    case_step: CaseStep | None = Field(default=None, exclude_if=lambda v: v is None)
     principal_id: str
     kind: EffectKind
     target: str
@@ -1167,14 +1367,14 @@ class EffectCheckInput(APIModel):
     content_digest: str = ""
     argv_digest: str = ""
     workdir_digest: str = ""
-    # Empty for ordinary effects.  Close cleanup effects must carry all four
+    # Empty for ordinary effects.  Close cleanup effects must carry all six
     # fields, which makes their authority/evidence non-reusable across work.
     cleanup_work_item_id: str = ""
     cleanup_generation: int | None = Field(default=None, ge=1)
     cleanup_preparation_id: str = ""
     cleanup_target_kind: str = ""
     cleanup_target_fingerprint: str = ""
-    cleanup_execution_digest: str = Field(default="", pattern=r"^[0-9a-f]{64}$")
+    cleanup_execution_digest: str = Field(default="", pattern=r"^(?:[0-9a-f]{64})?$")
 
     @model_validator(mode="after")
     def _validate_cleanup_binding(self) -> EffectCheckInput:

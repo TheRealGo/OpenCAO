@@ -251,6 +251,7 @@ def test_real_scoped_mcp_and_provider_start_across_two_worker_launches(tmp_path,
 
         async def launch_checkpoint(index):
             instructed = service.instruct_worker_thread(cao, InstructWorkerThreadInput(
+                prediction="The assigned result will be reproducible under the stated conditions.",
                 worker_thread_id=worker_thread_id, expected_purpose_version=1,
                 instruction=f"Verify finite local checkpoint {index}; preserve evidence for review.",
                 idempotency_key=f"checkpoint-{index}"))

@@ -59,6 +59,49 @@ def isolated_instruction_judge(monkeypatch):
     monkeypatch.setattr("cao_control_plane.service.read_requester_context", source)
     monkeypatch.setattr(CodexInstructionReviewer, "review", judge)
 
+    def infer(_self, _prompt, inputs, schema):
+        from cao_control_plane.futura import (
+            Comparison,
+            Forecast,
+            LessonCheck,
+            Observation,
+            Reassessment,
+            Rehearsal,
+            Step,
+        )
+        from cao_control_plane.submission_review import SubmissionReview
+
+        if schema is SubmissionReview:
+            available = {**inputs["changes"], **inputs.get("current_at_findings", {})}
+            for document in inputs.get("text_in_order", {}).values():
+                available.update({piece["key"]: piece["text"] for piece in document})
+            key = next((k for k in available if k == "claim" or k.startswith("answer.")), "claim")
+            return SubmissionReview(repair_keys=[], verdict="ready", checks=[
+                {"criterion_id": c["id"], "status": "met", "basis": "Fixture evidence.", "evidence_keys": [key], "compare_with": [], "member_keys": [], "outside_keys": [], "across_items": False}
+                for c in inputs["criteria"]], impact="Scope checked.", advisory="")
+        if schema is Forecast:
+            return Forecast(verdict="matched", quote=inputs["observed"][:100], direct_failure=False,
+                            planning_deltas=[], lesson_supported="proposed_lesson" in inputs)
+        if schema is Reassessment:
+            plan = infer(_self, _prompt, inputs, Rehearsal)
+            disputed = plan.steps[0] if inputs["observation_scope"] == "requester correction" else plan.steps[-1]
+            return Reassessment(steps=plan.steps, lesson_checks=plan.lesson_checks, invalidated=[disputed.criterion_id])
+        if schema is Rehearsal:
+            checks = [LessonCheck(criterion_id=None, test_excerpt=None, reason="Different situation.")
+                      for _ in inputs["lessons"]]
+            return Rehearsal(lesson_checks=checks, steps=[
+                Step(criterion_id=c["id"], requires=[], external_wait=None, prerequisite=c["condition"][:450],
+                     counterexample="A proxy may bypass a prerequisite.", test=c["evidence"][:450])
+                for c in inputs["criteria"]
+            ])
+        assert schema is Comparison
+        return Comparison(required="Test the intended use.", entry_quote=inputs["observed"][:100], bypassed=None, coverage=[
+            Observation(criterion_id=c["criterion_id"], quote=inputs["observed"][:100], status="observed")
+            for c in inputs["assessments"]
+        ], demonstrated=True, quote=inputs["observed"][:100], finding="Test-controlled result.")
+
+    monkeypatch.setattr(CodexInstructionReviewer, "infer", infer)
+
 
 @pytest.fixture(autouse=True)
 def release_pytest_asyncio_spare_loop(request):
@@ -84,6 +127,8 @@ def release_pytest_asyncio_spare_loop(request):
 
 def business_purpose_contract() -> dict[str, Any]:
     return {
+        "future": {"beneficiary": "Service operator", "situation": "Normal deployment after a change",
+                   "action": "Run the assigned operation", "observable_result": "The expected result is available."},
         "outcome": "Keep service outcomes reliable as requirements evolve.",
         "scope": "The responsibilities explicitly assigned to this Worker.",
         "criteria": [{"id": "reliability", "condition": "The assigned outcome is supported by verified evidence.",

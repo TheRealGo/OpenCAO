@@ -146,6 +146,27 @@ class OwnerPrivateArtifactPreservation:
             self._write_or_validate_archive_bytes(content, archive, canonical_digest)
         return self._staged_reference(canonical_digest)
 
+    def read_verified_text(self, *, digest: str) -> str:
+        """Verify the full bounded text once for internal use, including credential checks."""
+        canonical_digest = self._digest(digest)
+        with self._locked():
+            encoded = self._read_staged_archive_bounded(canonical_digest)
+        try:
+            decoded = encoded.decode("utf-8", errors="strict")
+        except UnicodeDecodeError as error:
+            raise ArtifactPreservationProviderError(
+                "artifact_content_not_utf8"
+            ) from error
+        if contains_control_plane_secret(decoded):
+            raise ArtifactPreservationProviderError(
+                "artifact_content_contains_control_plane_secret"
+            )
+        if contains_generic_credential_text(decoded):
+            raise ArtifactPreservationProviderError(
+                "artifact_content_contains_generic_credential"
+            )
+        return decoded
+
     def read_verified_text_chunk(
         self,
         *,
@@ -161,7 +182,6 @@ class OwnerPrivateArtifactPreservation:
         cannot silently replace or skip bytes.
         """
 
-        canonical_digest = self._digest(digest)
         if (
             not isinstance(byte_offset, int)
             or isinstance(byte_offset, bool)
@@ -181,22 +201,7 @@ class OwnerPrivateArtifactPreservation:
                 "artifact_content_chunk_size_invalid"
             )
 
-        with self._locked():
-            encoded = self._read_staged_archive_bounded(canonical_digest)
-        try:
-            decoded = encoded.decode("utf-8", errors="strict")
-        except UnicodeDecodeError as error:
-            raise ArtifactPreservationProviderError(
-                "artifact_content_not_utf8"
-            ) from error
-        if contains_control_plane_secret(decoded):
-            raise ArtifactPreservationProviderError(
-                "artifact_content_contains_control_plane_secret"
-            )
-        if contains_generic_credential_text(decoded):
-            raise ArtifactPreservationProviderError(
-                "artifact_content_contains_generic_credential"
-            )
+        encoded = self.read_verified_text(digest=digest).encode("utf-8")
         if byte_offset > len(encoded):
             raise ArtifactPreservationProviderError(
                 "artifact_content_offset_out_of_range"

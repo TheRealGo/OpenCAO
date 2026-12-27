@@ -9,8 +9,10 @@ from cao_control_plane.mcp import (
     CONVERSATION_FINISH_WORKER_THREAD_TOOL,
     CONVERSATION_RESUME_WORKER_THREAD_TOOL,
     MCPServer,
+    conversation_proxy_tools,
     conversation_server_tools,
 )
+from cao_control_plane.models import InstructWorkerThreadInput
 
 ROOT = Path(__file__).resolve().parents[1]
 AGENT_MAP = ROOT / "AGENTS.md"
@@ -82,6 +84,29 @@ def test_handoff_scopes_a_wait_to_the_deliverable_that_depends_on_it() -> None:
     assert "the Worker can prepare an authorized draft" in handoff
     assert "If drafting itself needs that decision, carry the draft as waiting" in handoff
     assert "a new report, an observed change that satisfies the trigger" in handoff
+    assert "Before releasing the successor and again at signoff" in handoff
+    assert "corrections within that turn" in handoff
+    assert "before overlapping work proceeds" in handoff
+    assert "start competing operations from the closed chat" in _normalized_text(AGENT_MAP)
+
+
+def test_instruction_exposes_the_artifact_default_and_report_only_choice() -> None:
+    tool = next(t for t in conversation_proxy_tools() if t["name"] == "cao_instruct_worker_thread")
+    schema = tool["inputSchema"]
+    assert {"oneOf", "anyOf", "allOf"}.isdisjoint(schema)
+    contract = schema["properties"]["completion_contract"]
+    request = InstructWorkerThreadInput(
+        worker_thread_id="mwt_sample",
+        expected_purpose_version=1,
+        instruction="Report the result without creating files.",
+        idempotency_key="report-only",
+    )
+    assert contract["default"] == request.completion_contract.value == "completion_required"
+    assert "no_artifact_expected" in contract["enum"]
+    # Some clients expose the tool description without individual argument descriptions.
+    assert "completion_contract=no_artifact_expected" in tool["description"]
+    assert "completion_required" in tool["description"]
+    assert "completion_contract=no_artifact_expected" in _normalized_text(RUNBOOK)
 
 
 def test_verified_artifact_content_is_required_for_detail_level_review() -> None:
@@ -170,6 +195,9 @@ def test_unmet_purpose_requires_continuation_or_visible_escalation() -> None:
     agent_text = _normalized_text(AGENT_MAP)
     runbook_text = _normalized_text(RUNBOOK)
     assert "continue or escalate: Worker to CAO, CAO to requester" in agent_text
+    assert "keep the returned kind, id and processing instructions" in agent_text
+    assert "purpose-only `wait_user` has no separate notice" in agent_text
+    assert "respect the authorized sender" in agent_text
     assert "Missing knowledge, an unknown solution, and system failure" in runbook_text
     assert "ACK or handled records communication, never resolution" in runbook_text
     assert "Missing system recovery is not user-needed" not in runbook_text
@@ -431,3 +459,11 @@ def test_cao_judges_each_instruction_and_report_against_durable_worker_purpose()
                  "cao_dispose_boundary", "cao_resume_work", "cao_mark_handled", "cao_record_requester_decision"):
         assert "purpose" in tools[name]["description"]
         assert "expected_purpose_version" in tools[name]["inputSchema"]["properties"]
+
+
+def test_shared_experience_is_curated_on_evidence():
+    assert "cao_remember_memory" in AGENT_MAP.read_text()
+    text = _normalized_text(RUNBOOK)
+    for phrase in ("cao-a2a memory reflect", "reusable lesson", "expected_goal_version",
+                   "search before writing", "do not create a Work"):
+        assert phrase in text

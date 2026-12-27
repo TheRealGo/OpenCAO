@@ -22,7 +22,14 @@ from pathlib import Path
 from typing import Any, Literal, NoReturn, cast
 from urllib.parse import unquote, unquote_to_bytes, urlsplit
 
-from . import purpose_continuation
+from . import (
+    case_policy,
+    futura,
+    goal_graph,
+    planning_recall,
+    purpose_continuation,
+    submission_review,
+)
 from .artifact_content_contract import (
     ArtifactContentTypeError,
     canonical_utf8_text_media_type,
@@ -56,6 +63,7 @@ from .connection_contract import (
     cao_automatic_wake_ready_tx,
 )
 from .database import (
+    _AFTER_RATE_LIMITED_INPUT_SQL,
     Database,
     _assignment_is_unclaimed,
     _backfill_managed_worker_recovery_actions,
@@ -112,6 +120,7 @@ from .models import (
     BoundaryInput,
     BoundaryKind,
     CAOSessionAttachment,
+    CasePractice,
     CloseCAOConversationInput,
     CompletionContract,
     DeleteWorkerThreadInput,
@@ -197,7 +206,7 @@ from .security import (
     hash_token,
     matches,
     require_loopback_url,
-    split_label_comparisons,
+    split_non_path_slashes,
     verify_token,
 )
 from .supervision_control import (
@@ -219,6 +228,7 @@ from .worker_output import (
     require_reviewable_output_tx,
 )
 from .worker_purpose import (
+    CONTRIBUTION_KEY,
     PURPOSE_GUIDANCE,
     bind_work_purpose_tx,
     confirm_work_purpose_tx,
@@ -741,7 +751,7 @@ def _contains_private_locator(value: Any) -> bool:
         without_public_urls = _without_public_http_urls(normalized)
         if _TASK_PRIVATE_LOCATOR.search(without_public_urls) is not None:
             return True
-        without_public_urls = " ".join(split_label_comparisons(without_public_urls))
+        without_public_urls = " ".join(split_non_path_slashes(without_public_urls))
         for index, character in enumerate(without_public_urls):
             if character not in {"/", "~"}:
                 continue
@@ -978,7 +988,8 @@ class ControlPlane:
         self.owner_private_artifact_preservation = OwnerPrivateArtifactPreservation(
             settings.state_dir
         )
-        self._schedule_executable_recovery_notifications()
+        if not database.existing_only:
+            self._schedule_executable_recovery_notifications()
 
     def notification_source_identities(self, native_thread_id: str) -> tuple[dict[str, str], dict[str, str]]:
         """Bind native input origins to this conversation's sealed Messages."""
@@ -3792,6 +3803,7 @@ class ControlPlane:
 
     def _managed_worker_spec_view_tx(
         self, connection: sqlite3.Connection, row: sqlite3.Row, *, decision_owners: set[str] | None = None,
+        inventory: dict[str, list[int]] | None = None,
     ) -> dict[str, Any]:
         value = dict(row)
         principal = connection.execute(
@@ -3827,8 +3839,13 @@ class ControlPlane:
             )
             value["purpose_supervision"] = purpose_continuation.worker_summary_tx(
                 connection, str(thread["id"]), decision_owners=decision_owners if thread["state"] == "active" else None,
+                sequences=inventory.get(thread["id"], []) if inventory is not None else None,
             )
             value["thread_state"] = str(thread["state"])
+            if thread["state"] == "active" and decision_owners:
+                value["purpose_progress"] = purpose_continuation.progress_tx(
+                    connection, value["worker_purpose"], decision_owners, inventory=inventory,
+                )
             value["thread_generation"] = int(thread["generation"])
             value["connection_generation"] = int(thread["connection_generation"] or 0)
             runtime_session_id = str(thread["current_runtime_session_id"] or "")
@@ -3889,7 +3906,10 @@ class ControlPlane:
         value.pop("provider_scope_digest", None)
         return value
 
-    def list_managed_workers(self, actor: dict[str, Any]) -> list[dict[str, Any]]:
+    @planning_recall.enrich_read
+    def list_managed_workers(
+        self, actor: dict[str, Any], *, after_report: bool = False,
+    ) -> goal_graph.WorkerInventory:
         self._require_role(actor, PrincipalRole.CAO)
         attachment_id = str(actor.get("_cao_attachment_id") or "")
         generation = actor.get("_cao_attachment_generation")
@@ -3899,10 +3919,16 @@ class ControlPlane:
             or not isinstance(generation, int)
         ):
             raise AuthorizationError("managed Worker list requires an attached CAO conversation")
-        with self.db.transaction() as connection:
+        # Check authority and project the list in one WAL snapshot without
+        # reserving the writer that persists concurrent Worker output.
+        with self.db.transaction(immediate=False) as connection:
             self._require_current_cao_attachment_actor_tx(
                 connection, actor, allow_runtime_credential=False
             )
+            # Leave queued reports to their own turns. Dead deliveries and expired
+            # dispatches cannot promise another turn and must not starve other work.
+            if after_report and purpose_continuation.reports_pending_tx(connection, actor["id"], attachment_id):
+                return goal_graph.WorkerInventory([], {})
             rows = connection.execute(
                 """
                 SELECT spec.*
@@ -3913,22 +3939,54 @@ class ControlPlane:
                   ON source_attachment.id = spec.attachment_id
                 WHERE source_attachment.principal_id = ?
                   AND source_attachment.project_scope_digest = (SELECT project_scope_digest FROM cao_session_attachments WHERE id = ?)
+                  AND (? = 0 OR thread.state = 'active')
                 ORDER BY spec.created_at DESC, spec.id DESC
                 """,
-                (actor["id"], attachment_id),
+                (actor["id"], attachment_id, after_report),
             ).fetchall()
             predecessors = purpose_continuation.predecessor_attachments_tx(connection, actor["id"], attachment_id)
             owners = predecessors | {attachment_id}
             capacities, checks = inherited_capacity_state_tx(connection, attachment_id, predecessors)
-            workers = [self._managed_worker_spec_view_tx(connection, row, decision_owners=owners) for row in rows]
+            observations = purpose_continuation.inherited_observations_tx(connection, attachment_id)
+            inventory = purpose_continuation.inventory_sequences_tx(connection) if rows else {}
+            workers = [
+                self._managed_worker_spec_view_tx(connection, row, decision_owners=owners, inventory=inventory)
+                for row in rows
+            ]
+            graphs = goal_graph.current_tx(connection, attachment_id, workers)
             for worker in workers:
+                contract = (worker.get("worker_purpose") or {}).get("contract", {})
+                if step := contract.get("case_step"):
+                    worker["case_decision"] = self._case_decision_tx(connection, attachment_id, step["case_id"])
+                if worker.get("purpose_progress"):
+                    worker["purpose_progress"].update(goal_graph.related(graphs, worker["worker_purpose"]))
+                if scheduled := observations.get(worker["worker_thread_id"]):
+                    worker["purpose_supervision"]["inherited_observations"] = scheduled
                 if evidence := capacities.get(worker["worker_thread_id"]):
                     worker["purpose_supervision"]["inherited_capacity_available"] = evidence
                 elif check := checks.get(worker["worker_thread_id"]):
                     worker["purpose_supervision"]["inherited_capacity_check"] = {
                         "watch_kind": "provider_capacity_reset", "provider_reset_at": check["provider_reset_at"],
                     }
-            return workers
+                elif (
+                    not scheduled
+                    and (progress := worker.get("purpose_progress"))
+                    and (progress["remaining"] or progress.get("verify_outcome"))
+                    and worker["purpose_supervision"]["state"] in {"none", "stopped", "user_needed", "assigned"}
+                    and not worker["instruction_queue"]["pending_count"]
+                    and purpose_continuation.unassigned_tx(connection, worker["worker_thread_id"], progress, owners)
+                ):
+                    if after_report and not purpose_continuation.filter_requester_waits_tx(
+                        connection, attachment_id, worker["worker_thread_id"], progress,
+                    ):
+                        continue
+                    supervision = worker["purpose_supervision"]
+                    supervision["review_remaining"] = progress["remaining"]
+                    progress.update(futura.recall_tx(connection, actor, worker["worker_purpose"], progress))
+                    supervision.update(purpose_continuation.assignment_priority_tx(
+                        connection, worker["worker_thread_id"], progress["version"], owners,
+                    ))
+            return goal_graph.WorkerInventory(workers, graphs)
 
     def _worker_thread_command_attachment(
         self, actor: Mapping[str, Any], *, operation: str
@@ -4227,6 +4285,11 @@ class ControlPlane:
         return refreshed
 
     @reviewed_command
+    def decide_shared_goal(self, actor: dict[str, Any], request: goal_graph.GoalUpdate) -> dict[str, Any]:
+        with self.db.transaction() as connection:
+            return goal_graph.decide_tx(self, connection, actor, request)
+
+    @reviewed_command
     def set_worker_purpose(
         self, actor: dict[str, Any], request: SetWorkerPurposeInput
     ) -> dict[str, Any]:
@@ -4258,7 +4321,10 @@ class ControlPlane:
                 request_digest,
             )
             if cached is not None:
-                return cached
+                if step := cached["worker_purpose"].get("contract", {}).get("case_step"):
+                    cached["case_decision"] = self._case_decision_tx(connection, attachment_id, step["case_id"])
+                return {**cached, **futura.recall_tx(connection, actor, cached["worker_purpose"], {}),
+                        **goal_graph.related(goal_graph.current_tx(connection, attachment_id), cached["worker_purpose"])}
             self._require_worker_thread_generation(thread, request.expected_generation)
             previous = worker_purpose_tx(connection, request.worker_thread_id)
             version = int(previous["version"]) if previous else 0
@@ -4268,8 +4334,27 @@ class ControlPlane:
                     reason_code="worker_purpose_version_conflict",
                     current_purpose_version=version,
                 )
+            if request.contract.future is None:
+                raise ValidationError("Define contract.future from the requested real use before planning",
+                                      reason_code="future_scene_required")
+            if (previous or {}).get("contract", {}).get("case_step") and not request.contract.case_step:
+                raise ConflictError("Keep the business case on revision", reason_code="case_step_required")
+            case_context = case_policy.review_context(
+                self, connection, attachment_id, request.contract.model_dump(mode="json"),
+            )
+            if request.contract.case_step:
+                case_policy.check_explicit_route(
+                    request.contract.case_step, request.purpose, request.contract.outcome,
+                    request.contract.future.action, request.contract.future.observable_result,
+                )
             continuing = purpose_continuation.pending_for_worker_tx(
                 connection, request.worker_thread_id, attachment_id
+            )
+            plan = futura.rehearse_tx(
+                connection, actor, {"purpose": request.purpose, "reason": request.reason,
+                                    "contract": request.contract.model_dump(mode="json")},
+                request.contract.future.model_dump(mode="json"),
+                **goal_graph.planning_tx(connection, attachment_id, request.shared_goal, request.worker_thread_id),
             )
             packet = purpose_packet(
                 worker_thread_id=request.worker_thread_id,
@@ -4289,6 +4374,29 @@ class ControlPlane:
                            "reason": request.reason},
                 purpose={"version": version + 1, "text": request.purpose,
                          "contract": request.contract.model_dump(mode="json")},
+            )
+            rerouted = case_policy.recipient_revision(previous, request.purpose, packet["contract"])
+            carried = {}
+            if rerouted:
+                owners = purpose_continuation.predecessor_attachments_tx(
+                    connection, actor["id"], attachment_id,
+                ) | {attachment_id}
+                progress = purpose_continuation.progress_tx(connection, previous, owners)
+                carried = {
+                    key: {field: value[field] for field in ("work_item_id", "evidence", "verdict")}
+                    for key, value in (progress or {}).get("criteria", {}).items()
+                    if value.get("work_item_id") and value["verdict"] in {"met", "unmet"}
+                }
+            same_outcome = rerouted or (
+                previous is not None
+                and previous["text"] == request.purpose
+                and {**previous.get("contract", {}), "authority": request.contract.authority}
+                == packet["contract"]
+            )
+            inherited = (
+                purpose_continuation.inherited_observations_tx(connection, attachment_id)
+                .get(request.worker_thread_id, [])
+                if same_outcome else []
             )
             digest = canonical_sha256(packet)
             connection.execute(
@@ -4316,7 +4424,11 @@ class ControlPlane:
                 "worker_thread",
                 request.worker_thread_id,
                 str(actor["id"]),
-                {"purpose_version": version + 1, "purpose_digest": digest},
+                {
+                    "purpose_version": version + 1, "purpose_digest": digest, "rehearsal": plan["rehearsal"],
+                    "inherited_observation_ids": [item["observation_id"] for item in inherited],
+                    **({"carried_assessments": carried} if carried else {}),
+                },
                 operator_scope=str(thread["operator_scope"]),
             )
             purpose_continuation.retire_worker_wakes_tx(connection, request.worker_thread_id)
@@ -4325,13 +4437,15 @@ class ControlPlane:
                     "SELECT * FROM work_items WHERE id=?", (retained["source_work_item_id"],)
                 ).fetchone()
                 if retained_work is not None:
-                    purpose_continuation.require_tx(
-                        self, connection, retained_work, review_id=retained["source_review_id"],
-                        cause_id=f"purpose-revision:{request.worker_thread_id}:{version + 1}:{retained['id']}",
+                    purpose_continuation.revise_tx(
+                        self, connection, retained_work, retained, version + 1,
+                        same_outcome=same_outcome, rerouted=rerouted,
                     )
             result = {
+                **case_context,
                 "worker_thread_id": request.worker_thread_id,
                 "worker_purpose": worker_purpose_tx(connection, request.worker_thread_id),
+                "rehearsal": plan["rehearsal"],
                 "supervision_guidance": PURPOSE_GUIDANCE,
             }
             self._idempotent_put(
@@ -4342,7 +4456,10 @@ class ControlPlane:
                 request_digest,
                 result,
             )
-            return result
+            context = goal_graph.participate_tx(
+                self, connection, actor, result["worker_purpose"], request.shared_goal,
+            )
+            return {**result, **plan, **context}
 
     def _confirm_work_purpose_tx(
         self,
@@ -4381,6 +4498,15 @@ class ControlPlane:
             )
         value = purpose_continuation.require_tx(self, connection, work, review_id=review_id, wake=False)
         assert value is not None
+        # Check this revision only. Old criteria cannot be imposed on a revised purpose.
+        goal = self._current_goal_tx(connection, work)
+        link = _load(goal["metadata_json"], {}).get(CONTRIBUTION_KEY, {})
+        if (link.get("prediction") and next_action.kind != "achieved"
+                and work_purpose_tx(connection, str(work["id"]), int(work["goal_version"])) == purpose):
+            missing = set(link["criterion_ids"]) - {item.criterion_id for item in next_action.criterion_assessments}
+            if missing:
+                raise ValidationError("Assess each linked purpose condition, including unverified ones",
+                                      reason_code="prediction_progress_required", criterion_ids=sorted(missing))
         successor = next_action.next_work_item_id
         if next_action.next_instruction is not None:
             instruction = next_action.next_instruction
@@ -4422,13 +4548,13 @@ class ControlPlane:
             inherited = attachment_id != value["attachment_id"]
             operation = "purpose_next_action"
             if inherited:
-                if (request.kind != "resume" or not actor.get("_cao_conversation_credential_id")
+                if (request.kind not in {"resume", "pause", "wait_user"} or not actor.get("_cao_conversation_credential_id")
                     or actor["id"] != value["supervisor_id"]
                     or value["attachment_id"] not in purpose_continuation.predecessor_attachments_tx(
                         connection, actor["id"], attachment_id
                     )):
                     raise AuthorizationError("purpose continuation belongs to its originating CAO conversation")
-                operation = f"resume_inherited_purpose:{attachment_id}"
+                operation = f"{request.kind}_inherited_purpose:{attachment_id}"
             else:
                 self._require_authorized_work_tx(connection, actor, value["source_work_item_id"])
             cached = self._idempotent_get_tx(connection, str(actor["id"]),
@@ -4436,7 +4562,7 @@ class ControlPlane:
             if cached is not None:
                 return cached
             value, decision_data = purpose_continuation.prepare_tx(
-                self, connection, actor, request, inherited_pause=value if inherited else None,
+                self, connection, actor, request, inherited=value if inherited else None,
             )
             if request.kind != "continue":
                 require_review_tx(
@@ -4454,7 +4580,7 @@ class ControlPlane:
             result = purpose_continuation.apply_tx(self, connection, actor, value, decision_data)
             if inherited:
                 result = {key: result[key] for key in ("id", "generation", "worker_thread_id", "purpose_version")}
-                result["purpose_state"] = "resumed"
+                result["purpose_state"] = {"resume": "resumed", "pause": "paused", "wait_user": "user_needed"}[request.kind]
             self._idempotent_put(connection, str(actor["id"]), operation,
                                 request.idempotency_key, request_digest, result)
             return result
@@ -4466,7 +4592,11 @@ class ControlPlane:
         """Commit one runtime-pinned v1 instruction to an exact logical Worker."""
 
         with self.db.transaction() as connection:
-            return self._instruct_worker_thread_tx(connection, actor, request)
+            result = self._instruct_worker_thread_tx(connection, actor, request)
+            purpose = worker_purpose_tx(connection, request.worker_thread_id)
+            return {**result, **goal_graph.related(
+                goal_graph.current_tx(connection, actor["_cao_attachment_id"]), purpose,
+            )}
 
     def _instruct_worker_thread_tx(
         self, connection: sqlite3.Connection, actor: dict[str, Any], request: InstructWorkerThreadInput,
@@ -4517,6 +4647,7 @@ class ControlPlane:
                 return cached
             self._require_worker_thread_generation(row, request.expected_generation)
             purpose_continuation.require_assignable_tx(connection, request.worker_thread_id)
+            purpose_continuation.learn_correction_tx(self, connection, actor, request.worker_thread_id)
             if bool(request.purpose_continuation_id) != bool(request.expected_continuation_generation):
                 raise ValidationError("purpose continuation identity and generation must be supplied together")
             if request.purpose_continuation_id is not None:
@@ -4561,6 +4692,8 @@ class ControlPlane:
             requester_id = self._resolve_requester_id_tx(connection, None)
             assignment = WorkAssignment(
                 expected_purpose_version=request.expected_purpose_version,
+                initial_future=request.initial_future, prediction=request.prediction,
+                purpose_contribution=request.purpose_contribution,
                 worker_id=str(row["principal_id"]),
                 runtime_session_id=admission.runtime_session_id,
                 title=title,
@@ -4631,7 +4764,8 @@ class ControlPlane:
                     expected_generation=request.expected_continuation_generation,
                     expected_purpose_version=request.expected_purpose_version,
                     kind="continue", next_work_item_id=str(work["id"]),
-                    reason="A distinct next outcome was delegated within the current purpose.",
+                    reason=(request.purpose_contribution.reason if request.purpose_contribution
+                            else request.objective.strip()[:2000]),
                     evidence=f"Sealed Work {work['id']} and its Assignment committed atomically.",
                     idempotency_key=request.idempotency_key,
                 ))
@@ -8971,10 +9105,22 @@ class ControlPlane:
             DeliveryState.DELIVERED.value,
             DeliveryState.ACKNOWLEDGED.value,
         }
+        from .adaptation import clear_checked_notifications, stalled_notifications
+
+        stalled = stalled_notifications()
+        checked: list[tuple[str, str]] = []
         with self.db.transaction() as connection:
             rearmed += purpose_continuation.reconcile_tx(self, connection, limit=limit)
             rearmed += purpose_continuation.recover_missing_checkpoints_tx(self, connection)
             rearmed += self._reconcile_system_recovery_holds_tx(connection, limit=limit)
+            for session, source in stalled:
+                if rearmed >= limit:
+                    break
+                result = purpose_continuation.recover_assignment_review_tx(self, connection, session, source)
+                if result == "clear":
+                    checked.append((session, source))
+                elif result == "sent":
+                    rearmed += 1
             boundaries = connection.execute(
                 f"""
                 SELECT boundary.*, work.supervisor_id,
@@ -9057,6 +9203,7 @@ class ControlPlane:
                     causation_id=str(message["id"]),
                 )
                 rearmed += 1
+        clear_checked_notifications(checked)
         return rearmed
 
     def reconcile_cao_progress_wake_deliveries(self, *, limit: int = 100) -> int:
@@ -9884,7 +10031,10 @@ class ControlPlane:
                                 WHERE enrollment.id = epoch.enrollment_id
                                   AND runtime.id = epoch.runtime_session_id
                                   AND enrollment.principal_id = delivery.recipient_id
-                                  AND enrollment.state = 'failed' AND runtime.state = 'failed'
+                                  AND enrollment.state = 'failed'
+                                  AND (runtime.state = 'failed' OR (
+                                      runtime.state = 'missing' AND runtime.lease_expires_at < ?
+                                  ))
                             )
                         )
                       )
@@ -9894,6 +10044,7 @@ class ControlPlane:
                     attachment_id,
                     attachment["runtime_session_id"],
                     attachment_id,
+                    utc_now(),
                 ),
             ).fetchall()
             unsafe_unknown_deliveries = [
@@ -10492,11 +10643,28 @@ class ControlPlane:
                 reason="runtime_provider_rate_limited",
                 _connection=connection,
             )
-            return self.recover_terminal_worker_attempt(
+            refusal = self.recover_terminal_worker_attempt(
                 runtime_id,
                 reason="runtime_provider_rate_limited",
                 _open_provider_circuit=True,
                 _connection=connection,
+            )
+            # Bind the refusal to the submitted input before separating its queue.
+            self._recover_retired_queue_tx(connection, runtime_id)
+            return refusal
+
+    def _recover_retired_queue_tx(self, connection: sqlite3.Connection, runtime_id: str) -> None:
+        """Park untouched assignments before the Dispatcher can lease a failed route."""
+        queued = connection.execute(
+            """SELECT a.id FROM attempts a JOIN work_items w ON w.id=a.work_item_id
+               WHERE a.runtime_session_id=? AND a.state='assigned'
+                 AND w.state='active' AND w.attention_owner='worker'
+               ORDER BY w.created_at, w.id""", (runtime_id,),
+        ).fetchall()
+        for attempt in queued:
+            self.recover_terminal_worker_attempt(
+                runtime_id, reason="runtime_unavailable",
+                _retired_queue_attempt_id=str(attempt["id"]), _connection=connection,
             )
 
     def reconcile_terminal_headless_delivery_lanes(self) -> int:
@@ -10514,28 +10682,23 @@ class ControlPlane:
                 limit=limit,
             )
 
-    def reconcile_completed_worker_turns(self) -> int:
-        """Recover managed turns whose durable success predates reconciliation.
+    def reconcile_completed_worker_turns(self, *, _connection: sqlite3.Connection | None = None) -> int:
+        """Recover ended managed turns with no terminal report.
 
-        Older releases durably committed a successful ``runtime.message_delivered``
-        event and retired the one-use Worker credential, but left the logical
-        Attempt execution-owned when the Worker emitted no terminal Control Plane
-        report.  Reconstruct that fact only from the exact provider-dispatched
-        Message named by the runtime's allowlisted ``last_dispatch_message_id``
-        and its single matching dispatch event.  A later status request or other
-        Worker-directed Message may have been handled inside that same provider
-        turn; Message sequence is therefore not provider-turn lineage.  Runtime
-        metadata or model output alone is never sufficient authority.
+        Match the runtime's last dispatched input to its exact exit event.
+        A Worker may also have acknowledged a revised assignment through its
+        inbox during the same launch. Never infer receipt from message order.
         """
 
         reconciled = 0
-        with self.db.transaction() as connection:
+        with nullcontext(_connection) if _connection is not None else self.db.transaction() as connection:
             rows = connection.execute(
                 """
                 SELECT attempt.id AS attempt_id,
                        attempt.runtime_session_id AS runtime_id,
                        attempt.worker_id AS worker_id,
                        attempt.work_item_id AS work_item_id,
+                       attempt.state AS attempt_state,
                        runtime.adapter AS runtime_adapter,
                        runtime.metadata_json AS runtime_metadata_json
                 FROM attempts AS attempt
@@ -10569,22 +10732,17 @@ class ControlPlane:
                     continue
                 last_dispatch = runtime_metadata.get("last_dispatch")
                 delivery_message_id = str(runtime_metadata.get("last_dispatch_message_id") or "")
-                if (
-                    not delivery_message_id
-                    or not isinstance(last_dispatch, Mapping)
-                    or last_dispatch.get("success") is not True
-                    or last_dispatch.get("state") != RuntimeState.READY.value
-                ):
+                if not delivery_message_id or not isinstance(last_dispatch, Mapping):
                     continue
                 command = connection.execute(
                     """
-                    SELECT command.id
+                    SELECT command.attempt_id
                     FROM messages AS command
                     JOIN message_deliveries AS delivery
                       ON delivery.message_id = command.id
                      AND delivery.recipient_id = ?
                      AND delivery.runtime_session_id = ?
-                    WHERE command.id = ? AND command.attempt_id = ?
+                    WHERE command.id = ?
                       AND command.work_item_id = ?
                       AND delivery.state IN ('delivered', 'acknowledged', 'handled')
                     """,
@@ -10592,33 +10750,70 @@ class ControlPlane:
                         row["worker_id"],
                         row["runtime_id"],
                         delivery_message_id,
-                        row["attempt_id"],
                         row["work_item_id"],
                     ),
                 ).fetchone()
                 if command is None:
                     continue
+                revised = command["attempt_id"] != row["attempt_id"]
+                failed = (last_dispatch.get("success") is False
+                          and last_dispatch.get("state") == RuntimeState.FAILED.value)
+                if failed:
+                    if not revised:
+                        continue
+                    source = ("runtime.retired_worker_dispatch_failed", "attempt", command["attempt_id"])
+                elif last_dispatch.get("success") is True and last_dispatch.get("state") == RuntimeState.READY.value:
+                    source = ("runtime.message_delivered", "runtime", row["runtime_id"])
+                else:
+                    continue
                 events = connection.execute(
                     """
-                    SELECT data_json FROM events
-                    WHERE event_type = 'runtime.message_delivered'
-                      AND aggregate_type = 'runtime' AND aggregate_id = ?
-                      AND causation_id = ?
-                    ORDER BY sequence
+                    SELECT sequence, data_json FROM events
+                    WHERE event_type = ? AND aggregate_type = ? AND aggregate_id = ? AND causation_id = ?
                     """,
-                    (row["runtime_id"], delivery_message_id),
+                    (*source, delivery_message_id),
                 ).fetchall()
                 if len(events) != 1:
                     continue
                 event_data = _load(events[0]["data_json"], None)
-                if (
-                    not isinstance(event_data, Mapping)
-                    or event_data.get("message_id") != delivery_message_id
-                    or event_data.get("adapter") != row["runtime_adapter"]
-                    or event_data.get("result") != last_dispatch
-                ):
+                if not isinstance(event_data, Mapping) or event_data.get("message_id") != delivery_message_id:
                     continue
-                lane_advanced = self._advance_completed_worker_delivery_lane_tx(
+                if failed:
+                    diagnostics = last_dispatch.get("diagnostics")
+                    if (not isinstance(diagnostics, Mapping) or not diagnostics.get("failure_code")
+                            or diagnostics["failure_code"] != event_data.get("failure_code")):
+                        continue
+                elif event_data.get("adapter") != row["runtime_adapter"] or event_data.get("result") != last_dispatch:
+                    continue
+                if revised:
+                    if row["attempt_state"] == "assigned":
+                        continue
+                    # An old launch can read a replacement from its inbox before
+                    # exiting. Its result belongs only to the old command. Recover
+                    # the revision only with an ACK inside that same launch.
+                    receipts = connection.execute(
+                        """
+                        SELECT m.id FROM messages m
+                        JOIN message_deliveries d ON d.message_id=m.id
+                        JOIN worker_enrollments e ON e.runtime_session_id=d.runtime_session_id
+                        JOIN runtime_enrollment_tickets t ON t.enrollment_id=e.id
+                          AND t.generation=e.generation AND t.state='consumed'
+                        JOIN events launch ON launch.aggregate_id=e.id AND launch.aggregate_type='worker_enrollment'
+                          AND launch.event_type='runtime.launch_ticket_consumed'
+                          AND json_valid(launch.data_json) AND json_extract(launch.data_json,'$.ticket_id')=t.id
+                        JOIN events ack ON ack.aggregate_id=m.id AND ack.aggregate_type='message'
+                          AND ack.event_type='message.acknowledged' AND ack.actor_id=d.recipient_id
+                        WHERE t.attempt_id=? AND m.attempt_id=? AND m.work_item_id=? AND m.kind='assignment'
+                          AND d.runtime_session_id=? AND d.recipient_id=? AND d.state IN ('acknowledged','handled')
+                          AND launch.sequence < ack.sequence AND ack.sequence < ?
+                        """,
+                        (command["attempt_id"], row["attempt_id"], row["work_item_id"],
+                         row["runtime_id"], row["worker_id"], events[0]["sequence"]),
+                    ).fetchall()
+                    if len(receipts) != 1:
+                        continue
+                    delivery_message_id = str(receipts[0]["id"])
+                lane_advanced = not revised and self._advance_completed_worker_delivery_lane_tx(
                     connection,
                     runtime_id=str(row["runtime_id"]),
                     attempt_id=str(row["attempt_id"]),
@@ -10805,8 +11000,8 @@ class ControlPlane:
     ) -> dict[str, Any] | None:
         """Fence a managed Worker turn that ended without a terminal report.
 
-        ``turn/completed`` is positive evidence that the replaceable execution
-        route has ended.  It is not evidence that the Work completed.  If the
+        A completed turn or a retired launch proves that the replaceable
+        execution route has ended. It cannot prove Work completion. If the
         exact latest Attempt still grants Worker attention, atomically move it
         to system reconciliation and notify the immutable supervising CAO
         attachment.  Raw adapter output is deliberately not persisted or used
@@ -12157,6 +12352,13 @@ class ControlPlane:
                 summary = "Managed Worker became inactive before reporting progress."
             elif reason == "runtime_unavailable":
                 summary = "Managed Worker runtime was unavailable before launch."
+                if self._assignment_delivery_recovery_evidence_tx(connection, row)["failure_code"] == (
+                    "owner_private_policy_workspace_unavailable"
+                ):
+                    summary = (
+                        "The registered Worker Directory is unavailable. Verify its location "
+                        "and identity before continuing. A moved Directory requires a new registration."
+                    )
             elif reason == "runtime_provider_rate_limited":
                 summary = (
                     "Managed Worker provider rate-limited the runtime after durable progress."
@@ -14364,13 +14566,17 @@ class ControlPlane:
         if not re.fullmatch(r"[a-f0-9]{64}", restart_plan_digest):
             raise ValidationError("invalid shared restart plan digest")
         with self.db.transaction() as connection:
+            # Preserve a known turn exit before retiring its waiting enrollment
+            # would turn it into a generic runtime-unavailable recovery.
+            self.reconcile_completed_worker_turns(_connection=connection)
             # The fenced Dispatcher owned this Desktop queue admission, not the
             # native CAO thread. Retire only its reservation. The original
             # dispatched Delivery stays byte-for-byte intact on the old route.
+            # Another accepted notification may already have returned it to waiting.
             now = utc_now()
             desktop_routes = connection.execute(
                 """UPDATE runtime_sessions AS route SET state='stopped', updated_at=?
-                   WHERE route.state='busy' AND route.adapter='codex-app-server'
+                   WHERE route.state IN ('busy','waiting') AND route.adapter='codex-app-server'
                      AND EXISTS (
                        SELECT 1 FROM cao_session_attachments AS attachment
                        JOIN message_deliveries AS wake ON wake.recipient_attachment_id=attachment.id
@@ -14404,22 +14610,27 @@ class ControlPlane:
                 self._mark_provider_runtime_probe_unknown_tx(connection, runtime_id)
                 self._event(connection, "runtime.connection_retired_for_restart", "runtime",
                             runtime_id, "", {"restart_plan_digest": restart_plan_digest})
-                # Resolve never-claimed inputs independently before attributing the
-                # interrupted provider turn. Otherwise the new Dispatcher leases
-                # those inputs against a permanently retired route until they die.
-                queued = connection.execute(
-                    """SELECT a.id FROM attempts a JOIN work_items w ON w.id=a.work_item_id
-                       WHERE a.runtime_session_id=? AND a.state='assigned'
-                         AND w.state='active' AND w.attention_owner='worker'
-                       ORDER BY w.created_at, w.id""", (runtime_id,),
-                ).fetchall()
-                for attempt in queued:
-                    self.recover_terminal_worker_attempt(
-                        runtime_id, reason="runtime_unavailable",
-                        _retired_queue_attempt_id=str(attempt["id"]), _connection=connection,
-                    )
+                self._recover_retired_queue_tx(connection, runtime_id)
                 self.recover_terminal_worker_attempt(
                     runtime_id, reason="runtime_unavailable", _connection=connection,
+                )
+            # Older releases exhausted the retry budget on already failed routes.
+            # Keep those dead receipts intact. They cannot prove non-submission.
+            stranded = connection.execute(
+                f"""SELECT DISTINCT r.id FROM runtime_sessions r
+                   JOIN managed_worker_specs s ON s.runtime_session_id=r.id AND s.state='enabled'
+                   JOIN attempts a ON a.runtime_session_id=r.id AND a.worker_id=s.principal_id
+                   JOIN work_items w ON w.id=a.work_item_id
+                   JOIN messages m ON m.attempt_id=a.id AND m.kind='assignment'
+                   JOIN message_deliveries d ON d.message_id=m.id AND d.recipient_id=a.worker_id
+                   WHERE r.state='failed' AND a.state='assigned' AND w.state='active'
+                     AND w.attention_owner='worker' AND d.runtime_session_id=r.id
+                     AND d.state='dead' AND d.last_error='runtime_unavailable'
+                     AND {_AFTER_RATE_LIMITED_INPUT_SQL}"""
+            ).fetchall()
+            for route in stranded:
+                self.recover_terminal_worker_attempt(
+                    str(route["id"]), reason="runtime_unavailable", _connection=connection,
                 )
         self.reconcile_abandoned_worker_output_captures()
         return len(rows)
@@ -14920,6 +15131,7 @@ class ControlPlane:
                     connection, str(work["managed_worker_thread_id"] or "")
                 )
                 cached["supervision_guidance"] = PURPOSE_GUIDANCE
+                self._purpose_context_tx(connection, actor, work, cached)
                 return cached
             if int(work["generation"]) != expected_generation:
                 raise StaleGenerationError(expected_generation, int(work["generation"]))
@@ -15095,9 +15307,7 @@ class ControlPlane:
                 connection, str(work["managed_worker_thread_id"] or "")
             )
             result["supervision_guidance"] = PURPOSE_GUIDANCE
-            result["supervision_memory"] = self._supervision_memory_context_tx(
-                connection, actor, work
-            )
+            self._purpose_context_tx(connection, actor, work, result)
             self._idempotent_put(
                 connection,
                 actor["id"],
@@ -16941,6 +17151,8 @@ class ControlPlane:
             current_packet = _load(self._current_goal_tx(connection, work)["packet_json"], {})
             successor = WorkAssignment(
                 expected_purpose_version=request.expected_purpose_version,
+                initial_future=request.initial_future, prediction=request.prediction,
+                purpose_contribution=request.purpose_contribution,
                 worker_id=str(work["assigned_worker_id"]),
                 title=str(work["title"]),
                 objective=request.objective,
@@ -16959,7 +17171,8 @@ class ControlPlane:
                 runtime_session_id=attempt["runtime_session_id"],
                 requester_id=work["requester_id"],
                 dependencies=current_packet.get("dependencies", []),
-                metadata=_load(work["metadata_json"], {}),
+                metadata={k: v for k, v in _load(work["metadata_json"], {}).items()
+                          if k != CONTRIBUTION_KEY},
                 idempotency_key=request.idempotency_key,
             )
             source_id = (
@@ -17893,16 +18106,36 @@ class ControlPlane:
                 if actor["role"] == PrincipalRole.CAO.value:
                     if actor.get("_cao_attachment_id"):
                         self._require_current_cao_attachment_actor_tx(connection, actor)
-                    result["supervision_memory"] = self._supervision_memory_context_tx(
-                        connection, actor, result
-                    )
+                    self._purpose_context_tx(connection, actor, result, result)
         return result
+
+    def _purpose_context_tx(
+        self, connection: sqlite3.Connection, actor: dict[str, Any],
+        work: Mapping[str, Any] | sqlite3.Row, result: dict[str, Any],
+    ) -> None:
+        attachment = str(actor.get("_cao_attachment_id") or work["supervisor_attachment_id"] or "")
+        owners = {attachment}
+        if attachment and actor.get("_cao_attachment_id"):
+            owners.update(purpose_continuation.predecessor_attachments_tx(connection, actor["id"], attachment))
+        purpose = result.get("worker_purpose")
+        progress = purpose_continuation.progress_tx(connection, purpose, owners, include_tasks=True)
+        if progress and purpose:
+            progress.update(futura.recall_tx(connection, actor, purpose, progress))
+            if actor.get("_cao_conversation_credential_id"):
+                progress.update(goal_graph.work_tx(connection, attachment, purpose, work["id"], work["goal_version"]))
+        result["purpose_progress"] = progress
+        goal = self._current_goal_tx(connection, work)
+        result["purpose_contribution"] = _load(goal["metadata_json"], {}).get(CONTRIBUTION_KEY)
+        result["supervision_memory"] = self._supervision_memory_context_tx(
+            connection, actor, work, progress=progress,
+        )
 
     def _supervision_memory_context_tx(
         self,
         connection: sqlite3.Connection,
         actor: dict[str, Any],
         work: Mapping[str, Any] | sqlite3.Row,
+        *, progress: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Supply long-term recall at the decision entrance, not a short recency window."""
 
@@ -17910,9 +18143,21 @@ class ControlPlane:
 
         goal = self._current_goal_tx(connection, work)
         purpose = worker_purpose_tx(connection, str(work["managed_worker_thread_id"] or ""))
-        query = (
-            ((str(purpose["text"]) + " ") if purpose else "") + evidence_text(goal["objective"])
-        )[:2000] or "Work supervision history"
+        cues = [evidence_text(goal["objective"])[:700]]
+        if purpose:
+            cues.append(str(purpose["text"])[:500])
+            if progress and (scene := progress.get("future")):
+                cues.extend([scene["action"][:120], scene["situation"][:100], scene["observable_result"][:120]])
+            if progress and (remaining := progress["remaining"]):
+                contract = purpose["contract"]
+                linked = _load(goal["metadata_json"], {}).get(CONTRIBUTION_KEY, {})
+                priority = linked.get("criterion_ids", []) if work_purpose_tx(
+                    connection, str(work["id"]), int(work["goal_version"])
+                ) == purpose else []
+                criteria = sorted(contract["criteria"],
+                                  key=lambda c: c["id"] not in priority)
+                cues.extend(c["condition"][:200] for c in criteria if c["id"] in remaining)
+        query = " ".join(cues)[:2000].strip() or "Work supervision history"
         history = {
             "work_item_id": str(work["id"]),
             "boundary_count": int(
@@ -17984,6 +18229,7 @@ class ControlPlane:
 
         return read_memory(self, actor, request)
 
+    @reviewed_command
     def remember_memory(self, actor: dict[str, Any], request: MemoryWriteInput) -> dict[str, Any]:
         from .supervision_memory import remember_memory
 
@@ -18048,6 +18294,7 @@ class ControlPlane:
         runtime_id: str,
         attempt_id: str,
         delivery_message_id: str,
+        submission_check: str = "recovery",
     ) -> dict[str, Any] | None:
         return finalize_capture_tx(
             self,
@@ -18055,6 +18302,7 @@ class ControlPlane:
             runtime_id=runtime_id,
             attempt_id=attempt_id,
             delivery_message_id=delivery_message_id,
+            submission_check=submission_check,
         )
 
     def read_artifact_content(
@@ -18855,6 +19103,9 @@ class ControlPlane:
             items = [self._message_view(row, connection=connection) for row in rows]
             if actor.get("role") == PrincipalRole.WORKER.value:
                 items = [self._worker_message_view(item) for item in items]
+            if scoped_attachment_id and actor["role"] == PrincipalRole.CAO.value:
+                for item in items:
+                    futura.attach_report_tx(connection, item, scoped_attachment_id)
             if message_id:
                 if not items:
                     raise NotFoundError("message", message_id)
@@ -18863,6 +19114,17 @@ class ControlPlane:
 
                     instructions = render_message_details(items[0])
                     if scoped_attachment_id and actor["role"] == PrincipalRole.CAO.value:
+                        item = items[0]
+                        if (
+                            item["kind"] == MessageKind.COMPLETION_CLAIM.value
+                            or item["payload"].get("action") == "worker_output"
+                        ) and purpose_continuation.reports_pending_tx(
+                            connection, actor["id"], scoped_attachment_id, exclude_message_id=message_id,
+                        ):
+                            instructions = (
+                                "Another notification is pending here. Leave it to its own wake. "
+                                "Do not wait for delegated verification.\n" + instructions
+                            )
                         held, inherited = capacity_waits_for_report_tx(
                             connection, actor["id"], scoped_attachment_id, items[0]
                         )
@@ -19461,10 +19723,15 @@ class ControlPlane:
                         "Communicate any outstanding impact or meaningful recovery update once. "
                         "If already communicated, finish without repeating it."
                     )
-                elif payload.get("disposition") in {"wait_user", "pause"}:
+                elif payload.get("disposition") == "wait_user":
                     receipt_guidance["processing_instructions"] = (
-                        "The requester-facing notice is handled. Finish without repeating the question, "
-                        "choices or pause in your final reply or opening another input form."
+                        "This receipt only records notice handling. If input is still missing and the "
+                        "question is absent from the conversation, ask once in the chat reply. "
+                        "Otherwise finish without repeating the question."
+                    )
+                elif payload.get("disposition") == "pause":
+                    receipt_guidance["processing_instructions"] = (
+                        "Finish without repeating the pause or opening an input form."
                     )
             if delivery["state"] == DeliveryState.HANDLED.value:
                 return {**dict(delivery), **receipt_guidance}
@@ -19623,6 +19890,7 @@ class ControlPlane:
         return {
             "work_item_id": work_item_id, "attempt_id": attempt_id,
             "message_id": message_id, "kind": kind,
+            **({"submission_review": payload["submission_review"]} if payload.get("submission_review") else {}),
             "artifact_ids": [artifact["id"] for artifact in artifacts],
             "artifacts": artifacts,
             "completion_manifest_state": "finalized" if kind == "completion_claim" else "not_finalized",
@@ -19630,6 +19898,7 @@ class ControlPlane:
                if kind == "completion_claim" else {}),
         }
 
+    @reviewed_command
     def report(
         self,
         actor: dict[str, Any],
@@ -19801,6 +20070,37 @@ class ControlPlane:
                 report_kind=request.kind,
                 now=now,
             )
+            artifact_views: list[dict[str, Any]] = []
+            for artifact in request.artifacts:
+                artifact_views.append(
+                    self._create_artifact_tx(
+                        connection,
+                        actor=actor,
+                        work=work,
+                        attempt=attempt,
+                        artifact=artifact,
+                    )
+                )
+            report_fields: dict[str, Any] = {}
+            if request.decision_report is not None:
+                report_fields = {
+                    "decision_report": request.decision_report.model_dump(mode="json"),
+                    "report_checks": validate_report_tx(
+                        connection, report=request.decision_report, kind=request.kind,
+                        goal=self._current_goal_tx(connection, work), attempt_id=attempt_id,
+                    ),
+                }
+            if request.kind == ReportKind.COMPLETION_CLAIM:
+                screening = submission_review.screen_tx(
+                    self, connection, work, attempt, report=request_payload,
+                    artifact_ids={item["id"] for item in artifact_views},
+                )
+                if screening:
+                    report_fields["submission_review"] = screening
+                if screening.get("verdict") == "revise":
+                    # The Worker still owns this turn. Preserve idempotency for
+                    # the original claim without opening a supervisor boundary.
+                    request = request.model_copy(update={"kind": ReportKind.PROGRESS, "trajectory": None})
             needs_disposition = request.kind in {
                 ReportKind.QUESTION,
                 ReportKind.BLOCKER,
@@ -19825,26 +20125,6 @@ class ControlPlane:
                 if request.kind == ReportKind.COMPLETION_CLAIM
                 else attempt["evidence_confidence"]
             )
-            artifact_views: list[dict[str, Any]] = []
-            for artifact in request.artifacts:
-                artifact_views.append(
-                    self._create_artifact_tx(
-                        connection,
-                        actor=actor,
-                        work=work,
-                        attempt=attempt,
-                        artifact=artifact,
-                    )
-                )
-            report_fields: dict[str, Any] = {}
-            if request.decision_report is not None:
-                report_fields = {
-                    "decision_report": request.decision_report.model_dump(mode="json"),
-                    "report_checks": validate_report_tx(
-                        connection, report=request.decision_report, kind=request.kind,
-                        goal=self._current_goal_tx(connection, work), attempt_id=attempt_id,
-                    ),
-                }
             if request.kind == ReportKind.COMPLETION_CLAIM:
                 claimed_artifacts = artifact_views
                 if not claimed_artifacts:
@@ -21115,6 +21395,16 @@ class ControlPlane:
                     raise AuthorizationError(
                         "attached Work must be reviewed from its originating CAO conversation"
                     )
+
+            def with_goals(result: dict[str, Any]) -> dict[str, Any]:
+                if not actor.get("_cao_conversation_credential_id"):
+                    return result
+                version = int(attempt["goal_version"])
+                purpose = work_purpose_tx(connection, work["id"], version)
+                return {**result, **goal_graph.work_tx(
+                    connection, actor["_cao_attachment_id"], purpose, work["id"], version,
+                )}
+
             cached = self._idempotent_get_tx(
                 connection,
                 actor["id"],
@@ -21123,7 +21413,7 @@ class ControlPlane:
                 request_digest,
             )
             if cached is not None:
-                return cached
+                return with_goals(cached)
             self._confirm_work_purpose_tx(
                 connection, str(actor["id"]), work, request.expected_purpose_version, "review"
             )
@@ -21197,6 +21487,15 @@ class ControlPlane:
             ):
                 raise ConflictError("Review verdict contradicts the criterion assessments",
                                     reason_code="review_criteria_verdict_conflict")
+            link = _load(goal["metadata_json"], {}).get(CONTRIBUTION_KEY, {})
+            if any(item.get("kind") == "prediction_check" for item in request.evidence):
+                raise ValidationError("Use prediction_check for prediction evidence")
+            if bool(link.get("prediction")) != bool(request.prediction_check):
+                raise ValidationError(
+                    "Compare this task's frozen prediction with the observed result" if link.get("prediction")
+                    else "This revision has no prediction to compare",
+                    reason_code="prediction_required_for_review" if link.get("prediction") else "prediction_absent",
+                )
             if any(item.get("kind") == "criterion_assessment" for item in request.evidence):
                 raise ValidationError("Use criterion_assessments for criterion evidence")
             if any(item.get("kind") == "review_basis" for item in request.evidence):
@@ -21259,6 +21558,40 @@ class ControlPlane:
                         verdict=prior_boundary_review["verdict"],
                     )
             review_id = _id("rev")
+            if check := request.prediction_check:
+                _require_worker_safe_task_payload(check.observed)
+                scene = futura.scene_tx(connection, assignment_purpose) if assignment_purpose else None
+                frozen = goal_graph.assigned_tx(connection, work["id"], work["goal_version"])
+                prediction = link["prediction"]
+                allocations = [v for g in frozen for v in g["allocations"]]
+                impacts = [v["predicted_impact"] for v in allocations]
+                if impacts:
+                    prediction += "\nShared impact predictions: " + "\n".join(impacts)
+                misses = (submission_review.missed_checks_tx(connection, work)
+                          if request.verdict == ReviewVerdict.OK else [])
+                forecast, lesson, counterevidence = futura.compare_forecast(
+                    scene, prediction, attempt["completion_claim_json"], check, allocations=allocations,
+                    missed_checks=misses,
+                )
+                comparison: dict[str, Any] = {
+                    "kind": "prediction_check", **forecast, "goal_version": int(work["goal_version"]),
+                    "goal_packet_digest": str(goal["packet_digest"]),
+                }
+                if lesson:
+                    memory = futura.remember_tx(self, connection, actor, work["id"], review_id, lesson)
+                    if memory.get("saved") is False:
+                        comparison["memory_decision"] = memory
+                    else:
+                        comparison["memory_id"] = memory["memory_id"]
+                        comparison["memory_revision"] = memory["revision"]
+                    # A failed experiment changes what to try next. Only evidence
+                    # against the intended use can revise its prerequisites.
+                    if assignment_purpose and scene and forecast["outcome"] == "direct_failure":
+                        purpose_continuation.reconsider_failure_tx(
+                            self, connection, actor, assignment_purpose, scene, review_id,
+                            counterevidence,
+                        )
+                review_evidence.insert(len(request.evidence) + 1, comparison)
             now = utc_now()
             connection.execute(
                 """
@@ -21319,7 +21652,7 @@ class ControlPlane:
                     request_digest,
                     result,
                 )
-                return result
+                return with_goals(result)
             recipient_id = attempt["worker_id"]
             boundary: dict[str, Any] | None = None
             if request.verdict == ReviewVerdict.OK:
@@ -21424,9 +21757,38 @@ class ControlPlane:
                 request_digest,
                 result,
             )
-        return result
+            return with_goals(result)
 
     def record_requester_decision(
+        self, actor: dict[str, Any], request: RequesterDecisionInput,
+    ) -> dict[str, Any]:
+        # A model outage must never erase the requester's observed failure.
+        result = self._commit_requester_decision(actor, request)
+        if request.verdict == "rejected" and (result.get("purpose_progress") or {}).get("replan_pending"):
+            try:
+                progress = self._replan_rejection(actor, request.review_id)
+            except (ConflictError, ValidationError):
+                # The committed receipt exposes replan_pending. Replaying the
+                # receipt or assigning the next task resumes just that work.
+                return result
+            if progress:
+                return {**result, "purpose_progress": progress}
+        return result
+
+    @reviewed_command
+    def _replan_rejection(self, actor: dict[str, Any], review_id: str) -> dict[str, Any]:
+        with self.db.transaction() as connection:
+            self._require_current_cao_attachment_actor_tx(connection, actor)
+            row = connection.execute("SELECT work_item_id,goal_version FROM reviews WHERE id=?", (review_id,)).fetchone()
+            assert row is not None
+            purpose = work_purpose_tx(connection, row[0], row[1])
+            if not purpose or purpose != worker_purpose_tx(connection, purpose["worker_thread_id"]):
+                return {}
+            purpose_continuation.learn_correction_tx(
+                self, connection, actor, purpose["worker_thread_id"], review_id=review_id)
+            return purpose_continuation.progress_tx(connection, purpose, {actor["_cao_attachment_id"]}) or {}
+
+    def _commit_requester_decision(
         self,
         actor: dict[str, Any],
         request: RequesterDecisionInput,
@@ -21512,6 +21874,23 @@ class ControlPlane:
                 or str(goal["packet_digest"]) != str(attempt["goal_packet_digest"])
             ):
                 raise ConflictError("requester decision targets a stale review packet")
+            # A later real-use correction changes the purpose assessment only.
+            # Never rewrite the accepted Work, its receipt or its delivery history.
+            if request.verdict == "rejected" and work["state"] == WorkState.COMPLETED.value:
+                prior = connection.execute(
+                    "SELECT conversation_evidence_id FROM requester_decisions WHERE review_id=? AND verdict='accepted'",
+                    (review["id"],),
+                ).fetchone()
+                if (not prior or prior[0] == request.conversation_evidence_id
+                        or not purpose_continuation.reconsider_rejection_tx(
+                            self, connection, actor, work, review, _worker_safe_report_text(request.summary),
+                            request.conversation_evidence_id)):
+                    raise ConflictError("A new correction must identify the current achievement and fresh evidence")
+                result = self._work_bundle_tx(connection, str(work["id"]))
+                purpose = worker_purpose_tx(connection, work["managed_worker_thread_id"])
+                result["purpose_progress"] = purpose_continuation.progress_tx(connection, purpose, {attachment_id})
+                self._idempotent_put(connection, actor["id"], operation, request.idempotency_key, request_digest, result)
+                return result
             if (
                 work["state"] != WorkState.WAITING_USER.value
                 or attempt["state"] != AttemptState.COMPLETED.value
@@ -21658,9 +22037,17 @@ class ControlPlane:
                     "boundary_id": boundary["id"] if boundary else None,
                 },
             )
+            if request.verdict == "rejected":
+                purpose_continuation.reconsider_rejection_tx(
+                    self, connection, actor, work, review, _worker_safe_report_text(request.summary),
+                    request.conversation_evidence_id)
             if request.verdict == "accepted":
                 self._resume_interrupted_target_tx(connection, str(work["id"]), actor["id"])
             result = self._work_bundle_tx(connection, str(work["id"]))
+            if request.verdict == "rejected" and work["managed_worker_thread_id"]:
+                purpose = worker_purpose_tx(connection, work["managed_worker_thread_id"])
+                if progress := purpose_continuation.progress_tx(connection, purpose, {attachment_id}):
+                    result["purpose_progress"] = progress
             self._idempotent_put(
                 connection,
                 actor["id"],
@@ -22171,9 +22558,43 @@ class ControlPlane:
     # ------------------------------------------------------------------
     # Effect authority
     # ------------------------------------------------------------------
+    def record_case_practice(self, actor: dict[str, Any], practice: CasePractice) -> dict[str, Any]:
+        self._require_role(actor, PrincipalRole.CAO)
+        if actor.get("_cao_attachment_id"):
+            raise AuthorizationError("Case procedure maintenance requires administrative authority")
+        data = practice.model_dump(mode="json", exclude={"attachment_id"})
+        _require_worker_safe_task_payload(data)
+        with self.db.transaction() as connection:
+            case_policy.record(connection, actor["id"], practice)
+        return data
+
+    def case_decision(self, actor: dict[str, Any], case_id: str) -> dict[str, Any]:
+        self._require_role(actor, PrincipalRole.CAO)
+        with self.db.transaction(immediate=False) as connection:
+            self._require_current_cao_attachment_actor_tx(connection, actor, allow_runtime_credential=False)
+            return self._case_decision_tx(connection, actor["_cao_attachment_id"], case_id)
+
+    def _case_decision_tx(
+        self, connection: sqlite3.Connection, attachment_id: str, case_id: str,
+    ) -> dict[str, Any]:
+        scope = case_policy.attachment(connection, attachment_id)
+        owner = scope["principal_id"]
+        practice = case_policy.current(connection, owner, case_id, scope["project_scope_digest"])
+        if not practice:
+            return {"decision": "practice_mismatch", "reason": "unknown_case"}
+        decision = self._effect_decision_tx(connection, case_policy.request_for(owner, practice.step))
+        return {"case_step": practice.step.model_dump(mode="json"),
+                **{k: v for k, v in decision.items() if k not in {"grant_id", "operation_id"}}}
+
     def grant_effect(self, actor: dict[str, Any], request: EffectGrantInput) -> dict[str, Any]:
         self._require_role(actor, PrincipalRole.CAO)
         self.get_principal(request.principal_id)
+        if request.delegation:
+            if actor.get("_cao_attachment_id") or request.principal_id != actor["id"]:
+                raise AuthorizationError("Case grants require the administrative supervisor principal")
+            _require_worker_safe_task_payload(request.delegation.model_dump(mode="json"))
+            if case_policy.expired(request.expires_at):
+                raise ValidationError("A delegation needs a current timezone-aware expiry or none")
         grant_id = _id("grant")
         with self.db.transaction() as connection:
             connection.execute(
@@ -22198,6 +22619,11 @@ class ControlPlane:
                     utc_now(),
                 ),
             )
+            if request.delegation:
+                connection.execute(
+                    "INSERT INTO effect_delegations(grant_id,case_id,policy_json) VALUES(?,?,?)",
+                    (grant_id, request.delegation.case_id, request.delegation.model_dump_json()),
+                )
             self._event(
                 connection,
                 "effect.granted",
@@ -22214,13 +22640,25 @@ class ControlPlane:
             raise NotFoundError("effect grant", grant_id)
         value = dict(row)
         value["standing"] = bool(value["standing"])
+        policy = self.db.fetchone("SELECT * FROM effect_delegations WHERE grant_id=?", (grant_id,))
+        if policy:
+            value.update(delegation=_load(policy["policy_json"], {}), reserved=policy["reserved"],
+                         revoked_at=policy["revoked_at"])
         return value
 
     def revoke_effect_grant(self, actor: dict[str, Any], grant_id: str) -> dict[str, Any]:
         self._require_role(actor, PrincipalRole.CAO)
         grant = self.get_effect_grant(grant_id)
         with self.db.transaction() as connection:
-            connection.execute("DELETE FROM effect_grants WHERE id = ?", (grant_id,))
+            if "delegation" in grant:
+                if actor.get("_cao_attachment_id") or grant["principal_id"] != actor["id"]:
+                    raise AuthorizationError("Case delegation requires administrative authority")
+                connection.execute(
+                    "UPDATE effect_delegations SET revoked_at=? WHERE grant_id=? AND revoked_at IS NULL",
+                    (utc_now(), grant_id),
+                )
+            else:
+                connection.execute("DELETE FROM effect_grants WHERE id = ?", (grant_id,))
             self._event(
                 connection,
                 "effect.grant_revoked",
@@ -22229,10 +22667,11 @@ class ControlPlane:
                 actor["id"],
                 {},
             )
-        return grant
+        return self.get_effect_grant(grant_id) if "delegation" in grant else grant
 
     def check_effect(self, request: EffectCheckInput) -> dict[str, Any]:
         with self.db.connection_scope() as connection:
+            connection.execute("BEGIN")
             return self._effect_decision_tx(connection, request)
 
     def _effect_decision_tx(
@@ -22244,31 +22683,22 @@ class ControlPlane:
         ).fetchone()
         if principal is None:
             raise NotFoundError("enabled principal", request.principal_id)
-        unresolved = connection.execute(
-            """
-            SELECT * FROM effect_operations
-            WHERE principal_id = ? AND target = ? AND action = ?
-              AND status IN (?, ?)
-            ORDER BY created_at DESC LIMIT 1
-            """,
-            (
-                request.principal_id,
-                request.target,
-                request.action,
-                EffectStatus.STARTED.value,
-                EffectStatus.UNKNOWN.value,
-            ),
-        ).fetchone()
+        unresolved = case_policy.unresolved_operation_id(connection, request)
         if unresolved:
             return {
                 "decision": "verify_remote",
-                "operation_id": unresolved["id"],
+                "operation_id": unresolved,
                 "reason": "a previous operation has an unresolved outcome",
             }
+        scoped = case_policy.decision(connection, request)
+        if scoped is not None:
+            return scoped
         if request.kind == EffectKind.LOCAL:
             return {"decision": "allow", "grant_id": None, "reason": "local reversible effect"}
         rows = connection.execute(
-            "SELECT * FROM effect_grants WHERE principal_id = ? AND kind = ? ORDER BY created_at",
+            "SELECT * FROM effect_grants WHERE principal_id = ? AND kind = ? "
+            "AND NOT EXISTS (SELECT 1 FROM effect_delegations d WHERE d.grant_id=effect_grants.id) "
+            "ORDER BY created_at",
             (request.principal_id, request.kind.value),
         ).fetchall()
         for row in rows:
@@ -22349,6 +22779,11 @@ class ControlPlane:
                 ).fetchone()
                 if grant is None:
                     raise ConflictError("effect grant disappeared before reservation")
+                if request.case_step and request.case_step.cost:
+                    connection.execute(
+                        "UPDATE effect_delegations SET reserved=reserved+? WHERE grant_id=?",
+                        (request.case_step.cost, grant_id),
+                    )
                 if not grant["standing"]:
                     if grant["consumed_at"]:
                         raise ConflictError("one-time effect grant has already been consumed")
@@ -22422,13 +22857,18 @@ class ControlPlane:
                         operation_id=unresolved["id"],
                     ) from error
                 raise
+            if step := request.case_step:
+                connection.execute(
+                    "INSERT INTO case_reservations VALUES(?,?,?,?)",
+                    (operation_id, request.principal_id, step.case_id, step.revision),
+                )
             self._event(
                 connection,
                 "effect.started",
                 "effect_operation",
                 operation_id,
                 actor["id"],
-                request.model_dump(mode="json"),
+                {**request.model_dump(mode="json"), **({"case_decision": decision} if request.case_step else {})},
             )
         return self.get_effect_operation(operation_id)
 
@@ -23300,7 +23740,8 @@ class ControlPlane:
             priority=request.priority,
             requester_id=(str(target["requester_id"]) if target["requester_id"] else None),
             supervisor_id=(str(target["supervisor_id"]) if target["supervisor_id"] else None),
-            metadata=request.metadata,
+            metadata=futura.seal_tx(self, connection, business_purpose, request, existing_attachment_id,
+                                    str(target["id"]), next_version),
             reason=reason,
             created_by=actor_id,
             source_intent_id=str(directive["submitted_intent_id"]),
@@ -23342,7 +23783,7 @@ class ControlPlane:
                 request.priority,
                 target["requester_id"],
                 target["supervisor_id"],
-                _json(request.metadata),
+                _json(goal_packet["metadata"]),
                 _json(goal_packet),
                 goal_digest,
                 reason,
@@ -23432,7 +23873,7 @@ class ControlPlane:
                     next_thread_id,
                     next_thread_generation,
                     request.priority,
-                    _json(request.metadata),
+                    _json(goal_packet["metadata"]),
                     now,
                     target["id"],
                     target["generation"],
@@ -23463,7 +23904,7 @@ class ControlPlane:
                     next_thread_id,
                     next_thread_generation,
                     request.priority,
-                    _json(request.metadata),
+                    _json(goal_packet["metadata"]),
                     (WorkState.SUSPENDED.value if preserve_suspension else WorkState.ACTIVE.value),
                     (
                         AttentionOwner.NONE.value
@@ -23770,7 +24211,9 @@ class ControlPlane:
             priority=request.priority,
             requester_id=requester_id,
             supervisor_id=actor_id,
-            metadata=request.metadata,
+            metadata=futura.seal_tx(self, connection, business_purpose, request,
+                                    supervisor_attachment["attachment_id"] if supervisor_attachment else None,
+                                    work_id, 1),
             reason="initial assignment",
             created_by=actor_id,
             source_intent_id=source_intent_id,
@@ -23849,7 +24292,7 @@ class ControlPlane:
                 admission.thread_generation if admission is not None else None,
                 str(worker["operator_scope"]),
                 AttentionOwner.WORKER.value,
-                _json(request.metadata),
+                _json(goal_packet["metadata"]),
                 now,
                 now,
             ),
@@ -23877,7 +24320,7 @@ class ControlPlane:
                 request.priority,
                 requester_id,
                 actor_id,
-                _json(request.metadata),
+                _json(goal_packet["metadata"]),
                 _json(goal_packet),
                 goal_digest,
                 actor_id,
@@ -25256,6 +25699,7 @@ class ControlPlane:
         )
         value["purpose_alignment"] = purpose_alignment(value["worker_purpose"], value["assignment_purpose"])
         value["review_criteria"] = task_review_criteria(current_goal)
+        value["purpose_contribution"] = current_goal["packet"]["metadata"].get(CONTRIBUTION_KEY)
         value["supervision_guidance"] = PURPOSE_GUIDANCE
         value["purpose_continuations"] = purpose_continuation.for_work_tx(connection, work_id)
         instruction_review = connection.execute(
@@ -25595,6 +26039,8 @@ class ControlPlane:
         ).fetchone()
         state = str(delivery["state"] or "") if delivery is not None else "missing"
         last_error = str(delivery["last_error"] or "") if delivery is not None else ""
+        if state == DeliveryState.DEAD.value and last_error == "owner_private_policy_workspace_unavailable":
+            failure_code = last_error
         if state == DeliveryState.DISPATCHED.value and last_error:
             outcome = "unknown"
         elif state in {
@@ -25759,8 +26205,10 @@ class ControlPlane:
             "observed_at": str(diagnosis["created_at"]), "source": "provider_read_only",
             **{key: diagnosis_data.get(key) for key in
                ("message_id", "state", "reason_code", "input_state", "other_pending_input", "history_complete", "probe_stage")},
-            "watch_active": bool(attempt["state"] == "assigned" or
-                                 (attempt["state"] == "waiting_supervisor" and attempt["stage"] == "system_recovery")),
+            "watch_active": diagnosis_data.get("probe_stage") != "claude_receipt" and (
+                attempt["state"] == "assigned" or
+                (attempt["state"] == "waiting_supervisor" and attempt["stage"] == "system_recovery")
+            ),
         } if diagnosis else None)
         return {
             **provider_activity,
@@ -26505,7 +26953,7 @@ class ControlPlane:
             if goal_version is None:
                 raise ValidationError("work-scoped message requires a goal version")
             goal = connection.execute(
-                "SELECT packet_digest FROM goal_revisions WHERE work_item_id = ? AND version = ?",
+                "SELECT packet_digest, packet_json FROM goal_revisions WHERE work_item_id = ? AND version = ?",
                 (work_item_id, goal_version),
             ).fetchone()
             if goal is None or not goal["packet_digest"]:
@@ -26561,6 +27009,14 @@ class ControlPlane:
                         "Assignment business purpose does not match the current Worker"
                     )
                 payload = {**payload, "worker_purpose": purpose}
+                sealed = _load(goal["packet_json"], {})
+                if goal_packet_digest(sealed) != goal_digest_value:
+                    raise ConflictError("Assignment goal packet integrity is invalid")
+                if sealed.get("worker_purpose") == purpose and (link := sealed["metadata"].get(CONTRIBUTION_KEY)):
+                    _require_worker_safe_task_payload(link)
+                    if link.get("prediction") and not purpose["contract"].get("future") and "initial_future" not in link:
+                        link = {**link, "initial_future": futura.scene_tx(connection, purpose)}
+                    payload["purpose_contribution"] = link
         existing = connection.execute(
             "SELECT * FROM messages WHERE sender_id = ? AND idempotency_key = ?",
             (sender_id, idempotency_key),
@@ -27439,11 +27895,9 @@ class ControlPlane:
     ) -> None:
         """Recheck one exact CAO attachment bearer inside its use-case transaction.
 
-        Authentication and the ordinary per-action role check happen before a
-        use-case opens its write transaction. A same-conversation reattach can
-        revoke that bearer in between those two steps, so authority-sensitive
-        reads and mutations must linearize on the attachment generation again
-        after ``BEGIN IMMEDIATE`` acquires the database write fence.
+        A same-conversation reattach can revoke a bearer after authentication.
+        Recheck the attachment generation in the same snapshot as the read,
+        or after acquiring the write fence for a mutation.
         """
 
         attachment_id = str(actor.get("_cao_attachment_id") or "")

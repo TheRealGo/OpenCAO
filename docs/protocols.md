@@ -67,6 +67,8 @@ The attached conversation exposes one Worker hub:
 
 - `cao_new_worker_thread` creates an empty Codex or Claude Worker in one exact
   existing Directory. It creates no Work.
+- `cao_decide_shared_goal` records a revision-checked [Futura decision](managed-worker-thread-lifecycle.md#shared-outcomes-across-workers)
+  for this CAO principal and project. It cannot issue work or grant authority.
 - `cao_set_worker_purpose` defines or explicitly revises enduring business
   direction for one exact same-project Worker, with a confirmed purpose version.
 - `cao_instruct_worker_thread` records one sealed task for one exact public
@@ -76,7 +78,9 @@ The attached conversation exposes one Worker hub:
   requester-directed resumption or new purpose. The refusal sends no instruction
   and never exposes the underlying private error or changes purpose authority.
 - `cao_list_managed_workers` lists project-scoped logical Workers without
-  runtime, credential, or private Directory identity.
+  runtime, credential, or private Directory identity. The attachment check
+  and the entire list share one read snapshot. Worker output can commit
+  during the read and becomes visible to subsequent requests.
 - `cao_finish_worker_thread` archives the exact Worker and stops future
   authority.
 - `cao_resume_worker_thread` creates a fresh connection epoch without creating
@@ -123,6 +127,22 @@ disposition or handling; it does not ACK, handle, review or dispose anything.
 Attachment scope, Worker inbox FIFO and bounded read sizes still apply.
 Messages already sealed without compact presentation retain their original
 rendering, so an input already queued before an upgrade keeps its exact identity.
+
+For completion claims and captured Worker output, the exact lookup signals
+whether another live Delivery is pending on this attachment. It excludes the
+named Delivery and reads no other report content. This snapshot grants no
+authority. Even when a report arrives after lookup, leave it to its own wake.
+Captured output without a `boundary_id` is informational. If `pending_successor`
+was set at capture, preserve the outstanding instruction or status request.
+Handle only the output notice and resume on the successor's own result notice.
+For an open review Boundary, CAO judges the frozen criteria using Worker verification and any advisory
+submission review. Avoid repeating sufficient tests. For a concrete gap,
+record the unmet criterion and delegate only the missing check on the original
+Work after checking dependencies, active commands and authority. Confirm the
+disposition and instruction state, preserve recovery and requester obligations,
+and handle only the current Delivery. Follow any returned `assignment_review`.
+Yield without waiting for execution and resume from the result notification.
+The guidance does not schedule work, preempt a running test or change acceptance.
 
 Attached CAO conversations use notifications rather than polling while waiting.
 `cao_get_work`, `cao_get_inbox`, `cao_query`, `cao_read_work_history` and
@@ -276,7 +296,10 @@ effect records used by MCP.
 
 Managed assignments and replies confirm the current Worker purpose through
 `message.metadata.expectedPurposeVersion`. `instruction` is the current task
-text; the older `objective` field remains a compatibility alias. Missing or
+text. The older `objective` field remains a compatibility alias. For a new
+managed assignment supply `prediction` in the same metadata. Pass
+`purposeContribution` for multiple criteria and `initialFuture` for a legacy
+purpose missing a scene. Their nested fields match the MCP input objects. Missing or
 stale purpose confirmation is rejected by the same transactional service
 guard as MCP, before a new task or continuation can be committed.
 

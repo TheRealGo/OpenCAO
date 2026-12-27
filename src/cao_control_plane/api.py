@@ -54,6 +54,7 @@ from .models import (
     AckInput,
     BoundaryDispositionInput,
     CAOSessionAttachment,
+    CasePractice,
     DeliveryResolveInput,
     EffectCheckInput,
     EffectGrantInput,
@@ -62,6 +63,7 @@ from .models import (
     MemoryReadInput,
     MemorySearchInput,
     MemoryWriteInput,
+    OwnerMemoryReflectionInput,
     PrincipalCreate,
     QueryInput,
     ReasonerTurnAcquireInput,
@@ -1227,15 +1229,20 @@ def create_app(
         return await asyncio.to_thread(service.assign_work, current, body)
 
     @app.post("/api/v1/cao-session-attachments:handoff-observations", tags=["admin"])
-    def owner_observation_handoff(
+    async def owner_observation_handoff(
         request: Request, body: TimedObservationHandoffInput, current: dict[str, Any] = Depends(actor),
     ) -> dict[str, list[str]]:
         from .purpose_continuation import handoff_observations
 
         if not request.client or request.client.host not in {"127.0.0.1", "::1"}:
             raise HTTPException(status_code=403, detail="Observation handoff requires local owner access")
-        return handoff_observations(service, current, body.predecessor, body.successor,
-                                    continuation_id=body.continuation_id)
+        result = await asyncio.to_thread(
+            handoff_observations, service, current, body.predecessor, body.successor,
+            continuation_id=body.continuation_id,
+        )
+        if body.continuation_id is None:
+            result["predecessor_review"] = await dispatcher.native_changes.predecessor_review(body.predecessor)
+        return result
 
     @app.post("/api/v1/cao-session-attachments", tags=["runtime"])
     async def cao_session_attach(
@@ -1347,6 +1354,14 @@ def create_app(
         require_role(current, "cao")
         return service.remember_memory(current, body)
 
+    @app.post("/api/v1/memories:reflect", tags=["admin"])
+    def owner_memory_reflection(
+        request: Request, body: OwnerMemoryReflectionInput, current: dict[str, Any] = Depends(actor),
+    ) -> dict[str, Any]:
+        if not request.client or request.client.host not in {"127.0.0.1", "::1"}:
+            raise HTTPException(status_code=403, detail="Memory reflection requires local owner access")
+        return service.remember_memory(current, body)
+
     @app.post("/api/v1/work:history", tags=["supervision"])
     async def work_history_read(
         body: WorkHistoryReadInput,
@@ -1454,7 +1469,7 @@ def create_app(
         body: ReportInput,
         current: dict[str, Any] = Depends(actor),
     ) -> dict[str, Any]:
-        return service.report(current, attempt_id, body)
+        return await asyncio.to_thread(service.report, current, attempt_id, body)
 
     @app.post("/api/v1/reviews", tags=["admin"])
     async def review(
@@ -1480,12 +1495,24 @@ def create_app(
             actor=current,
         )
 
+    @app.post("/api/v1/effects/practices", tags=["effects"])
+    async def case_practice(
+        body: CasePractice, current: dict[str, Any] = Depends(actor),
+    ) -> dict[str, Any]:
+        return service.record_case_practice(current, body)
+
     @app.post("/api/v1/effects/grants", tags=["effects"])
     async def effect_grant(
         body: EffectGrantInput,
         current: dict[str, Any] = Depends(actor),
     ) -> dict[str, Any]:
         return service.grant_effect(current, body)
+
+    @app.post("/api/v1/effects/grants/{grant_id}:revoke", tags=["effects"])
+    async def effect_revoke(
+        grant_id: str, current: dict[str, Any] = Depends(actor),
+    ) -> dict[str, Any]:
+        return service.revoke_effect_grant(current, grant_id)
 
     @app.post("/api/v1/effects:check", tags=["effects"])
     async def effect_check(
@@ -1527,6 +1554,32 @@ def create_app(
             # A dashboard receives its own read-only principal.  A CAO token
             # must never be installed in a browser, mobile client, or text UI.
             require_role(current, "dashboard")
+
+        owner_validator = None
+
+        @app.post("/api/v1/dashboard/v1/requests", include_in_schema=False)
+        async def card_request(request: Request, current: dict[str, Any] = Depends(actor)) -> Response:
+            from .card_requests import CardRequest, submit
+            from .cloudflare_access import CloudflareAccessJWTValidator
+            from .dashboard_credentials import load_dashboard_credentials
+
+            nonlocal owner_validator
+            require_dashboard(current)
+            if not resolved.dashboard_credentials_file:
+                return Response(status_code=403)
+            if owner_validator is None:
+                access = load_dashboard_credentials(resolved.dashboard_credentials_file).cloudflare_access
+                if not access:
+                    return Response(status_code=403)
+                owner_validator = CloudflareAccessJWTValidator(access)
+            if not await owner_validator.authorized(request.headers.get("cf-access-jwt-assertion", "")):
+                return Response(status_code=403)
+            try:
+                data = CardRequest.model_validate_json(await request.body())
+            except ValueError:
+                return Response(status_code=400)
+            accepted = await asyncio.to_thread(submit, service, current["id"], data)
+            return Response(status_code=202 if accepted else 409)
 
         @app.get("/api/v1/dashboard/v1/snapshot", tags=["dashboard"])
         def dashboard_snapshot(

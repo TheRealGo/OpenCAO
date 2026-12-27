@@ -518,6 +518,33 @@ def test_codex_desktop_discovery_binds_bounded_environment_and_resource_limits(
     assert binding.environment_sha256 != canonical_sha256({})
 
 
+def test_codex_discovery_binds_only_the_canonical_missing_socket_job(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    executable = _test_codex_app_server_executable(tmp_path, monkeypatch)
+    socket = str(tmp_path / "control.sock")
+    monkeypatch.setattr(
+        "cao_control_plane.dashboard_lifecycle.canonical_codex_app_server_socket",
+        lambda: Path(socket),
+    )
+    binding = _codex_desktop_binding(
+        tmp_path, executable, monkeypatch,
+        optional_plist_values={"RunAtLoad": False, "KeepAlive": {"PathState": {socket: False}}},
+    )
+    path = Path(binding.plist_path)
+    payload = plistlib.loads(path.read_bytes())
+    for change in (
+        {"RunAtLoad": True},
+        {"KeepAlive": {"PathState": {socket: True}}},
+        {"KeepAlive": {"PathState": {socket: 0}}},
+        {"KeepAlive": {"PathState": {socket + ".other": False}}},
+        {"KeepAlive": {"PathState": {socket: False, "extra": False}}},
+        {"KeepAlive": {"PathState": {socket: False}, "SuccessfulExit": True}},
+    ):
+        path.write_bytes(plistlib.dumps({**payload, **change}))
+        assert discover_codex_desktop_launchagent_binding() is None
+
+
 @pytest.mark.parametrize(
     "unsafe_values",
     [
@@ -2727,8 +2754,9 @@ def test_codex_host_refresh_accepts_desktop_daemon_without_managed_install_and_r
 
 
 @pytest.mark.parametrize("case", ["current", "unsigned_parent", "parent_outside_app", "changed_peer"])
+@pytest.mark.parametrize("dormant_job", [False, True])
 def test_app_owned_desktop_reloads_without_an_owner_launchagent(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str, dormant_job: bool
 ) -> None:
     executable = _test_codex_app_server_executable(tmp_path, monkeypatch)
     binding = _codex_desktop_binding(tmp_path / "job", executable, monkeypatch)
@@ -2783,6 +2811,7 @@ def test_app_owned_desktop_reloads_without_an_owner_launchagent(
         def refresh() -> str:
             return refresh_codex_app_server_mcp(
                 sock, "a" * 64, command_runner=run, host_inspector=inspector,
+                desktop_launchagent=binding if dormant_job else None,
                 reload_codex_mcp=lambda path, release: reloads.append((path, release)),
             )
 

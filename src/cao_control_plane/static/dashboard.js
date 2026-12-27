@@ -33,7 +33,7 @@
   const setConnection = (message, warning = false) => {
     const node = byId("connection");
     node.textContent = message;
-    node.className = warning ? "warning" : "";
+    node.className = warning ? "warning" : (message === "接続済み" ? "connected" : "");
   };
   const show = (id) => { byId(id).hidden = false; };
   const hide = (id) => { byId(id).hidden = true; };
@@ -169,12 +169,13 @@
     body.textContent = value;
     const block = document.createElement("section");
     block.className = "reading-block";
-    if (value.length > 500 || value.split("\n").length > 8) {
+    const compact = container.className === "worker-card" || container.className === "work-summary compact";
+    if (value.length > (compact ? 130 : 500) || value.split("\n").length > (compact ? 3 : 8)) {
       const details = disclosure(key, label, "reading-disclosure");
       const summary = details.children[0];
       const preview = document.createElement("span");
       preview.className = "closed-preview";
-      preview.textContent = value.slice(0, 180) + "…";
+      preview.textContent = value.slice(0, compact ? 76 : 180) + "…";
       const expand = document.createElement("span");
       expand.className = "expand-label";
       expand.textContent = `全文を表示 · ${value.length.toLocaleString()}文字`;
@@ -219,7 +220,7 @@
     const work = document.createElement("section");
     const heading = document.createElement("h5");
     const key = item.history_reference || item.display_label || item.work_title;
-    work.className = "work-summary";
+    work.className = container.className === "worker-card" ? "work-summary compact" : "work-summary";
     heading.textContent = text(item.work_title, text(item.display_label, "現在の作業"));
     work.append(heading);
     const status = document.createElement("p");
@@ -319,15 +320,253 @@
     container.append(work);
   }
 
+  const selected = new Set();
+  const actions = {start:"着手", wait:"待機", finish:"クローズ",
+    high:"優先度を上げる", normal:"通常優先度", low:"優先度を下げる", comment:"コメント"};
+  let dragging = null;
+  let submitting = false;
+
+  function requestDialog(cards, action) {
+    if (!cards.length || submitting) return;
+    const dialog = byId("request-dialog");
+    const choice = byId("request-choice");
+    choice.replaceChildren(...Object.entries(actions).map(([key, label]) => new Option(label, key)));
+    choice.value = action;
+    const note = byId("request-note");
+    note.value = "";
+    byId("request-title").textContent = cards.length > 1 ? `CAOへの一括依頼（${cards.length}件）` : "CAOへの依頼";
+    byId("request-names").textContent = cards.map(c => c.worker_label).join("、");
+    choice.onchange = () => {
+      note.required = choice.value === "comment";
+      note.oninput = () => note.setCustomValidity(
+        note.required && note.value && !note.value.trim() ? "コメントを入力してください。" : ""
+      );
+      note.oninput();
+      byId("request-required").textContent = note.required ? "必須" : "任意";
+      const finish = choice.value === "finish";
+      const send = byId("request-send");
+      send.className = finish ? "finish" : "";
+      send.textContent = finish ? "クローズを依頼" : "CAOへ送信";
+      note.placeholder = note.required ? "CAOに伝える内容を入力" : "補足や希望を入力";
+      byId("request-help").textContent = ({
+        wait:"実行は続きます。次の報告を受けたCAOが後続の指示を控えます。",
+        finish:"CAOにこの担当の終了を依頼します。未完了の作業も終了対象です。履歴は残ります。",
+        start:"中断している場合は、CAOに再開を依頼します。",
+        comment:"選んだWorkerについて、CAOにコメントを送ります。",
+        high:"この担当の業務を優先するようCAOに依頼します。",
+        normal:"この担当の業務を通常の優先度に戻すよう依頼します。",
+        low:"この担当の業務の優先度を下げるよう依頼します。"
+      })[choice.value] || "選択した担当についてCAOに伝えます。";
+    };
+    choice.onchange();
+    byId("request-form").onsubmit = async event => {
+      event.preventDefault();
+      if (submitting || (note.required && !note.value.trim())) return;
+      submitting = true;
+      const payload = {cards: cards.map(c => c.card_ref), action: choice.value, comment: note.value.trim()};
+      dialog.close();
+      const result = byId("request-result");
+      const dismiss = byId("request-dismiss");
+      dismiss.hidden = true;
+      dismiss.onclick = () => { result.textContent = ""; dismiss.hidden = true; };
+      result.className = "";
+      result.textContent = "CAOへ送信中…";
+      try {
+        const response = await fetchWithDeadline("/dashboard/api/requests", {
+          method:"POST", credentials:"same-origin", headers:{"Content-Type":"application/json"},
+          body:JSON.stringify(payload)
+        });
+        if (response.status === 202) {
+          selected.clear();
+          updateCount();
+          result.className = "accepted";
+          result.textContent = "CAOへの依頼を記録しました。カードは実際の状態に合わせて移動します。";
+        } else if (response.status === 409) {
+          result.textContent = "対象が変わったため送信しませんでした。最新のカードを確認してください。";
+        } else if (response.status === 403) {
+          result.textContent = "本人認証が必要です。";
+        } else throw new Error();
+      } catch {
+        result.textContent = "受付を確認できません。再送前に依頼状況を確認してください。";
+      } finally {
+        dismiss.hidden = false;
+        submitting = false;
+        enqueueRefreshAttempt(++state.pendingRevision);
+      }
+    };
+    byId("request-cancel").onclick = () => dialog.close();
+    dialog.showModal();
+    dialog.scrollTop = 0;
+    byId("request-names").scrollTop = 0;
+  }
+
+  function cardControls(row, heading, item) {
+    if (!item.card_ref || !state.canRequest) {
+      row.append(heading);
+      return;
+    }
+    const bar = document.createElement("div");
+    bar.className = "card-controls";
+    const check = document.createElement("input");
+    check.type = "checkbox";
+    check.disabled = item.request_status === "pending";
+    check.checked = selected.has(item.card_ref);
+    check.setAttribute("aria-label", item.worker_label + "を選択");
+    check.onchange = () => {
+      if (check.checked) selected.add(item.card_ref);
+      else selected.delete(item.card_ref);
+      updateCount();
+    };
+    const title = document.createElement("div");
+    title.className = "worker-heading";
+    title.append(check, heading, bar);
+    row.append(title);
+    for (const key of ["start","wait","comment","finish"]) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "request-" + key;
+      button.textContent = key === "finish" ? "×" : key === "comment" ? "その他" : actions[key];
+      button.title = key === "comment" ? "優先度・コメント" : actions[key];
+      button.setAttribute("aria-label", item.worker_label + " " + button.title);
+      button.disabled = check.disabled;
+      button.onclick = () => requestDialog([item], key);
+      bar.append(button);
+    }
+    if (actions[item.card_action]) {
+      const status = document.createElement("small");
+      status.textContent = actions[item.card_action] + " · " +
+        ({pending:"CAO対応待ち", handled:"CAO処理済み", unconfirmed:"配送未確認"}[item.request_status] || "未確認");
+      status.className = "request-status " + item.request_status;
+      row.append(status);
+    }
+    if (check.disabled) return;
+    row.draggable = true;
+    row.ondragstart = e => {
+      dragging = item;
+      byId("current-workers").setAttribute("data-dragging", "true");
+      e.dataTransfer.setData("text/plain", "CAO");
+      e.dataTransfer.effectAllowed = "move";
+    };
+    row.ondragend = clearDrag;
+  }
+
+  function updateCount() {
+    const button = byId("request-batch");
+    button.disabled = !selected.size;
+    button.textContent = selected.size ? `選択した${selected.size}件をCAOに依頼` : "まとめて依頼";
+  }
+
+  function dropZones(id) {
+    return [byId(id + "-section"), byId(id + "-link"), byId(id + "-drop")];
+  }
+
+  function setupRequests(operator) {
+    const cards = ["working","ready","user_confirmation","cao_processing","stopped_or_failed","inactive_workers"]
+      .flatMap(k => operator[k] || []).filter(c => c.card_ref);
+    if (!cards.length) {
+      selected.clear();
+      if (dragging) clearDrag();
+      hide("request-tools");
+      return;
+    }
+    show("request-tools");
+    if (dragging && !cards.some(c => c.card_ref === dragging.card_ref && c.request_status !== "pending")) clearDrag();
+    for (const ref of selected) if (!cards.some(c => c.card_ref === ref)) selected.delete(ref);
+    updateCount();
+    byId("request-batch").onclick = () => requestDialog(cards.filter(c => selected.has(c.card_ref)), "start");
+    for (const [id, key] of [["working", "start"], ["ready", "wait"]]) {
+      for (const zone of dropZones(id)) {
+        zone.ondragover = event => {
+          if (!dragging) return;
+          event.preventDefault();
+          zone.setAttribute("data-drop", "true");
+        };
+        zone.ondragleave = event => {
+          if (!zone.contains(event.relatedTarget)) zone.removeAttribute("data-drop");
+        };
+        zone.ondrop = event => {
+          if (!dragging) return;
+          event.preventDefault();
+          const item = dragging;
+          clearDrag();
+          requestDialog([item], key);
+        };
+      }
+    }
+  }
+
+  function clearDrag() {
+    dragging = null;
+    byId("current-workers").removeAttribute("data-dragging");
+    for (const id of ["working", "ready"]) {
+      for (const zone of dropZones(id)) zone.removeAttribute("data-drop");
+    }
+  }
+
+  function purposePart(tag, className, value) {
+    const node = document.createElement(tag);
+    node.className = className;
+    node.textContent = value;
+    return node;
+  }
+
+  function appendPurpose(row, item, next) {
+    const key = "purpose:" + (item.card_ref || item.worker_label);
+    const card = item.purpose_card;
+    if (!card?.conditions?.length) {
+      appendReadable(row, "業務の目的", item.purpose_text || (item.purpose_status === "invalid"
+        ? "業務の目的の記録を確認できません。" : "業務の目的は未登録です。"), key);
+      if (next) appendReadable(row, "次の作業", next, key + ":next");
+      return;
+    }
+
+    appendReadable(row, "大目的", card.purpose, key + ":purpose");
+    if (card.outcome !== card.purpose) appendReadable(row, "到達状態", card.outcome, key + ":outcome");
+    const tree = document.createElement("section");
+    tree.className = "purpose-tree";
+    const count = card.conditions.filter(c => c.verdict === "met").length;
+    const header = purposePart("h5", "purpose-heading", "達成条件");
+    header.append(purposePart("span", "purpose-count", count + " / " + card.conditions.length + " 達成"));
+    tree.append(header);
+    const verdicts = {met: "達成", unmet: "未達", unverified: "未確認"};
+    card.conditions.forEach(condition => {
+      const id = key + ":" + condition.condition;
+      const detail = disclosure(id, "", "purpose-condition");
+      const summary = detail.children[0];
+      const tasks = condition.tasks;
+      summary.append(
+        purposePart("span", "purpose-verdict " + condition.verdict, verdicts[condition.verdict]),
+        purposePart("span", "purpose-name", condition.condition),
+        purposePart("span", "purpose-count", "タスク " + tasks.length)
+      );
+      const branch = document.createElement("div");
+      branch.className = "purpose-branch";
+      appendReadable(branch, "判定の根拠", condition.evidence || "根拠は未登録です。", id + ":evidence");
+      appendReadable(branch, "必要な証拠", condition.required, id + ":required");
+      tasks.forEach((task, i) => {
+        const block = purposePart("div", "purpose-task", "");
+        block.append(purposePart("h6", "purpose-task-title", task.title));
+        appendReadable(block, "狙い", task.reason || "未記載", id + ":task:" + i);
+        branch.append(block);
+      });
+      detail.append(branch);
+      tree.append(detail);
+    });
+    row.append(tree);
+    appendReadable(row, "残課題と次の判断", card.next_decision || next || "次の判断は未記録です。", key + ":next");
+    if (item.purpose_text) {
+      const original = disclosure(key + ":original", "元の業務目的・権限", "purpose-original");
+      original.append(purposePart("div", "reading-text", item.purpose_text));
+      row.append(original);
+    }
+  }
+
   function workerCard(item) {
     const row = document.createElement("li");
     const heading = document.createElement("h4");
     row.className = "worker-card";
     heading.textContent = text(item.worker_label, "Worker");
-    row.append(heading);
-    appendReadable(row, "業務の目的", item.purpose_text || (item.purpose_status === "invalid"
-      ? "業務の目的の記録を確認できません。" : "業務の目的は未登録です。"),
-      `worker:${item.worker_label}:purpose`);
+    cardControls(row, heading, item);
     const purposeNext = {
       pending: "次の作業をCAOが判断する必要があります。",
       waiting: "目的の継続は、記録された観測時刻を待っています。",
@@ -336,8 +575,7 @@
       paused: "依頼者の明示指示により、目的の継続を休止しています。",
       invalid: "目的の継続記録を確認できません。CAOの対応が必要です。",
     }[item.purpose_supervision_state];
-    if (purposeNext) appendReadable(row, "次の作業", purposeNext,
-      `worker:${item.worker_label}:purpose-next`);
+    appendPurpose(row, item, purposeNext);
     if (item.purpose_supervision_state === "waiting" && item.purpose_resume_at) {
       appendReadable(row, "次の観測時刻", localTimestamp(item.purpose_resume_at),
         `worker:${item.worker_label}:purpose-resume`);
@@ -373,8 +611,11 @@
     const workers = Array.isArray(operator[key]) ? operator[key] : [];
     const list = byId(listId);
     list.replaceChildren(...workers.map(workerCard));
-    if (workers.length) show(sectionId);
-    else hide(sectionId);
+    byId(listId + "-count").textContent = String(workers.length);
+    const link = byId(listId + "-link");
+    if (workers.length) link.setAttribute("href", "#" + sectionId);
+    else link.removeAttribute("href");
+    byId(sectionId).hidden = !workers.length;
     return workers.length;
   }
 
@@ -413,6 +654,7 @@
     state.cursor = text(body && body.cursor, "");
     state.snapshotDigest = text(body && body.snapshot_digest, "");
 
+    state.canRequest = body.can_request === true;
     const caoProcessing = renderWorkerGroup(
       operator, "cao_processing", "cao-processing-section", "cao-processing"
     );
@@ -424,8 +666,11 @@
     );
     const working = renderWorkerGroup(operator, "working", "working-section", "working");
     const ready = renderWorkerGroup(operator, "ready", "ready-section", "ready");
+    setupRequests(state.canRequest ? operator : {});
     show("current-workers");
-    if (caoProcessing + userConfirmation + stoppedOrFailed + working + ready === 0) {
+    const total = caoProcessing + userConfirmation + stoppedOrFailed + working + ready;
+    byId("worker-count").textContent = String(total);
+    if (!total) {
       show("empty-current");
     }
     else hide("empty-current");

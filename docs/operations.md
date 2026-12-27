@@ -32,6 +32,12 @@ These surfaces answer different questions and are not substitutes:
 
 ### `/ready` Dispatcher contract
 
+When a recovery supersedes the source of an assignment review, verify the
+original recipient and attachment and the event order. The recipient must
+have acknowledged the delivered source before the review was created, and
+supersession must follow creation. This preserves the original notification's
+provenance without reopening the source or authorizing another delivery.
+
 The unauthenticated response contains a safe `dispatcher` projection, never an
 owner token, credential, private path, or raw error. `ready=false` with HTTP
 503 names one or more bounded issues:

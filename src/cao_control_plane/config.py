@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlparse
 
+from .provider_models import MANAGED_REASONING_EFFORTS as _MANAGED_REASONING_EFFORTS
 from .provider_models import model_identifier
 
 
@@ -25,7 +26,6 @@ def _list(value: str) -> tuple[str, ...]:
 ManagedWorkerAdapter = Literal["codex-app-server", "claude"]
 ManagedWorkerReasoningEffort = Literal["default", "low", "medium", "high", "xhigh", "max", "ultra"]
 _MANAGED_WORKER_ADAPTERS = frozenset({"codex-app-server", "claude"})
-_MANAGED_REASONING_EFFORTS = frozenset({"default", "low", "medium", "high", "xhigh", "max", "ultra"})
 _ADAPTER_REASONING_EFFORTS: dict[str, frozenset[str]] = {
     "codex-app-server": _MANAGED_REASONING_EFFORTS,
     "claude": frozenset({"default", "low", "medium", "high", "xhigh", "max"}),

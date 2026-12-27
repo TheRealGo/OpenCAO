@@ -70,6 +70,9 @@ to the private locator check.
 An explicit HTTP method and application route remain ordinary business text
 when they follow Japanese prose directly. Private filesystem roots remain
 locators even after an HTTP method.
+The standalone command in `対話用 /usage`, `スラッシュコマンド /usage` or
+`slash command /usage` is preserved on the same line. A bare `/usage`,
+file extensions, subpaths and separate path arguments still undergo locator checks.
 
 ## Goal and evidence integrity
 
@@ -87,3 +90,53 @@ are denied by default and cannot derive authority from task prose.
 Remote and destructive operations use a separate ledger keyed by principal, kind, target, action and optional content/argv/workdir digests. One-time grants are consumed atomically. A started or unknown operation blocks blind retry until remote state is verified and the record is resolved.
 
 This is an application boundary, not an operating-system sandbox. Run the daemon and Workers as appropriately restricted OS users.
+
+### Case procedures and delegated effects
+
+Schema 55 adds case procedures, delegation conditions and case reservations.
+It imports no grants from memory or from old task text. The administrative
+supervisor records verified requester decisions and current procedures through
+separate authenticated inputs. Attached conversations can read decisions and
+set purpose but cannot maintain these records. Source labels identify evidence
+that the administrator checked. The service does not authenticate the underlying
+business document or interpret arbitrary prose as a policy.
+
+* `POST /api/v1/effects/practices` takes an active `attachment_id` and a `step`.
+  Use an opaque case ID unique to this supervisor, bound to the attachment's
+  project scope. The step includes `case_id`, `revision` (1, then increment by
+  one), `stage`, `kind`, `target`, `action`, `source` and any exact content,
+  argv and workdir digests. Use safe identifiers. For paid work include positive
+  integer `cost` and `unit`. Record `paused`, `valid`, `assessment_source` and
+  optional timezone-aware `valid_until` alongside the step when applicable.
+  Record the next stage only after checking its prerequisites. The ledger
+  compares the latest recorded stage and does not infer advancement from a
+  successful submission. Changing a procedure cannot create a grant.
+* `POST /api/v1/effects/grants` or administrative `cao_grant_effect` accepts
+  `delegation` with `case_id` (or `*` for common authority), requester
+  `source`, `strength` (`allow`, `ask`, `deny`, `stop`), optional
+  `require_valid`, and optional `budget` and `unit`. Use the supervising
+  principal. Keep existing kind, pattern, digest, expiry and standing checks.
+  A single-use permission should bind the exact case, target, operation and
+  payload. Active stops and denials override positive rules. Otherwise the
+  case precedes common authority, digest-bound entries precede broader ones
+  within that scope, then the newest matching entry wins. Expired, consumed
+  and revoked selections cannot silently fall back. Revoke with
+  `POST /api/v1/effects/grants/{grant_id}:revoke`. Preserve historical
+  operations. A replacement budget is an independent authorization, so
+  explicitly account for existing commitments before granting one.
+* Pass the same `case_step` plus exact execution fields to `cao_check_effect`,
+  `POST /api/v1/effects:check` and `POST /api/v1/effects:start`. Only start
+  reserves the cost and consumes one-time authority, in the same transaction
+  as the operation. Budget is shared across all uses of that grant and is
+  conservatively reserved even on failure. No automatic refund occurs.
+  Started or unknown results also fence a changed destination in that case
+  until resolved. For the same supervisor, target and action, exclude an
+  unsettled operation only when both case IDs are recorded and different
+  and both content digests are known and different. Otherwise verify the
+  prior result first. Never resolve another case to reveal a local stop.
+  Legacy checks retain their existing path outside registered
+  routes. The same principal cannot omit the case for a recorded target and
+  action, including an old route. Case grants never enter legacy matching.
+
+The [operator procedure](cao-operator-runbook.md#check-a-business-case-before-setting-purpose-or-issuing-work)
+and `tests/test_case_policy.py` cover the decision and reservation paths.

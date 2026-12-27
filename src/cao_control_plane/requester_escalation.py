@@ -250,9 +250,11 @@ def _inherited_capacity_holds_tx(connection: sqlite3.Connection, predecessors: s
              AND NOT EXISTS (
                  SELECT 1 FROM work_items newer JOIN events assigned
                    ON assigned.aggregate_type='work_item' AND assigned.aggregate_id=newer.id AND assigned.event_type='work.assigned'
+                 -- A sibling already queued when the provider refused this input
+                 -- cannot supersede the reset check for that refusal.
                  WHERE newer.managed_worker_thread_id=t.id AND newer.id<>w.id AND assigned.sequence>(
-                     SELECT MIN(sequence) FROM events WHERE aggregate_type='work_item' AND aggregate_id=w.id
-                       AND event_type='work.assigned'))
+                     SELECT sequence FROM events WHERE aggregate_type='message' AND aggregate_id=refusal.id
+                       AND event_type='message.created'))
            GROUP BY t.id, s.provider_scope_digest""", (json.dumps(sorted(predecessors)),),
     ).fetchall()
     return holds
@@ -271,23 +273,35 @@ def inherited_capacity_state_tx(
     evidence = {scope: _available_capacity_tx(connection, scope, attachments, since)
                 for scope, since in refusals.items()}
     available = {h["id"]: receipt for h in holds if (receipt := evidence[h["scope"]]) is not None}
+    # A refusal on another Worker invalidates shared success evidence, but
+    # cannot consume this boundary's scheduled check.
     checks = {}
     for hold in holds:
-        if hold["id"] in available:
-            continue
-        refusal = latest_capacity_refusal_tx(connection, hold["scope"], hold["since"])
         last = connection.execute(
-            """SELECT json_extract(data_json,'$.retry_at') FROM events
+            """SELECT json_extract(data_json,'$.retry_at'), json_extract(data_json,'$.capacity_refusal') FROM events
                WHERE aggregate_type='managed_worker_thread' AND aggregate_id=? AND event_type='system_recovery.observed'
-                 AND json_extract(data_json,'$.boundary_id')=? AND json_extract(data_json,'$.capacity_refusal')=?
-               ORDER BY sequence DESC LIMIT 1""", (hold["id"], hold["boundary_id"], refusal),
+                 AND json_extract(data_json,'$.boundary_id')=?
+               ORDER BY sequence DESC LIMIT 1""", (hold["id"], hold["boundary_id"]),
         ).fetchone()
         if last and last[0]:
-            checks[hold["id"]] = {**dict(hold), "provider_reset_at": last[0], "successor_attachment_id": attachment_id}
+            deadline, refusal = last
+            latest = latest_capacity_refusal_tx(connection, hold["scope"], hold["since"])
+            if latest != refusal:
+                # The newer refusal can extend the wait for the whole scope.
+                # Its message sequence uniquely identifies that refusal.
+                extended = connection.execute(
+                    """SELECT MAX(json_extract(data_json,'$.retry_at')) FROM events
+                       WHERE actor_id='' AND event_type='system_recovery.observed'
+                         AND json_extract(data_json,'$.capacity_refusal')=?""", (latest,),
+                ).fetchone()[0]
+                deadline = max(deadline, extended or 0)
+            checks[hold["id"]] = {**dict(hold), "provider_reset_at": deadline, "successor_attachment_id": attachment_id}
     return available, checks
 
 
-def due_inherited_capacity_checks_tx(connection: sqlite3.Connection, now: float) -> dict[str, dict[str, Any]]:
+def due_inherited_capacity_checks_tx(
+    connection: sqlite3.Connection, now: float, *, recording_success: bool = False,
+) -> dict[str, dict[str, Any]]:
     # Start from existing reset deadlines. Neither an open chat nor an elapsed deadline
     # grants authority to read or continue a predecessor's Work.
     recipients = connection.execute(
@@ -309,8 +323,13 @@ def due_inherited_capacity_checks_tx(connection: sqlite3.Connection, now: float)
     due = {}
     for recipient in recipients:
         predecessors = predecessor_attachments_tx(connection, recipient["principal_id"], recipient["id"])
-        _, checks = inherited_capacity_state_tx(connection, recipient["id"], predecessors)
+        available, checks = inherited_capacity_state_tx(connection, recipient["id"], predecessors)
         for check in checks.values():
+            # One probe can serve multiple due Workers. Its first successful
+            # receipt must not discard the other recipients of that result.
+            evidence = available.get(check["id"])
+            if evidence and not (recording_success and evidence["evidence"] == "provider_probe"):
+                continue
             if check["provider_reset_at"] <= now:
                 due[check["work_item_id"]] = check
     return due
@@ -348,6 +367,8 @@ def system_recovery_tx(
         watch_kind = "none"
     elif boundary["reported_hold"]:
         watch_kind = "input_correlation"
+    elif diagnostic.get("probe_stage") == "claude_receipt":
+        watch_kind = "runtime_admission"
     elif diagnostic.get("probe_stage") == "provider_capacity":
         watch_kind = "provider_capacity_reset" if diagnostic.get("retry_at") else "provider_capacity_checked"
     else:
@@ -380,6 +401,13 @@ def requester_escalation_tx(
         return None
     if not pointer:
         return None
+    return escalation_notice_tx(connection, work["id"], pointer, kind)
+
+
+def escalation_notice_tx(
+    connection: sqlite3.Connection, work_id: str, pointer: str, kind: str,
+) -> dict[str, Any] | None:
+    """Look up the exact notice, including its delivery state, without reviving the Work."""
     row = connection.execute(
         """
         SELECT d.boundary_id, d.reason, d.instruction, d.resume_condition, d.requester_input_kind,
@@ -399,7 +427,7 @@ def requester_escalation_tx(
         WHERE b.id = ? AND b.work_item_id = ? AND d.kind = ?
         ORDER BY m.sequence DESC LIMIT 1
         """,
-        (pointer, work["id"], kind),
+        (pointer, work_id, kind),
     ).fetchone()
     if row is None:
         return None

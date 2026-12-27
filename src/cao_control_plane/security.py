@@ -51,23 +51,26 @@ _GENERIC_CREDENTIAL_HTTP_URL_PATTERN = re.compile(
 )
 _LABEL_ANNOTATION = r"\([^()\r\n]*\)"
 _ANNOTATED_LABEL = rf"[^\W\d_][^\W_]*{_LABEL_ANNOTATION}"
-_COMPARISON_SEPARATOR = re.compile(
+_NON_PATH_SLASH = re.compile(
     rf"(?<![A-Za-z0-9_])(?P<series>[A-Za-z]+)[0-9]+{_LABEL_ANNOTATION}/"
     rf"(?=(?P=series)[0-9]+(?:{_LABEL_ANNOTATION}(?!\.\w|\\)|$|[\s),;、。・]|\.(?=\s|$)))"
     # A slash after the peer annotation can introduce a further annotated alternative.
     # A filename extension or ordinary path component belongs to the locator scanner.
     rf"|(?<!\w){_ANNOTATED_LABEL}/(?={_ANNOTATED_LABEL}"
     rf"(?!\.\w|\\|/(?!{_ANNOTATED_LABEL})))"
+    # Only an explicitly named standalone command. Keep arguments, extensions
+    # and path components subject to the same locator scan.
+    r"|(?:対話用|スラッシュコマンド|(?<!\w)slash command)[ \t]+/(?=usage(?:[ \t、。]|$))"
 )
 
 
-def split_label_comparisons(text: str) -> list[str]:
-    """Split at a comparison slash, leaving label annotations available for scanning."""
-    if ")/" not in text:
+def split_non_path_slashes(text: str) -> list[str]:
+    """Split at comparison and command slashes, keeping the surrounding text scannable."""
+    if ")/" not in text and "/usage" not in text:
         return [text]
     parts = []
     start = 0
-    for match in _COMPARISON_SEPARATOR.finditer(text):
+    for match in _NON_PATH_SLASH.finditer(text):
         parts.append(text[start:match.end() - 1])
         start = match.end()
     parts.append(text[start:])

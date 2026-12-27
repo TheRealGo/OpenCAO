@@ -146,8 +146,9 @@ def cao_notification_dispatch_head_sql(
 ) -> str:
     """Serialize notification transport without waiting for CAO reasoning.
 
-    The single parameter is the current UTC timestamp. Queued or leased wakes
-    and a live dispatch retain FIFO submission within the exact attachment.
+    The single parameter is the current UTC timestamp. Sequence orders only
+    queued wakes. A lease or live dispatch owns the attachment's transport
+    even if an older completion becomes ready during that submission.
     Confirmed delivery and acknowledgement end that transport fence even when
     the associated decision remains open. An expired, non-executing dispatch
     remains outcome-unknown history; this predicate never requeues it.
@@ -186,14 +187,16 @@ def cao_notification_dispatch_head_sql(
             WHERE notification_prior.recipient_id = {delivery_alias}.recipient_id
               AND notification_prior.recipient_attachment_id =
                   {delivery_alias}.recipient_attachment_id
-              AND notification_prior_message.sequence < {message_alias}.sequence
-              AND NOT (
-                notification_prior.state = 'queued'
-                AND notification_prior.owner_token = ''
-                AND ({awaiting_response.format(message='notification_prior_message')})
-              )
               AND (
-                notification_prior.state IN ('queued', 'leased')
+                notification_prior.state = 'leased'
+                OR (
+                  notification_prior.state = 'queued'
+                  AND notification_prior_message.sequence < {message_alias}.sequence
+                  AND NOT (
+                    notification_prior.owner_token = ''
+                    AND ({awaiting_response.format(message='notification_prior_message')})
+                  )
+                )
                 OR (
                   notification_prior.state = 'dispatched'
                   AND notification_prior.owner_token <> ''

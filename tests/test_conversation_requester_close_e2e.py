@@ -194,6 +194,7 @@ def _reviewed_attached_work(
     work = service.assign_work(
         system["cao"],
         WorkAssignment(
+            prediction="The assigned result will be reproducible under the stated conditions." if managed_thread is not None else None,
             expected_purpose_version=1 if managed_thread is not None else None,
             worker_id=system["worker"]["id"],
             requester_id=system["user"]["id"],
@@ -272,6 +273,7 @@ def _reviewed_attached_work(
     reviewed = seed_pre_checkpoint_review(
         service, reviewer or cao_runtime,
         ReviewInput(
+            prediction_check={"verdict": "matched", "outcome": "direct_success", "observed": "The reported test reproduced the expected result."} if managed_thread is not None else None,
             expected_purpose_version=1 if managed_thread is not None else None,
             attempt_id=attempt["id"],
             verdict="ok",
