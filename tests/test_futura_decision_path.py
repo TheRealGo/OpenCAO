@@ -84,10 +84,11 @@ def test_review_sees_unmapped_outcome_before_first_send(system, monkeypatch):
         )
         return {}
 
-    # Exercise the actual typed reviewer and the transaction rollback, replacing only inference.
+    # Exercise the actual typed reviewer and the transaction rollback, stubbing host discovery and inference.
     monkeypatch.setattr(
         service.instruction_reviewer, "review", REAL_REVIEW.__get__(service.instruction_reviewer)
     )
+    monkeypatch.setattr("cao_control_plane.runtime._default_codex_app_server_command", lambda: ["codex"])
     monkeypatch.setattr(review, "_run_review_process", model)
     with pytest.raises(ControlPlaneError) as error:
         send(call, second)
@@ -219,6 +220,7 @@ def test_shared_membership_does_not_cover_a_missing_dependency(system, monkeypat
         return {}
 
     monkeypatch.setattr(review.CodexInstructionReviewer, "review", REAL_REVIEW)
+    monkeypatch.setattr("cao_control_plane.runtime._default_codex_app_server_command", lambda: ["codex"])
     monkeypatch.setattr(review, "_run_review_process", model)
     with pytest.raises(ControlPlaneError) as missing:
         send(call, target)
