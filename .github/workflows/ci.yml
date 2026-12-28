@@ -8,7 +8,28 @@ permissions:
   contents: read
 
 jobs:
+  pytest:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.13"]
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install uv
+        uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d # v10.0.1
+        with:
+          version: "0.12.7"
+      - run: uv sync --locked --extra dev --python python
+      - run: uv run python -m pytest -p tools.ci_shard --ci-shard ${{ matrix.shard }} --ci-count 8
+
   test:
+    needs: pytest
+    if: always()
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -28,13 +49,15 @@ jobs:
       - run: uv run python tools/check_publication.py
       - run: uv run ruff check .
       - run: uv run mypy src/cao_control_plane
-      - run: uv run pytest
       - run: uv run python -m compileall -q src
       - if: matrix.python-version == '3.13'
         run: |
           uv run python -m build
           uv run python tools/check_publication.py --archive dist/source.zip
           uv run python tests/check_distribution.py dist
+      - name: Require every pytest shard to succeed
+        if: always()
+        run: test "${{ needs.pytest.result }}" = success
 
   mcp-inspector:
     runs-on: ubuntu-latest

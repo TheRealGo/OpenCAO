@@ -439,6 +439,13 @@ See:
 
 ## Validation
 
+CI collects the full suite on each isolated runner for Python 3.11 and 3.13.
+The plugin in `tools/ci_shard.py` splits each version into eight shards. Shard 0 runs every eighth sorted node ID
+starting at the first. Reproduce it with
+`uv run python -m pytest -p tools.ci_shard --ci-shard 0 --ci-count 8`.
+Keep collection deterministic across runners of the same version.
+Both test checks require every shard to succeed. Local `pytest` runs all tests.
+
 ```bash
 python -m compileall -q src
 python tools/check_repository_hygiene.py
