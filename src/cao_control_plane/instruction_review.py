@@ -1491,9 +1491,7 @@ class CodexInstructionReviewer:
         )
         if profile is None:
             raise ValueError("Codex review profile unavailable")
-        # This independent reviewer has its own execution budget. Native Worker
-        # defaults must not change the model used for instruction reviews.
-        model = "gpt-5.6-terra" if profile.default_model == "default" else profile.default_model
+        model = profile.default_model
         started = time.monotonic()
         effort = _owner_review_effort()
         progress = review_activity_callback()
@@ -1576,8 +1574,6 @@ class CodexInstructionReviewer:
                 "--sandbox",
                 "read-only",
                 "--json",
-                "--model",
-                model,
                 "--output-schema",
                 str(schema),
                 "-o",
@@ -1591,6 +1587,8 @@ class CodexInstructionReviewer:
                 "-c",
                 "suppress_unstable_features_warning=true",
             ]
+            if model != "default":
+                argv.extend(["--model", model])
             if effort is not None:
                 argv.extend(["-c", f"model_reasoning_effort={json.dumps(effort)}"])
             for feature in (

@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import threading
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -212,8 +213,11 @@ def test_older_source_growth_reports_coverage_and_keeps_current_direction(monkey
     assert values[1]["text"] == "Continue the approved implementation."
 
 
-@pytest.mark.parametrize("mode", ["valid", "malformed", "missing", "tools", "incomplete", "timeout", "start_error"])
-def test_codex_runner_is_ephemeral_has_no_cao_environment_and_validates_final_output(monkeypatch, mode):
+@pytest.mark.parametrize("mode", [
+    "valid", "malformed", "missing", "tools", "incomplete", "timeout", "start_error", "model_not_found",
+])
+@pytest.mark.parametrize("model", ["default", "configured-review-model"])
+def test_codex_runner_is_ephemeral_has_no_cao_environment_and_validates_final_output(monkeypatch, mode, model):
     import cao_control_plane.instruction_review as module
     captured = {}
     stopped = []
@@ -238,6 +242,9 @@ def test_codex_runner_is_ephemeral_has_no_cao_environment_and_validates_final_ou
         def __init__(self):
             self.stdout = asyncio.StreamReader()
             events = [] if mode == "incomplete" else [{"type": "turn.completed", "usage": {"input_tokens": 12}}]
+            if mode == "model_not_found":
+                events = [{"type": "turn.failed", "error": {"code": "model_not_found"}}]
+                self.returncode = 1
             if mode == "tools":
                 events.insert(0, {"type": "item.started", "item": {"type": "mcp_tool_call", "server": "unowned", "tool": "write"}})
             for event in events:
@@ -250,6 +257,7 @@ def test_codex_runner_is_ephemeral_has_no_cao_environment_and_validates_final_ou
             return self.returncode
 
     async def create(*argv, **kwargs):
+        assert "argv" not in captured, "a failed review must not retry with another model"
         captured.update(argv=list(argv), **kwargs)
         if mode == "start_error":
             raise FileNotFoundError("private executable path")
@@ -263,20 +271,25 @@ def test_codex_runner_is_ephemeral_has_no_cao_environment_and_validates_final_ou
     monkeypatch.setattr(module.asyncio, "create_subprocess_exec", create)
     monkeypatch.setattr("cao_control_plane.runtime._terminate_runtime_process", terminate)
     monkeypatch.setattr("cao_control_plane.runtime._default_codex_app_server_command", lambda: ["codex"])
-    settings = Settings(worker_inactivity_timeout_seconds=0.01)
+    profile = replace(Settings().managed_worker_profile("codex"), default_model=model)
+    settings = Settings(worker_inactivity_timeout_seconds=0.01, managed_worker_profiles=(profile,))
     if mode == "valid":
         result = _ORIGINAL_REVIEW(CodexInstructionReviewer(settings), {
             "purpose": {"text": "Maintain the assigned outcome."}, "candidate": {},
             "requester_context": "ARCHIVE_SHOULD_NOT_BE_READ " * 100_000,
             "history": [{"summary": "ARCHIVE_SHOULD_NOT_BE_READ"}],
         })
+        assert result.model == model
         assert result.decision.verdict == "pass" and result.usage["input_tokens"] == 12
     else:
         with pytest.raises((ValueError, ReviewUnavailable, TimeoutError)) as raised:
             _ORIGINAL_REVIEW(CodexInstructionReviewer(settings), {})
+        if mode == "model_not_found":
+            assert raised.value.code == "review_model_unavailable"
+            assert raised.value.model == model
         if mode in {"missing", "malformed"}:
             assert raised.value.code == ("review_output_missing" if mode == "missing" else "review_output_invalid")
-            assert raised.value.model == "gpt-5.6-terra"
+            assert raised.value.model == model
             assert raised.value.diagnostics == {
                 "exit_code": 0, "output_stage": "read" if mode == "missing" else "parse",
                 "output_cause": "missing" if mode == "missing" else "json",
@@ -285,6 +298,11 @@ def test_codex_runner_is_ephemeral_has_no_cao_environment_and_validates_final_ou
         assert len(stopped) == 1
     assert "CAO_PRIVATE_BEARER" not in captured["env"] and "CODEX_THREAD_ID" not in captured["env"]
     assert captured["start_new_session"] is True
+    if model == "default":
+        assert "--model" not in captured["argv"]
+    else:
+        assert captured["argv"].count("--model") == 1
+        assert captured["argv"][captured["argv"].index("--model") + 1] == model
     assert 'model_reasoning_effort="max"' in captured["argv"]
     for required in ("--ephemeral", "--ignore-user-config", "--ignore-rules", "--output-schema", "read-only"):
         assert required in captured["argv"]

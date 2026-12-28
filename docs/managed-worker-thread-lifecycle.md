@@ -987,8 +987,11 @@ Use `tools/evaluate_instruction_review.py` with fixed synthetic purpose/instruct
 cases to record verdicts, latency and token usage. These evaluations create no
 Worker and grant no external effect authority.
 
-The reviewer uses the configured Codex model and owner's selected effort in a
-fresh isolated session. It returns only a verdict and concise reason. New records
+The reviewer runs in a fresh isolated session with the owner's selected effort.
+When the Codex profile sets `default_model` to `default`, the reviewer omits
+`--model` so the Codex CLI selects the model. The review record keeps `default`.
+For an explicit model, the reviewer passes its name via `--model` and records
+that name. It returns only a verdict and concise reason. New records
 have scope `purpose_alignment` and one alignment assessment. Historical five-check
 reviews retain their original content and meaning; they are not reinterpreted as
 new business judgments. Model, elapsed time, safe diagnostics and usage remain
