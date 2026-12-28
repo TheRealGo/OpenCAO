@@ -91,7 +91,7 @@ def distribution_layout(source, kind):
             info + n for n in ("METADATA", "WHEEL", "RECORD", "entry_points.txt", "top_level.txt")
         }
         return expected, generated, set(expected)
-    expected = {n: source[n] for n in (*LICENSES, "pyproject.toml", "README.md")}
+    expected = {n: source[n] for n in (*LICENSES, "pyproject.toml", "README.md", "setup.py")}
     expected.update(modules)
     required = set(expected)
     expected.update({n: v for n, v in source.items() if Path(n).match("tests/test*.py")})
@@ -110,13 +110,27 @@ def distribution_layout(source, kind):
     return expected, generated, required
 
 
+class AnonymousMember(tarfile.TarInfo):
+    @classmethod
+    def frombuf(cls, buf, encoding, errors):
+        # Inspect each physical header before a PAX override can hide its owner.
+        member = super().frombuf(buf, encoding, errors)
+        if member.uid or member.gid or member.uname or member.gname:
+            raise DistributionError("sdist ownership metadata")
+        return member
+
+
 def verify(path, kind, source):
     expected, generated, required = distribution_layout(source, kind)
     files = {}
     if kind == "sdist":
-        with tarfile.open(path) as archive:
+        with tarfile.open(path, tarinfo=AnonymousMember) as archive:
             prefix = path.name.removesuffix(".tar.gz")
             for entry in archive:
+                # Allow only structural and timestamp PAX fields. This also rejects
+                # global, vendor-specific and empty ownership overrides.
+                if entry.pax_headers.keys() - {"path", "size", "mtime"}:
+                    raise DistributionError("sdist unexpected extended metadata")
                 if entry.isdir() and (
                     entry.name == prefix
                     or any(

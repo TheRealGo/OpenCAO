@@ -78,7 +78,7 @@ def test_archives(tmp_path, monkeypatch, capsys, kind, effect):
         for f in (pub.ROOT / "src/cao_control_plane").rglob("*")
         if f.is_file() and "__pycache__" not in f.parts and f.suffix != ".pyc"
     }
-    for name in ("README.md", "pyproject.toml", *dist.LICENSES):
+    for name in ("README.md", "pyproject.toml", "setup.py", *dist.LICENSES):
         source[name] = (0o100644, (pub.ROOT / name).read_bytes())
     monkeypatch.setattr(pub, "committed_source", lambda _: (source, []))
     marker = "Synthetic42"
@@ -181,3 +181,50 @@ def test_safe_diagnostics_for_private_path(tmp_path, monkeypatch, capsys):
 def test_dashboard_test_extension():
     assert pub.allowed_path("tests/dashboard_goal_finish.mjs")
     assert not pub.allowed_path("tests/dashboard_goal_finish.cjs")
+
+
+@pytest.mark.parametrize("directory", [False, True])
+@pytest.mark.parametrize(
+    "field, value, header",
+    [
+        ("uname", "synthetic", "raw"),
+        ("gname", "synthetic", "raw"),
+        ("uid", 17, "raw"),
+        ("gid", 23, "raw"),
+        ("uid", 17, "masked"),
+        ("uname", "synthetic", "masked"),
+        ("uname", "synthetic", "local"),
+        ("gname", "synthetic", "local"),
+        ("uid", "0", "local"),
+        ("gid", "0", "local"),
+        ("uid", "17", "global"),
+        ("gname", "synthetic", "global"),
+        ("SCHILY.acl.access", "synthetic", "local"),
+        ("mtime", "1.5", "clean"),
+    ],
+)
+def test_sdist_ownership(tmp_path, monkeypatch, directory, field, value, header):
+    path = tmp_path / "sample.tar.gz"
+    entry = tarfile.TarInfo("sample" if directory else "sample/item")
+    if directory:
+        entry.type = tarfile.DIRTYPE
+    if header in {"raw", "masked"}:
+        setattr(entry, field, value)
+    if header == "masked":
+        entry.pax_headers[field] = "0" if field == "uid" else ""
+    if header in {"local", "clean"}:
+        entry.pax_headers[field] = value
+    global_headers = {field: value} if header == "global" else {}
+    with tarfile.open(path, "w:gz", pax_headers=global_headers) as archive:
+        archive.addfile(entry)
+    monkeypatch.setattr(dist, "distribution_layout", lambda *_: ({"item": (0, b"")}, set(), set()))
+    monkeypatch.setattr(dist, "check", lambda *_: None)
+    if header == "clean":
+        dist.verify(path, "sdist", {})
+    else:
+        with pytest.raises(dist.DistributionError) as error:
+            dist.verify(path, "sdist", {})
+        assert str(error.value) in {
+            "sdist ownership metadata",
+            "sdist unexpected extended metadata",
+        }

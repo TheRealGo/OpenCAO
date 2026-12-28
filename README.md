@@ -525,6 +525,14 @@ python tools/check_publication.py --archive dist/source.zip
 python tests/check_distribution.py dist
 ```
 
+The standard build uses the setuptools command in `setup.py` to write the
+sdist with empty user and group names and zero numeric IDs on every file
+and directory. Keep this file in the source tree when rebuilding. The
+distribution check inspects the original tar headers before applying PAX
+overrides and permits only path, size and modification time in PAX metadata.
+If ownership checks fail, discard that build and rebuild from the reviewed
+sources. Do not publish the original archive or print its member details.
+
 The checks reject unexpected members, changed package sources, executable
 mode drift and suspected sensitive metadata. A path-id is the first 16 hex
 digits of SHA-256 of the UTF-8 relative path without the outer archive

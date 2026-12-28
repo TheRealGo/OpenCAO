@@ -23,6 +23,7 @@ ROOT_FILES = frozenset(
         "THIRD_PARTY_NOTICES.txt",
         "README.md",
         "pyproject.toml",
+        "setup.py",
         "config.example.toml",
         "uv.lock",
     }
