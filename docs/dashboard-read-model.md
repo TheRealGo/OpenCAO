@@ -68,7 +68,20 @@ finish requests. Both controls use the regular accent palette. The dialog groups
 produce, verify and use links by Worker `display_ref` across conditions.
 It lists the roles, unavailable and pending cards, and other non-met goals
 (including `verify_outcome`). Those shared Workers require explicit opt-in.
-Other eligible cards start checked. Empty selections and selections above
+Other eligible cards start checked. In this dialog, 「すべて選択」 explicitly
+includes shared Workers and selects every eligible card. 「選択解除」 clears
+the selection. 「兼務を除いて選択」 replaces the selection with eligible
+Workers who have no other non-met goal and no indication of remaining
+work. It also reselects qualifying Workers after a manual deselection.
+Only goal links establish shared membership. Current work, pending
+decisions, paused or scheduled follow-up and insufficient status data are
+separate reasons to omit a Worker from this preset. A reviewed completion
+with no pending boundary or recovery awaiting only close bookkeeping is
+not ongoing work. The close marker alone does not prove review.
+A change to the displayed exclusion reason invalidates confirmation.
+None of these buttons submits a request or selects pending or unavailable
+cards. Individual checkboxes remain editable, and the count
+and submit state reflect each change. Empty selections and selections above
 50 block submission without truncation. Cancel or Escape discards this
 selection independently of the ordinary batch and diagram.
 
@@ -84,15 +97,21 @@ change assignments or verdicts. The [request receiver](dashboard-operator-edge.m
 checks the cards atomically.
 
 For a met goal the server derives an opaque `finish_ref` from the public
-goal diagram and the other non-met goals shown for its members. The
+goal diagram, the other non-met goals shown for its members and the
+member status fields used by the selection preset. These include the
+dashboard category, purpose status and supervision, attention reason
+and current Work status, review, decision, boundary and recovery fields.
+Report text, timestamps, ordering and nonmembers are excluded. The
 dialog sends this value as `goal_finish_ref` alongside the selected cards.
 Without a valid reference the goal button is unavailable. The reference
 is a freshness check only. Existing owner and card checks still apply.
 
 Before recording any notices, the receiver rebuilds this reference from
-the live bindings in the same SQLite write transaction and verifies every
+the live bindings and current operator statuses in the same SQLite write
+transaction and verifies every
 selected Worker belongs to the matched goal. Loss of achievement, removal
-of a member or a new overlap rejects the whole request (409), even before
+of a member, a new overlap or a change in a member’s selection status
+rejects the whole request (409) even with unchanged card references, before
 the browser sees the change. The dashboard refreshes and asks for a new
 confirmation without replay. Unrelated goal updates do not invalidate
 the reference. Individual and ordinary batch requests omit the field

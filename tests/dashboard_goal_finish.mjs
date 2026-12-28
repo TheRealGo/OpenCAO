@@ -1,12 +1,13 @@
-// Optional offline layout check. Run from the repository root with Node and Playwright.
+// Offline layout check, also used by dashboard_browser.mjs.
 import assert from "node:assert/strict";
 import fs from "node:fs";
-const { chromium } = await import(process.env.PW || "playwright");
+import { createRequire } from "node:module";
+import { pathToFileURL } from "node:url";
 const read = ext => fs.readFileSync("src/cao_control_plane/static/dashboard." + ext, "utf8");
 const workers = Array.from({length: 51}, (_, i) => ({
   display_ref: String(i).padStart(64, "0"), card_ref: "card-" + i,
   worker_label: ["実施担当", "検証担当", "利用担当", "依頼中担当", "参照担当"][i] || "担当" + i,
-  current_work_items: [],
+  current_work_items: [], purpose_supervision_state:"none",
 }));
 const link = (i, role = "produce") => ({worker: workers[i].display_ref, role});
 const condition = links => ({title:"条件", status:"met", inputs:[], rule:"observe", links});
@@ -24,6 +25,7 @@ const snapshot = {can_request:true, operator:{
 
 async function run(browser, width) {
   const page = await browser.newPage({viewport:{width,height:680}, offline:true});
+  page.setDefaultTimeout(5000);
   const errors = [];
   page.on("pageerror", e => errors.push(e.message));
   await page.route("**/*", route => route.abort());
@@ -45,6 +47,9 @@ async function run(browser, width) {
   const button = page.locator(".goal-finish").first();
   const dialog = page.locator("#request-dialog");
   const checks = page.locator("#goal-candidates input");
+  const all = page.getByRole("button", {name:"すべて選択", exact:true});
+  const filter = page.getByRole("button", {name:"兼務を除いて選択", exact:true});
+  const clear = page.getByRole("button", {name:"選択解除", exact:true});
   const send = page.locator("#request-send");
   const press = key => page.keyboard.press(key);
   const posts = () => page.evaluate(() => posts);
@@ -109,11 +114,39 @@ async function run(browser, width) {
   assert.match(labels[1], /ゴールB（未達）/);
   assert.match(labels[2], /ゴールC（未確認）.*ゴールD（利用結果の確認待ち）/s);
   assert.match(await page.locator("#request-help").innerText(), /未完了/);
-  const sizes = await page.locator(".goal-finish, #request-dialog, #goal-candidates").evaluateAll(
+  const sizes = await page.locator(".goal-finish, #request-dialog, #goal-selection, #goal-selection button, #goal-candidates").evaluateAll(
     nodes => nodes.map(n => [n.clientWidth,n.scrollWidth,n.getBoundingClientRect().right]));
   assert.ok(sizes.every(([w,scroll,right]) => w && scroll <= w && right <= width));
   console.log(width, sizes, labels, await page.locator("#goal-count").innerText());
   assert.ok(await checks.first().evaluate(n => n === document.activeElement));
+  await press("Shift+Tab");
+  assert.ok(await clear.evaluate(n => n === document.activeElement));
+  await press("Space");
+  assert.ok(await send.isDisabled());
+  assert.match(await page.locator("#goal-count").innerText(), /選択 0件/);
+  assert.deepEqual(await checks.evaluateAll(ns => ns.map(n => n.checked)), [false,false,false,false,false]);
+  await press("Shift+Tab");
+  assert.ok(await filter.evaluate(n => n === document.activeElement));
+  await press("Shift+Tab");
+  assert.ok(await all.evaluate(n => n === document.activeElement));
+  await press("Enter");
+  assert.deepEqual(await checks.evaluateAll(ns => ns.map(n => [n.checked,n.disabled])),
+    [[true,false],[true,false],[true,false],[false,true],[false,true]]);
+  assert.match(await page.locator("#goal-count").innerText(), /選択 3件/);
+  assert.ok(await send.isEnabled());
+  assert.deepEqual(await posts(), []);
+  await press("Tab");
+  await press("Space");
+  assert.deepEqual(await checks.evaluateAll(ns => ns.map(n => n.checked)), [true,false,false,false,false]);
+  assert.match(await page.locator("#goal-count").innerText(), /選択 1件/);
+  assert.deepEqual(await posts(), []);
+  console.log(width, "Clear 0, all 3, exclude shared 1 via keyboard, POST 0");
+  await press("Tab");
+  await press("Space");
+  await press("Tab");
+  assert.ok(await checks.first().evaluate(n => n === document.activeElement));
+  await press("Space");
+  assert.ok(await checks.first().isChecked());
   await press("Space");
   assert.equal(await checks.first().isChecked(), false);
   assert.ok(await send.isDisabled());
@@ -151,7 +184,10 @@ async function run(browser, width) {
     const invalidatesCard = !changed.can_request || changed.operator.ready[0].card_ref !== workers[0].card_ref;
     if (invalidatesCard) await normal.check();
     await open();
+    await all.click();
+    await filter.click();
     await draw(changed);
+    assert.ok(await all.isDisabled() && await clear.isDisabled() && await filter.isDisabled());
     assert.ok(await send.isDisabled());
     await page.evaluate(() => document.querySelector("form").requestSubmit());
     await closeAndCheck();
@@ -169,6 +205,10 @@ async function run(browser, width) {
     assert.ok(await send.isDisabled());
     console.log(width, await page.locator("#goal-count").innerText());
     if (n) {
+      await clear.click();
+      await all.click();
+      assert.match(await page.locator("#goal-count").innerText(), /選択 51件/);
+      assert.ok(await send.isDisabled());
       await checks.first().uncheck();
       assert.ok(await send.isEnabled());
     }
@@ -179,11 +219,11 @@ async function run(browser, width) {
   await draw();
   await normal.check();
   await open();
-  await press("Space");
-  await press("Tab");
-  await press("Space");
-  await press("Tab");
-  await press("Space");
+  await clear.click();
+  await all.click();
+  await checks.first().uncheck();
+  assert.match(await page.locator("#goal-count").innerText(), /選択 2件/);
+  assert.deepEqual(await posts(), []);
   await send.focus();
   await closeAndCheck(() => press("Enter"));
   await page.evaluate(() => document.querySelector("form").requestSubmit());
@@ -199,7 +239,11 @@ async function run(browser, width) {
   await page.close();
 }
 
-(async () => {
+export default run;
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) (async () => {
+  const { chromium } = process.env.PW
+    ? await import(process.env.PW)
+    : createRequire(import.meta.url)("playwright");
   const browser = await chromium.launch({executablePath:process.env.CHROME,
     args:["--disable-background-networking","--host-resolver-rules=MAP * ~NOTFOUND"]});
   try {

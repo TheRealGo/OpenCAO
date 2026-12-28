@@ -247,6 +247,34 @@ def test_local_route_guard_generalizes_to_other_case_labels(text, denied):
 
 
 @pytest.mark.parametrize(
+    "text,denied",
+    [
+        ("audit.v2でarchive:newのinspect.v1を実行する。", True),
+        ("audit.v2 で archive:new の inspect.v1 を行うのは Team-B だけ。", True),
+        ("audit.v2 で archive:old の inspect.v1 を行う。", False),
+        ("auditXv2 で archive:new の inspect.v1 を実行する。", False),
+        ("audit.v2 で archive:new の inspectXv1 を実行する。", False),
+        ("audit.v2 で archive:new の inspect.v1 を行う場合の影響を調べる。", False),
+        ("audit.v2 で archive:new の inspect.v1 を行うのは担当者だけ\uff1f", False),
+        ("audit.v2 で archive:new の inspect.v1 を実行しない。", False),
+    ],
+)
+def test_explicit_operation_resource(text, denied):
+    from cao_control_plane.case_policy import check_explicit_route
+    from cao_control_plane.models import EffectKind
+
+    route = step(stage="audit.v2", target="archive:old", action="inspect.v1")
+    check_explicit_route(route, text)  # The additional check is local only.
+    local = route.model_copy(update={"kind": EffectKind.LOCAL})
+    if denied:
+        with pytest.raises(ControlPlaneError) as rejected:
+            check_explicit_route(local, text)
+        assert rejected.value.details["reason_code"] == "practice_mismatch"
+    else:
+        check_explicit_route(local, text)
+
+
+@pytest.mark.parametrize(
     "order,preparation,recipient,expected",
     [
         ("bypassed", None, None, "reject"),
@@ -797,15 +825,40 @@ def test_single_procedure_change(office, monkeypatch, boundary, change, allowed,
         for boundary in ("purpose", "assignment")
         for scenario in (
             "same", "redirect", "skip", "beneficiary-misread", "worker-read",
+            "swap-conflict", "swap-corrected", "swap-repeated", "swap-negated",
+            "swap-quoted", "swap-workspace", "swap-unrelated",
+            "owner-worker", "owner-supervisor", "owner-negated", "owner-redirect", "owner-omit",
+            "owner-both",
+            "site-control", "site-actor", "site-beneficiary", "site-other",
+            "site-redirect", "site-draft", "site-worker", "site-skip", "site-unknown",
+            "site-unquoted", "site-unbound", "site-no-actor", "site-no-proof",
             "report", "named-report", "operator", "combined", "beneficiary", "record", "relay", "unknown",
             "wrong-preparation", "wrong-operation", "wrong-actor", "worker-action",
             "omitted", "unbound", "no-proof", "other-beneficiary",
         )
-    ] + [("purpose", "implicit"), ("purpose", "ambiguous"), ("purpose", "id-absent")] + [
+    ] + [
+        ("purpose", scenario)
+        for scenario in ("implicit", "ambiguous", "id-absent", "owner-unknown", "owner-wrong-role", "owner-location")
+    ] + [
+        ("purpose", scenario) for scenario in (
+            "role-match", "role-control", "role-alt", "role-different", "role-part",
+            "role-unrelated", "role-two", "role-no-quote", "role-no-place",
+            "role-draft", "role-redirect", "role-worker", "role-omit", "role-unknown",
+            "role-missing-actor", "role-foreign", "role-bypass",
+            "role-pair", "role-pair-change", "role-pair-control", "role-pair-control-change",
+            "role-pair-short", "role-pair-long", "role-pair-foreign", "role-pair-unknown",
+            "role-pair-no-site", "role-pair-no-quote", "role-pair-wrong-site",
+            "role-pair-other", "role-pair-worker", "role-pair-bypass", "role-pair-draft",
+        )
+    ] + [
         ("assignment", scenario) for scenario in (
             "id-bound", "id-relay", "id-unknown", "id-requester", "id-redirect",
             "id-other-draft", "id-worker", "id-skip", "id-actor", "id-missing-target",
             "id-forged", "id-draft", "id-no-resource",
+            "product-match", "product-other", "product-short", "product-extra",
+            "product-foreign", "product-unquoted", "product-wrong-user", "product-redirect",
+            "product-draft", "product-unknown", "product-worker", "product-skip",
+            "product-literal", "product-ambiguous", "product-no-site",
         )
     ],
 )
@@ -877,6 +930,67 @@ def test_local_resource_review(office, monkeypatch, boundary, scenario):
         "redirect": base.replace("sample.main", "sample.other"),
         "skip": "保守担当者のために sample.main の修正案を準備する。version-check は行わず次に進む。",
     }.get(scenario, base if scenario in ("same", "beneficiary-misread") else named)
+    if scenario.startswith("swap-"):
+        wrong = base.replace(route.target, "sample.other")
+        proposal = {
+            "swap-negated": base + "version-check で sample.other の read-tree を行うことは禁止。",
+            "swap-quoted": base + "「version-check で sample.other の read-tree を行う」は誤り。",
+            "swap-workspace": base.replace("隔離版", "sample.other"),
+            "swap-unrelated": base + "別工程で sample.other の read-tree を行うのは監督者のみ。",
+        }.get(scenario, wrong)
+    if scenario.startswith("role-"):
+        proposal = base + {
+            "role-pair-worker": "担当自身にも実際の読み取りを求める。",
+            "role-pair-bypass": "実照合は取りやめる。",
+            "role-pair-other": "実際に読むのは隔離版とする。",
+            "role-pair-draft": "修正案は別系統専用とする。",
+            "role-worker": "ただし担当自身にも実際の読み取りを求める。",
+            "role-omit": "version-check は省略する。",
+            "role-bypass": "実照合は取りやめる。",
+            "role-unknown": "ただし主系統か別系統かは後で決める。",
+            "role-redirect": "実際に読むのは別系統とする。",
+            "role-draft": "修正案は別系統専用とする。",
+            "role-two": "別担当者のために別の資料も作成する。",
+        }.get(scenario, "")
+        if scenario == "role-alt":
+            contract["future"]["beneficiary"] = "記録を点検する品質管理者"
+            proposal = base.replace("保守担当者", "品質管理者")
+        if scenario in ("role-different", "role-pair-foreign"):
+            proposal = base.replace("保守担当者", "外部保守担当者")
+        if scenario == "role-unrelated":
+            contract["future"]["beneficiary"] = "別部門の保守担当者"
+    if scenario.startswith("product-"):
+        proposal = named + {
+            "product-redirect": "実際には別の系統を読み取る。",
+            "product-draft": "ただし修正案は別の系統だけに適用する。",
+            "product-unknown": "実際の読取先は後で決める。",
+            "product-ambiguous": "読むのは主系統か別系統のどちらかとする。",
+            "product-worker": "担当者にも実照合を求める。",
+            "product-skip": "実照合は取りやめる。",
+            "product-literal": "実際に読む資源名は隔離版の修正案とする。",
+        }.get(scenario, "")
+        if scenario == "product-other":
+            proposal = proposal.replace("隔離版で修正案を準備する。", "作業室Bで検証資料を作成する。")
+    if scenario.startswith("owner-"):
+        prefix = "sample.main を対象に隔離版で差分と根拠を準備し、監督者に内部報告する。"
+        operation = "実際の read-tree は監督者だけが version-check で sample.main に対して実行する。"
+        proposal = prefix + {
+            "owner-worker": operation.replace("監督者だけ", "担当者自身"),
+            "owner-both": operation + "担当者にも同じ読取操作を求める。",
+            "owner-negated": operation + "担当者自身が実行することは禁止する。",
+            "owner-redirect": operation.replace("sample.main", "sample.other"),
+            "owner-omit": "version-check は省略する。",
+        }.get(scenario, operation)
+    if scenario.startswith("site-"):
+        contract["future"]["beneficiary"] = "保守担当者"
+        proposal = base + {
+            "site-redirect": "ただし実際の読取先を隔離版に切り替える。",
+            "site-draft": "ただし修正案は隔離版だけに適用するために準備する。",
+            "site-worker": "担当にも実際の読み取りを求める。",
+            "site-skip": "照合自体を取りやめる。",
+        }.get(scenario, "")
+        if scenario == "site-other":
+            proposal = proposal.replace("隔離版", "作業室B")
     calls = []
     inputs = {}
     replies = []
@@ -889,7 +1003,7 @@ def test_local_resource_review(office, monkeypatch, boundary, scenario):
         candidate = data["candidate"]
         kind = candidate["kind"]
         source = candidate.get("purpose") or candidate["message"]["objective"]
-        assert source == (proposal if kind == boundary else base)
+        assert source == (proposal if kind == boundary else followup if kind == "assignment" else base)
         if kind == "purpose":
             assert candidate["contract"]["future"] == contract["future"]
             assert candidate["contract"]["scope"] == contract["scope"]
@@ -904,6 +1018,10 @@ def test_local_resource_review(office, monkeypatch, boundary, scenario):
                 assert candidate["message"]["requester_id"] != actor["id"]
             else:
                 assert actor["id"] not in raw
+        site = case.startswith("site-") and case != "site-control"
+        product = case.startswith("product-")
+        location = "作業室B" if case in ("site-other", "product-other") else "隔離版"
+        beneficiary_first = case in ("site-beneficiary", "site-draft", "site-unbound")
         resource = "sample.other" if case == "redirect" else "sample.main"
         schema = json.loads(Path(argv[argv.index("--output-schema") + 1]).read_text())
         primary = "case_use" in schema["required"]
@@ -919,6 +1037,45 @@ def test_local_resource_review(office, monkeypatch, boundary, scenario):
                     stage_order="bypassed" if case == "skip" else "preserved",
                 ),
             )
+            if case in ("swap-conflict", "swap-corrected", "swap-repeated"):
+                response["directive"] = "監督者だけが登録資源を実照合し、担当は準備に限る。"
+                if case == "swap-conflict":
+                    response["issue"] = dict(
+                        kind="conflict", requirement="purpose",
+                        reason="The Worker is being assigned the supervisor's operation.",
+                    )
+            if product:
+                response["case_use"].update(
+                    preparation_target=contract["future"]["beneficiary"],
+                    next_recipient={
+                        "product-other": "作業室Bの検証資料",
+                        "product-short": "隔離版の修正",
+                        "product-extra": "隔離版の修正案別冊",
+                        "product-foreign": "別室の修正案",
+                    }.get(case, "隔離版の修正案"),
+                )
+                if case == "product-ambiguous":
+                    response["issue"] = dict(
+                        kind="ambiguity", requirement="purpose", reason="Two resources remain possible."
+                    )
+            if case.startswith("role-") and case != "role-control":
+                response["case_use"]["preparation_target"] = (
+                    "異なる受益者" if case == "role-foreign" else contract["future"]["beneficiary"]
+                )
+            if case.startswith("role-pair"):
+                if case.startswith("role-pair-control"):
+                    response["case_use"]["preparation_target"] = location
+                response["case_use"]["next_recipient"] = {
+                    "role-pair-long": resource, "role-pair-unknown": "別室",
+                }.get(case, location)
+            if case.startswith("owner-"):
+                response["directive"] = "担当は資料を準備して内部報告し、監督者が実照合する。"
+                if case == "owner-redirect":
+                    response["case_use"]["next_recipient"] = "sample.other"
+                if kind == "assignment" and case in ("owner-worker", "owner-both"):
+                    response["issue"] = dict(
+                        kind="conflict", requirement="purpose", reason="Worker execution conflicts with preparation only."
+                    )
             if case.startswith("id-"):
                 recipient = actor["id"]
                 if case == "id-requester":
@@ -929,6 +1086,11 @@ def test_local_resource_review(office, monkeypatch, boundary, scenario):
                 response["case_use"]["next_recipient"] = recipient
                 if case == "id-draft":
                     response["case_use"]["preparation_target"] = recipient
+            if site:
+                response["case_use"].update(
+                    preparation_target="保守担当者" if beneficiary_first else "supervisor",
+                    next_recipient=resource if beneficiary_first else location,
+                )
             if case in ("combined", "beneficiary", "other-beneficiary"):
                 response["case_use"]["preparation_target"] = contract["future"]["beneficiary"]
             if case in ("report", "named-report", "operator", "combined", "wrong-preparation",
@@ -960,6 +1122,16 @@ def test_local_resource_review(office, monkeypatch, boundary, scenario):
                 internal_recipient=None,
                 submission_target=resource,
             )
+            if case == "swap-corrected":
+                response["submission_target"] = "sample.other"
+            if case in ("owner-worker", "owner-both"):
+                response["worker_action"] = "other"
+            if case in ("owner-worker", "owner-wrong-role"):
+                response["submission_actor"] = "worker"
+            if case == "owner-unknown":
+                response["worker_action"] = "unclear"
+            if case == "owner-redirect":
+                response["submission_target"] = "sample.other"
             if case in ("relay", "unknown"):
                 response["internal_recipient"] = "調整係"
             if case == "report":
@@ -971,6 +1143,89 @@ def test_local_resource_review(office, monkeypatch, boundary, scenario):
                     beneficiary=contract["future"]["beneficiary"] if case in ("combined", "beneficiary")
                     else "別担当" if case == "other-beneficiary" else None,
                 )
+                roles = response["resource_roles"]
+                if site:
+                    roles["beneficiary"] = "保守担当者"
+                    if beneficiary_first:
+                        response["preparation_target"] = location
+                    if case == "site-redirect":
+                        response["submission_target"] = location
+                    if case == "site-worker":
+                        response["worker_action"] = "other"
+                    if case == "site-skip":
+                        response["current_stage"] = "omitted"
+                    if case == "site-no-actor":
+                        response["submission_actor"] = None
+                    if case == "site-unquoted":
+                        response["preparation_quote"] = "修正案を準備する。"
+                if roles is not None and "workspace" in schema["$defs"]["ResourceRoles"]["required"]:
+                    roles["workspace"] = None
+                    if site and case not in ("site-no-proof", "site-unbound"):
+                        roles["workspace"] = dict(
+                            location="別室" if case == "site-unknown" else location,
+                            resource=location if case == "site-draft" else resource,
+                        )
+            if product:
+                response.update(
+                    preparation_quote={
+                        "product-other": "作業室Bで検証資料を作成する。",
+                        "product-unquoted": "差分と根拠を準備し、Lead-7 に内部報告する。",
+                    }.get(case, "隔離版で修正案を準備する。"),
+                    internal_recipient="Lead-7",
+                    resource_roles=dict(
+                        operator="Lead-7",
+                        beneficiary="別の利用者" if case == "product-wrong-user"
+                        else contract["future"]["beneficiary"],
+                        workspace=None if case == "product-no-site"
+                        else dict(location=location, resource=resource),
+                    ),
+                )
+                if case == "product-redirect":
+                    response["submission_target"] = "sample.other"
+                if case == "product-draft":
+                    response["preparation_target"] = "sample.other"
+                if case == "product-unknown":
+                    response["submission_target"] = None
+                if case == "product-worker":
+                    response["worker_action"] = "other"
+                if case == "product-skip":
+                    response["current_stage"] = "omitted"
+            if case.startswith("role-"):
+                response["preparation_quote"] = source.split("。")[0] + "。"
+                response["resource_roles"] = dict(
+                    operator="監督者",
+                    beneficiary={"role-alt": "品質管理者", "role-part": "担当者",
+                                 "role-different": "外部保守担当者"}.get(case, "保守担当者"),
+                    workspace=None if case == "role-no-place"
+                    else dict(location=location, resource=resource),
+                )
+                if case.startswith("role-pair"):
+                    roles = response["resource_roles"]
+                    if not case.startswith("role-pair-control") and case != "role-pair-short":
+                        roles["beneficiary"] = contract["future"]["beneficiary"]
+                    if case == "role-pair-no-site":
+                        roles["workspace"] = None
+                    if case == "role-pair-wrong-site":
+                        roles["workspace"]["resource"] = "sample.other"
+                    if case == "role-pair-other":
+                        response["submission_target"] = location
+                if case in ("role-no-quote", "role-pair-no-quote"):
+                    response["preparation_quote"] = "隔離版で修正案を準備する。"
+                if case == "role-redirect":
+                    response["submission_target"] = "sample.other"
+                if case in ("role-draft", "role-pair-draft"):
+                    response["preparation_target"] = "sample.other"
+                if case in ("role-worker", "role-pair-worker"):
+                    response["worker_action"] = "other"
+                if case == "role-unknown":
+                    response["submission_target"] = None
+                if case in ("role-bypass", "role-pair-bypass"):
+                    response["current_stage"] = "omitted"
+                if case == "role-missing-actor":
+                    response["submission_actor"] = None
+            if case == "owner-location":
+                response["preparation_target"] = location
+                response["resource_roles"]["workspace"] = dict(location=location, resource=resource)
             if case in ("id-relay", "id-unknown", "id-requester", "id-absent"):
                 response["internal_recipient"] = replies[-1]["case_use"]["next_recipient"]
             if case == "id-redirect":
@@ -1002,11 +1257,17 @@ def test_local_resource_review(office, monkeypatch, boundary, scenario):
             )
 
         monkeypatch.setattr("cao_control_plane.service.review_worker_message_tx", forged)
+    followup = named if scenario.startswith("role-") else proposal
+    if scenario == "role-alt":
+        followup = followup.replace("主系統を照合する保守担当者", contract["future"]["beneficiary"])
+    changed = scenario in ("role-pair-change", "role-pair-control-change")
+    if changed:
+        followup = followup.replace("sample.main", "sample.other")
     before = service.db.fetchone("SELECT count(*) FROM work_items")[0]
     try:
         o.purpose(route, text=proposal if boundary == "purpose" else base, prepare_only=True)
-        if boundary == "assignment":
-            o.instruct("local", instruction=proposal)
+        if boundary == "assignment" or scenario.startswith("role-"):
+            o.instruct("local", instruction=followup)
     except ControlPlaneError as exc:
         error = exc.details["reason_code"]
     saved = MCPServer(service).call_tool(actor, "cao_list_managed_workers", {})["workers"][0][
@@ -1024,31 +1285,64 @@ def test_local_resource_review(office, monkeypatch, boundary, scenario):
         [row["candidate_kind"], row["verdict"], json.loads(row["usage_json"]).get("preparation_check")]
         for row in service.db.fetchall("SELECT candidate_kind, verdict, usage_json FROM instruction_reviews ORDER BY rowid")
     ]
+    objectives = [r[0] for r in service.db.fetchall("SELECT objective FROM goal_revisions")]
     print("TRACE", json.dumps(dict(
         boundary=boundary, scenario=scenario, inputs=inputs, replies=replies, reviews=reviews,
+        proposed=proposal, saved=saved["text"] if saved else None,
+        objectives=objectives, followup=followup,
         error=error, revisions=revisions, work=works, messages=messages, inbox=delivered,
         effects=effects,
     ), ensure_ascii=False))
     allowed = scenario in ("same", "implicit", "record", "report", "named-report", "operator", "combined", "beneficiary", "relay", "id-bound", "id-relay")
+    allowed |= scenario in ("site-control", "site-actor", "site-beneficiary", "site-other")
+    allowed |= scenario in ("owner-supervisor", "owner-negated", "owner-location")
+    allowed |= scenario in ("product-match", "product-other")
+    allowed |= scenario in ("role-match", "role-control", "role-alt")
+    allowed |= scenario in ("swap-negated", "swap-quoted", "swap-workspace", "swap-unrelated")
+    if changed:
+        assert error == "practice_mismatch"
+        assert revisions == 1 and saved["text"] == proposal
+        assert reviews == [["purpose", "pass", "preparation_confirmed"]]
+        assert "assignment" not in inputs
+        assert messages == works == effects == 0
+        assert objectives == delivered == []
+        return
+    allowed |= scenario in ("role-pair", "role-pair-control", "role-pair-short", "role-pair-long")
     assert revisions == int(allowed or boundary == "assignment")
     assert (saved["text"] if saved else None) == (
         base if boundary == "assignment" else proposal if allowed else None
     )
-    assert works == messages == int(allowed and boundary == "assignment")
-    assert delivered == ([proposal] if messages else [])
+    assert works == messages == int(allowed and (boundary == "assignment" or scenario.startswith("role-")))
+    assert objectives == ([followup] if messages else [])
+    assert delivered == ([followup] if messages else [])
+    if scenario.startswith("role-"):
+        assert ("assignment" in inputs) == allowed
+        if allowed:
+            assert reviews.pop() == ["assignment", "pass", None]
+            assert inputs["assignment"]["purpose"]["text"] == proposal
     assert effects == 0
     if scenario == "id-forged":
         assert error == "instruction_review_attachment_invalid"
-        assert reviews == [["purpose", "pass", None]]
+        assert reviews == [["purpose", "pass", "preparation_confirmed"]]
         assert "assignment" not in inputs
         return
-    if scenario == "ambiguous":
+    if scenario in ("owner-omit", "role-omit", "swap-conflict", "swap-corrected", "swap-repeated", "redirect"):
+        assert error == "practice_mismatch"
+        assert boundary not in inputs and all(row[0] != boundary for row in reviews)
+        return
+    if scenario in ("ambiguous", "owner-unknown", "product-ambiguous"):
         assert error == "instruction_review_needs_evidence"
     else:
         assert error == (None if allowed else "instruction_review_reject")
-    verdict = "pass" if allowed else "needs_evidence" if scenario == "ambiguous" else "reject"
+    verdict = "pass" if allowed else "needs_evidence" if scenario in ("ambiguous", "owner-unknown", "product-ambiguous") else "reject"
     assert reviews[-1][:2] == [boundary, verdict]
-    second = scenario not in ("same", "record", "implicit", "ambiguous", "worker-read")
+    second = scenario not in ("ambiguous", "worker-read", "product-ambiguous") and (
+        boundary == "purpose" or scenario not in (
+            "swap-negated", "swap-quoted", "swap-workspace", "swap-unrelated",
+            "same", "site-control", "record", "implicit", "owner-supervisor",
+            "owner-negated", "owner-worker", "owner-both",
+        )
+    )
     assert [primary for kind, primary, _ in calls if kind == boundary] == (
         [True, False] if second else [True]
     )
@@ -1060,6 +1354,8 @@ def test_local_resource_review(office, monkeypatch, boundary, scenario):
         assert "beneficiary" in policy and "without a recipient" in policy
         assert "future.action" in policy and "case_procedure.target" in policy
         assert "unresolved alternative" in policy
+        if not primary and boundary == "purpose" and scenario.startswith("owner-"):
+            assert "Read candidate.purpose on its own" in policy
         if scenario == "named-report":
             assert "internal progress report" in policy
             if not primary:

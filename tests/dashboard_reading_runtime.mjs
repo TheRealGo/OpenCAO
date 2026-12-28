@@ -508,10 +508,10 @@ if (process.argv[3] === "--projects") {
 }
 
 if (process.argv[3] === "--goal-finish") {
-  const {refs, live, stale} = JSON.parse(fs.readFileSync(0, "utf8"));
+  const {refs, live, stale, preset} = JSON.parse(fs.readFileSync(0, "utf8"));
   const workers = Array.from({length:51}, (_, i) => ({
     worker_label:"担当" + i, display_ref:String(i).padStart(64,"0"),
-    card_ref:refs[i] || "card" + i, current_work_items:[],
+    card_ref:refs[i] || "card" + i, current_work_items:[], purpose_supervision_state:"none",
   }));
   const link = (i, role = "produce") => ({worker:workers[i].display_ref, role});
   const condition = links => ({title:"条件", status:"met", inputs:[], rule:"observe", links});
@@ -577,7 +577,16 @@ if (process.argv[3] === "--goal-finish") {
   delete missingGuard.operator.shared_goals[0].finish_ref;
   api.renderSnapshot(missingGuard);
   assert.ok(!find(node("goal-list").children[0], el => el.className === "goal-finish"));
+  const all = node("goal-select-all");
+  const clear = node("goal-clear");
+  const html = fs.readFileSync(process.argv[2].replace(/js$/, "html"), "utf8");
+  assert.match(html, /<button type="button" id="goal-select-all"[^>]*>すべて選択<\/button>/);
+  assert.match(html, /<button type="button" id="goal-clear"[^>]*>選択解除<\/button>/);
+  assert.match(css, /#goal-selection \{[^}]*flex-wrap: wrap/);
+  const filter = node("goal-exclude-shared");
+  assert.match(html, /<button type="button" id="goal-exclude-shared"[^>]*>兼務を除いて選択<\/button>/);
   const checks = open();
+  assert.equal(node("goal-selection").hidden, false);
   assert.ok(checks.every(check => check.type === "checkbox"));
   assert.equal(node("request-choice").value, "finish");
   assert.equal(node("request-send").disabled, false);
@@ -594,13 +603,107 @@ if (process.argv[3] === "--goal-finish") {
     [true,false,false,false,true]);
   assert.match(text(node("goal-candidates")), /担当0.*条件1 実施.*条件2 検証.*担当1.*条件1 検証.*目標B（未達）.*担当2.*条件1 利用.*目標C（未確認）.*利用結果の確認待ち.*依頼中.*依頼不可/s);
   console.log("Roles, multi-condition dedup, overlap and disabled rows:", text(node("goal-candidates")).trim());
+  function verifySelection(expected) {
+    assert.deepEqual(checks.map(c => c.checked), expected);
+    assert.deepEqual(checks.map(c => c.disabled), [false,false,false,true,true]);
+    const size = expected.filter(Boolean).length;
+    assert.ok(node("goal-count").textContent.includes("選択 " + size + "件"));
+    assert.equal(send.disabled, !size);
+    assert.equal(requests.length, start);
+    console.log("Selection", expected, "submit disabled", send.disabled, "POST 0");
+  }
+  verifySelection([true,false,false,false,false]);
+  all.onclick();
+  verifySelection([true,true,true,false,false]);
+  filter.onclick();
+  verifySelection([true,false,false,false,false]);
+  all.onclick();
+  checks[1].checked = false;
+  checks[1].onchange();
+  verifySelection([true,false,true,false,false]);
+  clear.onclick();
+  verifySelection([false,false,false,false,false]);
+  checks[0].checked = true;
+  checks[0].onchange();
+  verifySelection([true,false,false,false,false]);
   checks[0].checked = false;
   checks[0].onchange();
   assert.ok(send.disabled);
   await submit();
   cancel();
   await submit();
+  const settled = {state:"completed",attempt_state:"completed",latest_cao_review_decision:"ok",
+    closure_state:"awaiting-explicit-close",pending_supervisor_boundary:false,recovery_action:null};
+  const cases = [
+    {current_work_items:[{state:"active"}]},
+    {current_work_items:[{state:"waiting_supervisor"}]},
+    {current_work_items:[{state:"waiting_user",attempt_state:"input_required"}]},
+    {current_work_items:undefined},
+    {current_work_items:[{}]},
+    {purpose_supervision_state:"pending"},
+    {purpose_supervision_state:"waiting"},
+    {purpose_supervision_state:"user_needed"},
+    {purpose_supervision_state:null},
+    {purpose_supervision_state:"paused"},
+    {purpose_supervision_state:"assigned"},
+    {purpose_supervision_state:"invalid"},
+    {current_work_items:[{...settled,recovery_action:"system_reconciliation"}]},
+    {current_work_items:[{...settled,pending_supervisor_boundary:true}]},
+    {current_work_items:[{...settled,latest_cao_review_decision:"pending"}]},
+    {current_work_items:[settled,{state:"active"}]},
+    {attention_reason:"cao-action-required"},
+  ];
+  const mixed = structuredClone(snapshot);
+  const extra = cases.map((fields,i)=>({...workers[i+5],...fields}));
+  mixed.operator.ready.push(...extra);
+  const finalIndex = cases.length + 5;
+  mixed.operator.stopped_or_failed = [{...workers[finalIndex],
+    attention_reason:"awaiting-explicit-close",current_work_items:[settled]}];
+  mixed.operator.shared_goals[0].nodes.push(condition([...extra, settled].map((_,i)=>link(i+5))));
+  const rows = open(mixed);
+  const selectedRows = () => rows.flatMap((c,i)=>c.checked?[i]:[]);
+  assert.equal(selectedRows().length,cases.length+2);
+  const labels = node("goal-candidates").children.map(text);
+  assert.match(labels[5], /作業中や判断待ち/);
+  assert.match(labels[8], /情報不足/);
+  assert.ok(labels.slice(5).every(label => !label.includes("兼務")));
+  assert.ok(!labels.at(-1).includes("対象外"));
+  for (const action of [clear,all,filter]) {
+    action.onclick();
+    filter.onclick();
+    assert.deepEqual(selectedRows(),[0,finalIndex]);
+    assert.match(node("goal-count").textContent,/選択 2件/);
+    assert.ok(!send.disabled && requests.length === start);
+  }
+  console.log("Preset after clear/all/repeat: only idle and reviewed close-only", selectedRows(),
+    "omitted work or unknown",cases.length,"POST 0");
+  rows[0].checked = false;
+  rows[0].onchange();
+  assert.deepEqual(selectedRows(),[finalIndex]);
+  cancel();
+  for (const category of ["working","user_confirmation","cao_processing","stopped_or_failed","inactive_workers"]) {
+    const grouped = structuredClone(snapshot);
+    grouped.operator[category] = [grouped.operator.ready.shift()];
+    const inputs = open(grouped);
+    all.onclick();
+    filter.onclick();
+    assert.ok(inputs.every(c => !c.checked) && send.disabled);
+    assert.equal(requests.length,start);
+    cancel();
+  }
+  console.log("Empty work list in five non-ready categories: selected 0, POST 0");
+  const noSafe = structuredClone(snapshot);
+  noSafe.operator.ready[0].current_work_items = [{state:"active"}];
+  open(noSafe);
+  all.onclick();
+  filter.onclick();
+  assert.ok(send.disabled);
+  assert.match(node("goal-count").textContent,/選択 0件/);
+  await submit();
+  cancel();
   for (const change of [
+    s => s.operator.ready[0].current_work_items = [{state:"active"}],
+    s => s.operator.ready[0].purpose_supervision_state = "pending",
     s => s.operator.ready[0].card_ref = "changed",
     s => s.operator.ready[0].request_status = "pending",
     s => s.operator.shared_goals[0].status = "unmet",
@@ -609,9 +712,12 @@ if (process.argv[3] === "--goal-finish") {
     s => s.can_request = false,
   ]) {
     open();
+    all.onclick();
+    filter.onclick();
     const next = structuredClone(snapshot);
     change(next);
     api.renderSnapshot(next);
+    assert.ok(all.disabled && clear.disabled && filter.disabled);
     assert.ok(send.disabled);
     await submit();
     cancel();
@@ -621,6 +727,15 @@ if (process.argv[3] === "--goal-finish") {
     const list = open({can_request:true,operator:{ready:workers,
       shared_goals:[goal("F","met",workers.slice(0,n).map((_,i) => link(i)))]}});
     assert.equal(list.length,n);
+    assert.equal(all.disabled, !n);
+    assert.equal(filter.disabled, !n);
+    assert.equal(clear.disabled, !n);
+    if (n) {
+      clear.onclick();
+      assert.ok(list.every(c => !c.checked) && send.disabled);
+      all.onclick();
+      assert.ok(list.every(c => c.checked));
+    }
     assert.ok(send.disabled);
     console.log(node("goal-count").textContent);
     await submit();
@@ -640,6 +755,7 @@ if (process.argv[3] === "--goal-finish") {
   const unavailable = structuredClone(snapshot);
   unavailable.operator.shared_goals[0].nodes = [condition([link(3),link(4)])];
   assert.ok(open(unavailable).every(check => check.disabled));
+  assert.ok(all.disabled && clear.disabled && filter.disabled);
   assert.match(node("goal-count").textContent, /依頼できる担当はいません/);
   await submit();
   cancel();
@@ -652,8 +768,20 @@ if (process.argv[3] === "--goal-finish") {
   normal.onchange();
   const chosen = open(live);
   assert.equal(chosen.length,3);
-  chosen[0].checked = false;
-  chosen[0].onchange();
+  clear.onclick();
+  assert.ok(send.disabled);
+  all.onclick();
+  assert.ok(chosen.every(c => c.checked));
+  assert.equal(requests.length,start);
+  if (preset) {
+    filter.onclick();
+    assert.deepEqual(chosen.map(c=>c.checked),[false,true,true]);
+    assert.equal(requests.length,start);
+    console.log("Live anonymous preset excluded overlapping first card, selected second and third, POST 0");
+  } else {
+    chosen[0].checked = false;
+    chosen[0].onchange();
+  }
   api.renderSnapshot(live);
   assert.equal(send.disabled,false);
   assert.match(node("goal-count").textContent,/選択 2件/);
@@ -678,7 +806,7 @@ if (process.argv[3] === "--goal-finish") {
   node("request-batch").onclick();
   assert.equal(node("request-choice").disabled,false);
   assert.equal(node("request-names").textContent,live.operator.ready.find(w => w.card_ref === refs[0]).worker_label);
-  assert.ok(node("goal-candidates").hidden);
-  console.log("No POST on cancel, empty, overflow or six stale cases. Double submit: one finish POST.");
+  assert.ok(node("goal-candidates").hidden && node("goal-selection").hidden);
+  console.log("No POST on cancel, empty, overflow or eight stale cases. Double submit: one finish POST.");
   console.log(JSON.stringify(payload));
 }

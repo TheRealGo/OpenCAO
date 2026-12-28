@@ -122,6 +122,14 @@ def _procedure_change(step: CaseStep) -> re.Pattern[str]:
 def check_explicit_route(step: CaseStep, *statements: str) -> None:
     """Reject only explicit contradictions. The semantic check still runs on admission."""
     change = _procedure_change(step)
+    # Only a complete, affirmative binding of this local stage and action
+    # identifies an operation resource. Other mentions remain contextual.
+    operation = None
+    if step.kind == "local":
+        operation = re.compile(
+            rf"{re.escape(step.stage)}\s*で\s*{_LABEL}\s*の\s*{re.escape(step.action)}"
+            r"\s*を\s*(?:行う|実行する)(?:のは\s*[\w.:@-]{1,96}\s*(?:のみ|だけ))?"
+        )
     for statement in statements:
         for clause in re.split(r"[。\uff01!;\uff1b\n]|(?<=[?\uff1f])|\.\s+", statement):
             if clause.endswith(("?", "\uff1f")) or re.search(r'[「」“”"]', clause):
@@ -137,6 +145,10 @@ def check_explicit_route(step: CaseStep, *statements: str) -> None:
                 ):
                     mismatch = match
                     break
+            if not mismatch and operation:
+                resource = operation.fullmatch(clause.strip())
+                if resource and resource[1] != step.target:
+                    mismatch = resource
             if not mismatch and _NON_CURRENT.search(clause):
                 continue
             if not mismatch:

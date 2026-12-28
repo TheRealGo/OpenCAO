@@ -282,6 +282,15 @@ review still checks indirect instructions, quotes, ambiguous scope and
 future recipients. The reviewer must assess every clause about the step
 even if both destinations match.
 
+For local operations, the explicit route check also compares a resource
+bound to the registered stage and action in a complete affirmative Japanese
+clause (`stage で resource の action を行う` or `…を実行する`, optionally
+restricting the performer). A different resource returns `practice_mismatch`
+before model review, even if a reviewer would substitute the registered
+resource. A workspace mention alone, another stage or action, quotations,
+negations and questions do not establish this binding. Continue semantic
+review for other forms. No role inference or permission follows from a match.
+
 For a local action without a recipient, both the initial review and the
 independent check compare the resource being prepared for and the proposed
 operation target with the registered target. A person who needs the result
@@ -317,6 +326,17 @@ not itself imply an earlier approval. Keep any actual prerequisites.
 Distinguish the intended audience and the case destination from the people
 who handle or submit the draft. Check both fields against the current step.
 
+At first registration of a local `prepare_only` purpose, a matching route
+and preserved stage do not establish who acts. Before saving an otherwise
+passing proposal, independently read the original purpose for the Worker's
+duties. Never substitute the contract's allowed actor for the actor named
+in the proposal. Reject conflicting execution duties and hold unresolved
+roles for evidence. A normal internal report, an explicit ban on Worker
+execution or an intended future use does not assign the reserved action.
+This adds one reading on a clean initial pass. Reuse the same reading for
+a disputed destination. No third reading, retry, or additional check on
+later revisions or assignments is introduced.
+
 For a reported skip or any destination mismatch, use one independent
 reading of the frozen input without the first verdict. Never retry until
 pass. An independent issue or an unresolved order still blocks commitment.
@@ -329,6 +349,27 @@ recipient, the same independent reading may also identify the supervisor
 by name or the exact contract beneficiary in the proposal. Require
 `prepare_only` for these additional names and confirm both resource
 targets, actor and stage as above. A mention alone is insufficient.
+For disputed local preparation, the independent reading separates the
+workplace from the resource the work there serves. A workplace can explain
+a mistaken target only when its name occurs in the verbatim preparation
+excerpt, the proposal names the registered resource, and the independent
+workspace account links the work to that resource. This also applies when
+the independent preparation field names the workplace. Still require the
+supervisor to act on the registered resource at the required stage.
+A different intended resource, an actual operation on the copy or an
+unexplained mismatch blocks commitment. No additional reading is made.
+At first registration, a local preparation purpose may name a role while
+the contract qualifies that same role by an activity. When the primary
+preparation field copies the entire contract beneficiary, its operation
+field may name either the registered resource or the verified workplace L.
+For Japanese, extract R from the opening quotation `RのためにLで…` and
+match the complete contract description `XをYするR`. The independent
+beneficiary must equal R or that full description. Require one beneficiary
+clause, a named operator in the text and no internal recipient. Both
+independently reconstructed targets and the resource linked to L must
+match the registered resource. A common suffix alone is insufficient.
+This rule neither changes assignments nor adds a model call.
+
 For a local resource assignment, the proposed operation destination may
 also be the supervisor ID in the assignment envelope. Use that ID only
 when it matches the active case attachment principal and the independent
@@ -337,6 +378,15 @@ stage and preparation-only duties. This explains an actor misread even
 when the ID is absent from the prose. It cannot explain a different
 preparation target. Do not infer this binding from a requester, metadata,
 model output or a purpose without an assignment.
+For a local assignment with a preserved stage, the first reading can
+mistake the contract beneficiary for the preparation target and combine
+the workplace and prepared item into a destination. Require the independent
+reading to confirm that beneficiary, both original resources, the workspace
+link and the supervisor's execution role. For a single quoted Japanese
+clause of the form `XでYをV`, only the entire generated label `XのY` can
+explain this discrepancy. Leave a literal destination in the proposal,
+a partial match or an unsupported construction unresolved. This comparison
+uses the existing independent reading and adds no inference.
 For actual submissions these extra roles do not apply. A draft actually meant for a different
 audience, a redirected submission or a waived review still fails. Apply
 the same procedure check to the reconstructed plan. The receipt records

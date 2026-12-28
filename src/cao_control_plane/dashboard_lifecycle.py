@@ -30,6 +30,7 @@ import tomllib
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import closing
 from dataclasses import asdict, dataclass, replace
+from functools import partial
 from pathlib import Path
 from time import sleep
 from typing import TYPE_CHECKING, Literal, Protocol
@@ -4071,7 +4072,11 @@ def upgrade_dashboard_lifecycle(
 
     # This is the plan-bound rollback backup.  It is taken only after the old
     # Control Plane has stopped, so no committed write can race the snapshot.
-    backup = backup_database(
+    offline_backup = (
+        partial(backup_sqlite_database, restart_cache=True)
+        if backup_database is backup_sqlite_database else backup_database
+    )
+    backup = offline_backup(
         Path(plan.database_path),
         Path(plan.backup_destination),
         replace=False,

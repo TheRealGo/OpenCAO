@@ -76,7 +76,7 @@ def test_owner_request(system):
 
 @pytest.mark.parametrize(
     "case",
-    ["start", "finish", "unmet", "removed", "overlap", "unverified", "verify_outcome", "unrelated"],
+    ["start", "finish", "unmet", "removed", "overlap", "unverified", "verify_outcome", "unrelated", "work_change"],
 )
 def test_owner_web_path(system, monkeypatch, case):
     from dataclasses import replace
@@ -90,6 +90,7 @@ def test_owner_web_path(system, monkeypatch, case):
     from cao_control_plane.dashboard_edge import create_dashboard_edge
 
     actor = _attached(system)
+    preset = case in {"unrelated", "work_change"}
     guarded = case not in {"start", "finish"}
     action = "start" if case == "start" else "finish"
     count = 4 if guarded else 2
@@ -115,6 +116,18 @@ def test_owner_web_path(system, monkeypatch, case):
                 judgments=[verdict("entry")],
                 bindings=bindings,
                 observed_use="The attendee presented a pass twice. Only the first entry succeeded.",
+            ),
+        )
+    if preset:
+        # Exercise the preset against a real anonymous overlap before the unrelated update.
+        system["service"].decide_shared_goal(
+            actor,
+            GoalUpdate(
+                goal_id="remaining",
+                expected_revision=0,
+                definition=definition,
+                judgments=[verdict("entry", "unmet")],
+                bindings=[bindings[0]],
             ),
         )
     settings = system["settings"]
@@ -196,7 +209,7 @@ def test_owner_web_path(system, monkeypatch, case):
         )
         data = dict(cards=refs, action=action)
         if guarded:
-            (goal,) = snapshot["shared_goals"]
+            (goal,) = [g for g in snapshot["shared_goals"] if g["status"] == "met"]
             assert goal["status"] == "met"
             cards = {w["display_ref"]: w["card_ref"] for w in snapshot["ready"]}
             refs = [cards[link["worker"]] for link in goal["nodes"][0]["links"]]
@@ -209,7 +222,7 @@ def test_owner_web_path(system, monkeypatch, case):
                     str(tests.parent / "src/cao_control_plane/static/dashboard.js"),
                     "--goal-finish",
                 ],
-                input=json.dumps(dict(refs=refs, live=live, stale=case != "unrelated")),
+                input=json.dumps(dict(refs=refs, live=live, stale=case != "unrelated", preset=preset)),
                 text=True,
                 capture_output=True,
                 check=False,
@@ -235,6 +248,34 @@ def test_owner_web_path(system, monkeypatch, case):
                 )
             assert client.post(url, json=data).status_code == 403
             # Commit after confirmation, without delivering a redraw to the client.
+            if preset:
+                # Change either the last selected Worker or a nonmember without a redraw.
+                index = 2 if case == "work_change" else 3
+                service = system["service"]
+                with service.db.transaction() as connection:
+                    service._event(
+                        connection, "worker.purpose_continuation_required",
+                        "purpose_continuation", "pcn_" + "1" * 32, actor["id"],
+                        dict(worker_thread_id=workers[index]["thread_id"], purpose_version=1,
+                             attachment_id=actor["_cao_attachment_id"]),
+                        operator_scope="production",
+                    )
+            if case == "work_change":
+                assert client.post(url, json=data, headers=headers).status_code == 409
+                assert not any(
+                    m["payload"].get("action") == "dashboard_request"
+                    for m in service.get_inbox(actor)["items"]
+                )
+                updated = read()["operator"]
+                (pending,) = updated["cao_processing"]
+                assert pending["purpose_supervision_state"] == "pending"
+                assert pending["card_ref"] in data["cards"]
+                assert {w["display_ref"]: w["card_ref"] for w in [*updated["ready"], pending]} == cards
+                (fresh,) = [g for g in updated["shared_goals"] if g["status"] == "met"]
+                assert fresh["finish_ref"] != goal["finish_ref"]
+                assert {**fresh, "finish_ref": goal["finish_ref"]} == goal
+                print("Unseen pending decision, unchanged cards and goal diagram, 409, zero notices")
+                return
             if case == "unmet":
                 change = GoalUpdate(
                     goal_id="doors", expected_revision=1, judgments=[verdict("entry", "unmet")]
@@ -282,7 +323,7 @@ def test_owner_web_path(system, monkeypatch, case):
                     data["cards"] = refs[:2]
                 result = client.post(url, json=data, headers=headers)
             else:
-                print("unrelated goal does not invalidate confirmation")
+                print("unrelated goal and nonmember decision do not invalidate confirmation")
         else:
             result = client.post(url, json=data, headers=headers)
         assert result.status_code == 202
@@ -297,3 +338,20 @@ def test_owner_web_path(system, monkeypatch, case):
         assert all(p["request"] == action for p in received)
         assert len({p["worker_thread_id"] for p in received}) == 2
         print(action, "202, repeat 409, exactly two selected recipients")
+
+
+def test_finish_status_tracks_candidate_work_without_report_noise():
+    from cao_control_plane.dashboard_projects import _bind_finish_status
+
+    def reference(tasks):
+        goal = {"finish_ref": "a" * 64, "nodes": [{"links": [{"worker": "member"}]}]}
+        groups = {"working": [{"display_ref": "member", "current_work_items": tasks}]}
+        _bind_finish_status([goal], groups)
+        return goal["finish_ref"]
+
+    task = dict(state="active", pending_supervisor_boundary=False)
+    other = dict(state="open")
+    initial = reference([task, other])
+    assert reference([other, dict(task, latest_report_text="new", updated_at="later")]) == initial
+    assert reference([dict(task, pending_supervisor_boundary=True), other]) != initial
+    assert reference([dict(task, state="waiting_review"), other]) != initial

@@ -352,6 +352,32 @@
   const requestLimit = 50; // CardRequest.cards
   let goalReview = null;
 
+  // Work has no goal membership in the public snapshot. Only goal links prove overlap.
+  function remainingWorkReason(person) {
+    const item = person?.item;
+    const unknown = "作業状況の情報不足";
+    const unresolved = "作業中や判断待ちの可能性あり";
+    const work = item?.current_work_items;
+    if (!Array.isArray(work) || item.purpose_status === "invalid") return unknown;
+    const purpose = item.purpose_supervision_state;
+    if (["pending", "waiting", "user_needed", "assigned", "paused"].includes(purpose)) return unresolved;
+    if (!["none", "achieved", "stopped", "superseded"].includes(purpose)) return unknown;
+    // Settled results normally leave current_work_items. A close marker alone is insufficient.
+    for (const task of work) {
+      if (!task?.state) return unknown;
+      if (task.state !== "completed" && task.state !== "waiting_user") return unresolved;
+      if (task.attempt_state !== "completed" || task.latest_cao_review_decision !== "ok" ||
+          task.pending_supervisor_boundary !== false || task.recovery_action !== null ||
+          task.requester_decision === "rejected") return unresolved;
+    }
+    if (["working", "user_confirmation", "cao_processing"].includes(person.category)) return unresolved;
+    if (item.attention_reason && item.attention_reason !== "awaiting-explicit-close") return unresolved;
+    if (item.attention_reason === "awaiting-explicit-close") {
+      return work.length && ["ready", "stopped_or_failed"].includes(person.category) ? "" : unknown;
+    }
+    return person.category === "ready" ? "" : unknown;
+  }
+
   function finishCandidates(goal, goals, people) {
     const members = new Map();
     goal.nodes.forEach((node, index) => {
@@ -371,10 +397,11 @@
       }
     }
     return [...members].map(([ref, roles]) => {
-      const item = people.get(ref)?.item;
+      const person = people.get(ref);
+      const item = person?.item;
       return {display_ref:ref, roles, worker_label:item?.worker_label || "担当不明", card_ref:item?.card_ref,
         project:item?.project_label, pending:item?.request_status === "pending",
-        others:others.get(ref) || []};
+        others:others.get(ref) || [], workReason:remainingWorkReason(person)};
     });
   }
 
@@ -396,20 +423,37 @@
       for (const [, title, status] of card.others) {
         detail.append(purposePart("small", "", "兼務 · " + title + "（" + goalVerdict[status] + "）"));
       }
+      if (!check.disabled && card.workReason) {
+        detail.append(purposePart("small", "goal-roles", "絞り込み対象外 · " + card.workReason));
+      }
       label.append(check, detail);
       list.append(label);
       return check;
     });
     let stale = false;
+    const all = byId("goal-select-all");
+    const clear = byId("goal-clear");
+    const excludeShared = byId("goal-exclude-shared");
+    function setChecks(include) {
+      checks.forEach((check, i) => {
+        if (!check.disabled) check.checked = include(cards[i]);
+      });
+      selection();
+    }
+    all.onclick = () => setChecks(() => true);
+    excludeShared.onclick = () => setChecks(card => !card.others.length && !card.workReason);
+    clear.onclick = () => setChecks(() => false);
     let restoreSendFocus = false;
     function selection() {
       const chosen = cards.filter((card, i) => checks[i].checked && card.card_ref && !card.pending);
       const size = chosen.length;
+      const unavailable = checks.every(check => check.disabled);
+      all.disabled = excludeShared.disabled = clear.disabled = unavailable;
       const updating = state.snapshotRevision > state.completedRevision;
       const reason = stale ? "対象が変わりました。閉じて再確認してください。"
         : updating ? "更新中です。完了後に再確認してください。"
         : !cards.length ? "関連ワーカーはいません。"
-        : checks.every(check => check.disabled) ? "依頼できる担当はいません。"
+        : unavailable ? "依頼できる担当はいません。"
         : !size ? "担当を選択してください。"
         : size > requestLimit ? "一度に50件までです。選択を減らしてください。" : "";
       setText(count, `関連 ${cards.length}件 · 選択 ${size}件　` + reason);
@@ -442,6 +486,7 @@
     if ((!cards.length && !goal) || submitting || !state.canRequest) return;
     if (!goal && !cards.every(currentTarget)) return;
     byId("goal-candidates").replaceChildren();
+    byId("goal-selection").hidden = !goal;
     byId("goal-candidates").hidden = byId("goal-count").hidden = !goal;
     byId("request-send").disabled = false;
     const dialog = byId("request-dialog");

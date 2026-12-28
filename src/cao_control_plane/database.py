@@ -174,12 +174,17 @@ def read_only_sqlite_connection(path: Path) -> sqlite3.Connection:
     return connection
 
 
-def inspect_sqlite_database(path: Path) -> SQLiteDatabaseIdentity:
+def inspect_sqlite_database(path: Path, *, restart_cache: bool = False) -> SQLiteDatabaseIdentity:
     """Inspect a CAO SQLite file without creating or migrating it."""
 
     checked, before = _checked_owner_sqlite_file(path)
     try:
         with closing(read_only_sqlite_connection(checked)) as connection:
+            if restart_cache:
+                # Integrity checks revisit index pages in table order. Give each
+                # short-lived offline reader a 16 MiB cache target, sequentially.
+                # This is connection-local and does not change durability.
+                connection.execute("PRAGMA cache_size = -16384")
             application_id = int(connection.execute("PRAGMA application_id").fetchone()[0])
             user_version = int(connection.execute("PRAGMA user_version").fetchone()[0])
             row = connection.execute(
@@ -209,6 +214,7 @@ def backup_sqlite_database(
     destination: Path,
     *,
     replace: bool = True,
+    restart_cache: bool = False,
 ) -> SQLiteBackupResult:
     """Create and verify an atomic backup without initializing the source DB."""
 
@@ -233,7 +239,7 @@ def backup_sqlite_database(
         raise ValueError("backup directory must be an owner directory")
     if stat.S_IMODE(parent_info.st_mode) != 0o700:
         raise ValueError("backup directory must be owner-only (0700)")
-    source_identity = inspect_sqlite_database(source_path)
+    source_identity = inspect_sqlite_database(source_path, restart_cache=restart_cache)
     if not source_identity.ok:
         raise ValueError("source database is not a healthy CAO database")
 
@@ -249,7 +255,7 @@ def backup_sqlite_database(
             target_connection.execute("PRAGMA journal_mode = DELETE")
             target_connection.commit()
         os.chmod(temporary, 0o600)
-        backup_identity = inspect_sqlite_database(temporary)
+        backup_identity = inspect_sqlite_database(temporary, restart_cache=restart_cache)
         if not backup_identity.ok or backup_identity != source_identity:
             raise RuntimeError("backup database verification failed")
         digest = hashlib.sha256(temporary.read_bytes()).hexdigest()

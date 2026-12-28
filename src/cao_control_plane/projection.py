@@ -1831,6 +1831,7 @@ def _operator_work_purpose_text(
 
 def _operator_workers_projection(
     connection: sqlite3.Connection, *, notes: dict[tuple[str, int], CardNote] | None = None,
+    principal_ids: set[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Project every Worker as a first-class, scope-bearing inventory row.
 
@@ -1914,6 +1915,8 @@ def _operator_workers_projection(
     ).fetchall()
     workers: list[dict[str, Any]] = []
     for row in rows:
+        if principal_ids is not None and row["principal_id"] not in principal_ids:
+            continue
         purpose, purpose_status = readable_worker_purpose_tx(
             connection, str(row["worker_thread_id"] or "")
         )

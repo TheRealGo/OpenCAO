@@ -333,8 +333,12 @@ each result. Workers without public labels appear under **未分類**.
 - **Request Worker closure.** This requires a session with request permission.
   The local read-only link cannot submit requests. For a met goal, choose
   **片付け**, review the selection and choose **関連ワーカーをクローズ** to
-  submit up to 50 requests. Workers shared with unfinished goals require
-  explicit selection. Check the resulting Worker states separately.
+  submit up to 50 requests. **兼務を除いて選択** replaces your selection
+  with eligible Workers who have no other unfinished goal and no remaining
+  work indicated. It also excludes Workers with incomplete status data.
+  **すべて選択** includes all eligible Workers, even those with other goals.
+  **選択解除** clears the selection. Review individual checkboxes before
+  submitting and check the resulting Worker states separately.
   See [project and goal controls](docs/dashboard-read-model.md#project-index-and-futura-diagrams).
 
 - **Open a Worker conversation.** On the Mac that owns the installation, run
@@ -471,8 +475,10 @@ Both must exit successfully. Reproduce the first runner with
 Keep collection deterministic across runners of the same version.
 Both test checks require every shard to succeed. Local `pytest` runs the
 suite with opt-in checks skipped by default. Install Node.js on PATH to
-exercise the Dashboard runtime tests. The [offline browser checks](docs/dashboard-operator-edge.md)
-for native selection and goal closure run separately with Playwright.
+exercise the Dashboard runtime tests. The [offline Playwright check](docs/dashboard-browser.md)
+runs once alongside pytest. Both Python jobs require it to pass. For
+additional [transport diagnostics](docs/dashboard-operator-edge.md), run
+`tests/dashboard_delta.mjs` separately as described in that guide.
 
 ```bash
 python -m compileall -q src

@@ -19,7 +19,7 @@ import threading
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import suppress
-from dataclasses import dataclass, field
+from dataclasses import InitVar, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from time import monotonic, time
@@ -4786,6 +4786,63 @@ class AdapterRegistry:
         return self.get(name).prepare_launch(runtime)
 
 
+@dataclass(slots=True, repr=False)
+class _DeliveryLaunch:
+    """One lease's in-memory launch resources. Only metadata predating preparation is durable."""
+
+    delivery: Mapping[str, Any]
+    message: dict[str, Any]
+    runtime: dict[str, Any]
+    durable_runtime_metadata: dict[str, Any]
+    registry: InitVar[AdapterRegistry]
+    runtime_id: str = field(init=False)
+    payload: object = field(init=False)
+    adapter: RuntimeAdapter = field(init=False)
+    managed_worker: bool = field(init=False)
+    managed_cao: bool = field(init=False)
+    desktop_generation: int | None = field(init=False, default=None)
+    ticket_id: str = ""
+    ticket_generation: int | None = None
+    broker: EnrollmentCapabilityBroker | None = None
+    capability_path: Path | None = None
+    owner_private_gate: _OwnerPrivateLaunchGate | None = None
+    owner_private_decision_id: str = ""
+
+    def __post_init__(self, registry: AdapterRegistry) -> None:
+        # Snapshot the target and original payload before the adapter sees mutable mappings.
+        self.payload = self.message.get("payload", {})
+        self.runtime_id = str(self.runtime["id"])
+        enrollment = self.runtime.get("enrollment")
+        self.managed_worker = bool(isinstance(enrollment, Mapping) and enrollment.get("managed"))
+        attachment = self.runtime.get("cao_attachment")
+        self.managed_cao = bool(attachment)
+        self.adapter = registry.get(str(self.runtime["adapter"]))
+        if (
+            self.managed_cao
+            and self.runtime.get("native_session_id")
+            and isinstance(self.adapter, CodexAppServerAdapter)
+        ):
+            generation = attachment.get("generation") if isinstance(attachment, Mapping) else None
+            if not isinstance(generation, int) or isinstance(generation, bool) or generation < 0:
+                raise RuntimeAdapterError("Desktop CAO attachment generation is invalid")
+            self.desktop_generation = generation
+
+    def metadata_json(self, summary: dict[str, Any]) -> str:
+        return json.dumps(
+            self.durable_runtime_metadata | {
+                "last_dispatch": summary,
+                "last_dispatch_message_id": str(self.message["id"]),
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+
+    @property
+    def desktop_cao_wake(self) -> bool:
+        return self.desktop_generation is not None
+
+
 class Dispatcher:
     """Claims durable message deliveries and callback deliveries without polling agent screens."""
 
@@ -5934,9 +5991,33 @@ class Dispatcher:
         return True
 
     async def _process_delivery(self, delivery: Mapping[str, Any]) -> None:
+        launch = await self._prepare_delivery(delivery)
+        if launch is None:
+            return
+        if not await self._authorize_launch(launch):
+            return
+        # Commit the dispatch fence before exposing the message to the adapter.
+        if not await self._reserve_delivery(launch):
+            return
+        result, denial = await self._dispatch_reserved(launch)
+        if denial:
+            self._record_launch_denial(launch, denial)
+            return
+        result = self._validated_dispatch_result(launch, result)
+        summary = _durable_dispatch_summary(result)
+        if not result.success:
+            self._settle_dispatch_failure(launch, result, summary)
+        elif launch.managed_cao:
+            self._settle_cao_delivery(launch, result, summary)
+        elif launch.managed_worker:
+            await self._settle_worker_delivery(launch, result, summary)
+        else:
+            self._settle_unmanaged_delivery(launch, result, summary)
+
+    async def _prepare_delivery(self, delivery: Mapping[str, Any]) -> _DeliveryLaunch | None:
         with self.db.transaction() as connection:
             if self._park_cao_catalog_delivery_tx(connection, delivery):
-                return
+                return None
         message_row = self.db.fetchone(
             "SELECT * FROM messages WHERE id = ?", (delivery["message_id"],)
         )
@@ -5947,7 +6028,7 @@ class Dispatcher:
                 error_code="message_missing",
                 dead=True,
             )
-            return
+            return None
         message = self.service._message_view(message_row)
         payload = message.get("payload", {})
         pinned_runtime_id = str(delivery.get("runtime_session_id") or "")
@@ -5965,7 +6046,7 @@ class Dispatcher:
                 self._defer_provider_rate_limited_delivery(
                     delivery, next_attempt_at=provider_dispatch
                 )
-                return
+                return None
         is_enrollment_bootstrap = bool(
             message.get("kind") == "system"
             and isinstance(payload, Mapping)
@@ -5973,43 +6054,10 @@ class Dispatcher:
         )
         is_initial_assignment = bool(message.get("kind") == "assignment")
         dependencies = payload.get("dependencies", []) if isinstance(payload, Mapping) else []
-        if message.get("kind") == "assignment" and dependencies:
-            if not isinstance(dependencies, list) or any(
-                dependency != "docker_api_ping" for dependency in dependencies
-            ):
-                self._finish_delivery(
-                    delivery,
-                    success=False,
-                    error_code="assignment_dependency_unavailable",
-                    dead=True,
-                )
-                return
-            for dependency in dependencies:
-                try:
-                    available = await asyncio.wait_for(
-                        self.assignment_dependency_checker(str(dependency)),
-                        timeout=_DOCKER_API_PING_TIMEOUT_SECONDS,
-                    )
-                except (OSError, TimeoutError, ValueError):
-                    available = False
-                if not available:
-                    self.service.record_assignment_dependency_failure(
-                        message_id=str(delivery["message_id"]),
-                        recipient_id=str(delivery["recipient_id"]),
-                        delivery_generation=int(delivery["generation"]),
-                        owner_token=self.owner_token,
-                        dependency="docker_api_ping",
-                    )
-                    return
-                receipt = self.service.record_assignment_dependency_ready(
-                    message_id=str(delivery["message_id"]),
-                    recipient_id=str(delivery["recipient_id"]),
-                    delivery_generation=int(delivery["generation"]),
-                    owner_token=self.owner_token,
-                    dependency="docker_api_ping",
-                )
-                if receipt is None:
-                    return
+        if is_initial_assignment and dependencies and not await self._dependencies_ready(
+            delivery, dependencies
+        ):
+            return None
         runtime = self._resolve_runtime(
             delivery,
             allow_initial_enrollment=is_enrollment_bootstrap or is_initial_assignment,
@@ -6020,7 +6068,7 @@ class Dispatcher:
                 success=False,
                 error_code="runtime_unavailable",
             )
-            return
+            return None
         original_metadata = runtime.get("metadata", {})
         durable_runtime_metadata = (
             dict(original_metadata) if isinstance(original_metadata, Mapping) else {}
@@ -6054,39 +6102,51 @@ class Dispatcher:
                 runtime_id = str(runtime["id"])
                 with self.db.transaction() as connection:
                     self._unavailable_launch_tx(connection, runtime_id)
-            return
-        runtime_id = str(runtime["id"])
-        ticket_id = ""
-        ticket_generation: int | None = None
-        owner_private_gate: _OwnerPrivateLaunchGate | None = None
-        owner_private_decision_id = ""
-        enrollment_broker: EnrollmentCapabilityBroker | None = None
-        activity_monitor: _ManagedWorkerActivityMonitor | None = None
-        capability_path: Path | None = None
-        managed_enrollment = runtime.get("enrollment")
-        managed_worker = bool(
-            isinstance(managed_enrollment, Mapping) and managed_enrollment.get("managed")
-        )
-        managed_cao = bool(runtime.get("cao_attachment"))
-        adapter_for_runtime = self.registry.get(str(runtime["adapter"]))
-        desktop_cao_wake = bool(
-            managed_cao
-            and runtime.get("native_session_id")
-            and isinstance(adapter_for_runtime, CodexAppServerAdapter)
-        )
-        desktop_attachment_generation: int | None = None
-        if desktop_cao_wake:
-            attachment_view = runtime.get("cao_attachment")
-            generation = (
-                attachment_view.get("generation") if isinstance(attachment_view, Mapping) else None
+            return None
+        return _DeliveryLaunch(delivery, message, runtime, durable_runtime_metadata, self.registry)
+
+    async def _dependencies_ready(self, delivery: Mapping[str, Any], dependencies: object) -> bool:
+        if not isinstance(dependencies, list) or any(
+            dependency != "docker_api_ping" for dependency in dependencies
+        ):
+            self._finish_delivery(
+                delivery,
+                success=False,
+                error_code="assignment_dependency_unavailable",
+                dead=True,
             )
-            if isinstance(generation, int) and not isinstance(generation, bool) and generation >= 0:
-                desktop_attachment_generation = generation
-            else:
-                raise RuntimeAdapterError("Desktop CAO attachment generation is invalid")
-        # The Desktop conversation already holds its conversation-scoped MCP
-        # credential.  Issuing a second one is both unnecessary and what used
-        # to force a separate app-server writer into the same thread.
+            return False
+        for dependency in dependencies:
+            try:
+                available = await asyncio.wait_for(
+                    self.assignment_dependency_checker(str(dependency)),
+                    timeout=_DOCKER_API_PING_TIMEOUT_SECONDS,
+                )
+            except (OSError, TimeoutError, ValueError):
+                available = False
+            if not available:
+                self.service.record_assignment_dependency_failure(
+                    message_id=str(delivery["message_id"]),
+                    recipient_id=str(delivery["recipient_id"]),
+                    delivery_generation=int(delivery["generation"]),
+                    owner_token=self.owner_token,
+                    dependency="docker_api_ping",
+                )
+                return False
+            receipt = self.service.record_assignment_dependency_ready(
+                message_id=str(delivery["message_id"]),
+                recipient_id=str(delivery["recipient_id"]),
+                delivery_generation=int(delivery["generation"]),
+                owner_token=self.owner_token,
+                dependency="docker_api_ping",
+            )
+            if receipt is None:
+                return False
+        return True
+
+    async def _authorize_launch(self, launch: _DeliveryLaunch) -> bool:
+        runtime, message, delivery = launch.runtime, launch.message, launch.delivery
+        runtime_id, managed_worker = launch.runtime_id, launch.managed_worker
         if managed_worker:
             # A pending one-use ticket may belong to another live Dispatcher.
             # The ticket is bound to an Attempt, but ownership by this
@@ -6114,179 +6174,251 @@ class Dispatcher:
                         utc_after(max(1.0, self.settings.dispatcher_recovery_scan_seconds)),
                     ),
                 )
-                return
-        if managed_worker or (managed_cao and not desktop_cao_wake):
-            try:
-                issued = (
-                    self.service.issue_runtime_launch_ticket(
-                        runtime_id,
-                        attempt_id=(
-                            str(message["attempt_id"]) if message.get("attempt_id") else None
-                        ),
+                return False
+        # Desktop already owns its conversation credential and app-server writer.
+        if not managed_worker and (not launch.managed_cao or launch.desktop_cao_wake):
+            return True
+        try:
+            issued = (
+                self.service.issue_runtime_launch_ticket(
+                    runtime_id,
+                    attempt_id=(
+                        str(message["attempt_id"]) if message.get("attempt_id") else None
+                    ),
+                )
+                if managed_worker
+                else self.service.issue_cao_runtime_launch_ticket(runtime_id)
+            )
+            launch.ticket_id = str(issued["ticket_id"])
+            ticket_row = self.db.fetchone(
+                (
+                    "SELECT generation FROM runtime_enrollment_tickets WHERE id = ?"
+                    if managed_worker
+                    else "SELECT generation FROM cao_runtime_tickets WHERE id = ?"
+                ),
+                (launch.ticket_id,),
+            )
+            if ticket_row is None:
+                raise EnrollmentCapabilityError("launch ticket was not persisted")
+            launch.ticket_generation = int(ticket_row["generation"])
+            if managed_worker:
+                launch.owner_private_gate, launch.owner_private_decision_id = (
+                    self._prepare_owner_private_launch_gate(
+                        delivery,
+                        runtime,
+                        message,
+                        launch_generation=launch.ticket_generation,
+                    )
+                )
+            launch.broker = EnrollmentCapabilityBroker(
+                configured_root=self.settings.runtime_launch_dir,
+                ticket_id=launch.ticket_id,
+                raw_ticket=str(issued["ticket"]),
+                exchange=(
+                    self.service.exchange_runtime_launch_ticket
+                    if managed_worker
+                    else self.service.exchange_cao_runtime_launch_ticket
+                ),
+                delivery_failed=(
+                    (
+                        lambda reason: self.service.fail_runtime_enrollment(
+                            runtime_id, reason=reason
+                        )
                     )
                     if managed_worker
-                    else self.service.issue_cao_runtime_launch_ticket(runtime_id)
-                )
-                ticket_id = str(issued["ticket_id"])
-                ticket_row = self.db.fetchone(
-                    (
-                        "SELECT generation FROM runtime_enrollment_tickets WHERE id = ?"
-                        if managed_worker
-                        else "SELECT generation FROM cao_runtime_tickets WHERE id = ?"
-                    ),
-                    (ticket_id,),
-                )
-                if ticket_row is None:
-                    raise EnrollmentCapabilityError("launch ticket was not persisted")
-                ticket_generation = int(ticket_row["generation"])
-                if managed_worker:
-                    owner_private_gate, owner_private_decision_id = (
-                        self._prepare_owner_private_launch_gate(
-                            delivery,
-                            runtime,
-                            message,
-                            launch_generation=ticket_generation,
+                    else (
+                        lambda reason: self.service.fail_cao_session_attachment(
+                            runtime_id, reason=reason
                         )
                     )
-                enrollment_broker = EnrollmentCapabilityBroker(
-                    configured_root=self.settings.runtime_launch_dir,
-                    ticket_id=ticket_id,
-                    raw_ticket=str(issued["ticket"]),
-                    exchange=(
-                        self.service.exchange_runtime_launch_ticket
-                        if managed_worker
-                        else self.service.exchange_cao_runtime_launch_ticket
-                    ),
-                    delivery_failed=(
-                        (
-                            lambda reason: self.service.fail_runtime_enrollment(
-                                runtime_id, reason=reason
-                            )
-                        )
-                        if managed_worker
-                        else (
-                            lambda reason: self.service.fail_cao_session_attachment(
-                                runtime_id, reason=reason
-                            )
-                        )
-                    ),
-                )
-                issued.clear()
-                await enrollment_broker.start()
-                capability_path = enrollment_broker.path
-                runtime = dict(runtime)
-                runtime[
-                    "enrollment_capability_socket"
-                    if managed_worker
-                    else "cao_runtime_capability_socket"
-                ] = capability_path
-                runtime["_enrollment_capability_broker"] = enrollment_broker
-                if owner_private_gate is not None:
-                    runtime["_owner_private_launch_gate"] = owner_private_gate
-            except PrivatePolicyError as error:
-                if enrollment_broker is not None:
-                    await enrollment_broker.close()
-                if ticket_id:
-                    self.service.revoke_runtime_launch_ticket(ticket_id)
-                self._block_owner_private_delivery(
-                    delivery,
-                    expected_state=DeliveryState.LEASED,
-                    code=error.code,
-                    decision_id=owner_private_decision_id,
-                    unstarted_runtime=runtime_id if managed_worker and is_initial_assignment else "",
-                )
-                return
-            except Exception:
-                if enrollment_broker is not None:
-                    await enrollment_broker.close()
-                if ticket_id:
+                ),
+            )
+            issued.clear()
+            await launch.broker.start()
+            launch.capability_path = launch.broker.path
+            runtime = dict(runtime)
+            runtime[
+                "enrollment_capability_socket"
+                if managed_worker
+                else "cao_runtime_capability_socket"
+            ] = launch.capability_path
+            runtime["_enrollment_capability_broker"] = launch.broker
+            if launch.owner_private_gate is not None:
+                runtime["_owner_private_launch_gate"] = launch.owner_private_gate
+            launch.runtime = runtime
+            return True
+        except PrivatePolicyError as error:
+            if launch.broker is not None:
+                await launch.broker.close()
+            if launch.ticket_id:
+                self.service.revoke_runtime_launch_ticket(launch.ticket_id)
+            self._block_owner_private_delivery(
+                delivery,
+                expected_state=DeliveryState.LEASED,
+                code=error.code,
+                decision_id=launch.owner_private_decision_id,
+                unstarted_runtime=(
+                    runtime_id if managed_worker and message.get("kind") == "assignment" else ""
+                ),
+            )
+            return False
+        except Exception:
+            await self._release_launch(launch)
+            self._finish_delivery(
+                delivery,
+                success=False,
+                error_code="managed_mcp_launch_preparation_failed",
+            )
+            return False
+
+    async def _release_launch(self, launch: _DeliveryLaunch) -> None:
+        if launch.broker is not None:
+            await launch.broker.close()
+        if launch.ticket_id:
+            if launch.managed_worker:
+                self.service.revoke_runtime_launch_ticket(launch.ticket_id)
+            else:
+                self.service.revoke_cao_runtime_launch_ticket(launch.ticket_id)
+
+    def _launch_is_current_tx(
+        self, connection: sqlite3.Connection, launch: _DeliveryLaunch, now: str
+    ) -> bool:
+        runtime, delivery = launch.runtime, launch.delivery
+        ticket_id, ticket_generation = launch.ticket_id, launch.ticket_generation
+        if self._park_cao_catalog_delivery_tx(connection, delivery):
+            return False
+        if launch.managed_worker:
+            return (
+                ticket_generation is not None
+                and connection.execute(
+                    """
+                    SELECT 1
+                    FROM runtime_sessions AS r
+                    JOIN worker_enrollments AS e
+                      ON e.runtime_session_id = r.id
+                    JOIN runtime_enrollment_tickets AS t
+                      ON t.enrollment_id = e.id
+                    WHERE r.id = ? AND r.principal_id = ?
+                      AND r.state = 'busy'
+                      AND e.state NOT IN ('revoked', 'failed', 'stale')
+                      AND t.id = ? AND t.state = 'pending'
+                      AND t.generation = ?
+                    """,
                     (
-                        self.service.revoke_runtime_launch_ticket(ticket_id)
-                        if managed_worker
-                        else self.service.revoke_cao_runtime_launch_ticket(ticket_id)
-                    )
-                self._finish_delivery(
-                    delivery,
-                    success=False,
-                    error_code="managed_mcp_launch_preparation_failed",
-                )
-                return
+                        runtime["id"],
+                        delivery["recipient_id"],
+                        ticket_id,
+                        ticket_generation,
+                    ),
+                ).fetchone()
+                is not None
+            )
+        if launch.managed_cao:
+            return (
+                connection.execute(
+                    """
+                    SELECT 1
+                    FROM runtime_sessions AS r
+                    JOIN cao_session_attachments AS a ON a.runtime_session_id = r.id
+                    WHERE r.id = ? AND r.principal_id = ? AND r.state IN ('ready', 'waiting', 'busy')
+                      AND a.state = 'active' AND a.native_thread_id = ?
+                      AND a.lease_expires_at > ?
+                      AND (
+                        ? = 1 OR EXISTS(
+                            SELECT 1 FROM cao_runtime_tickets AS t
+                            WHERE t.attachment_id = a.id AND t.id = ?
+                              AND t.state = 'pending' AND t.generation = ?
+                        )
+                      )
+                    """,
+                    (
+                        runtime["id"],
+                        delivery["recipient_id"],
+                        str(runtime.get("native_session_id") or ""),
+                        now,
+                        1 if launch.desktop_cao_wake else 0,
+                        ticket_id,
+                        ticket_generation,
+                    ),
+                ).fetchone()
+                is not None
+            )
+        return (
+            connection.execute(
+                """
+                SELECT 1 FROM runtime_sessions
+                WHERE id = ? AND principal_id = ?
+                  AND state NOT IN ('stopped', 'failed', 'missing')
+                """,
+                (runtime["id"], delivery["recipient_id"]),
+            ).fetchone()
+            is not None
+        )
+
+    def _reserve_runtime_tx(
+        self, connection: sqlite3.Connection, launch: _DeliveryLaunch, now: str
+    ) -> bool:
+        runtime, delivery = launch.runtime, launch.delivery
+        if launch.desktop_cao_wake:
+            reserved = (
+                connection.execute(
+                    """
+                    UPDATE runtime_sessions
+                    SET state = 'busy', updated_at = ?
+                    WHERE id = ? AND principal_id = ?
+                      AND state IN ('ready', 'waiting', 'busy')
+                    """,
+                    (now, runtime["id"], delivery["recipient_id"]),
+                ).rowcount
+                == 1
+            )
+        elif launch.managed_worker or launch.managed_cao:
+            return True  # Ticket issuance already reserved this runtime.
+        else:
+            reserved = (
+                connection.execute(
+                    """
+                    UPDATE runtime_sessions
+                    SET state = ?, updated_at = ?
+                    WHERE id = ? AND principal_id = ?
+                      AND state NOT IN ('stopped', 'failed', 'missing')
+                    """,
+                    (
+                        RuntimeState.BUSY.value,
+                        now,
+                        runtime["id"],
+                        delivery["recipient_id"],
+                    ),
+                ).rowcount
+                == 1
+            )
+        if not reserved:
+            connection.execute(
+                """
+                UPDATE message_deliveries
+                SET state = 'leased', updated_at = ?
+                WHERE message_id = ? AND recipient_id = ?
+                  AND generation = ? AND state = 'dispatched'
+                  AND owner_token = ?
+                """,
+                (
+                    now,
+                    delivery["message_id"],
+                    delivery["recipient_id"],
+                    delivery["generation"],
+                    self.owner_token,
+                ),
+            )
+        return reserved
+
+    async def _reserve_delivery(self, launch: _DeliveryLaunch) -> bool:
+        delivery, message, runtime_id = launch.delivery, launch.message, launch.runtime_id
         now = utc_now()
         reserved = False
         provider_dispatch = "allowed"
         with self.db.transaction() as connection:
-            launch_is_current = True
-            if self._park_cao_catalog_delivery_tx(connection, delivery):
-                launch_is_current = False
-            elif managed_worker:
-                launch_is_current = (
-                    ticket_generation is not None
-                    and connection.execute(
-                        """
-                        SELECT 1
-                        FROM runtime_sessions AS r
-                        JOIN worker_enrollments AS e
-                          ON e.runtime_session_id = r.id
-                        JOIN runtime_enrollment_tickets AS t
-                          ON t.enrollment_id = e.id
-                        WHERE r.id = ? AND r.principal_id = ?
-                          AND r.state = 'busy'
-                          AND e.state NOT IN ('revoked', 'failed', 'stale')
-                          AND t.id = ? AND t.state = 'pending'
-                          AND t.generation = ?
-                        """,
-                        (
-                            runtime["id"],
-                            delivery["recipient_id"],
-                            ticket_id,
-                            ticket_generation,
-                        ),
-                    ).fetchone()
-                    is not None
-                )
-            elif managed_cao:
-                launch_is_current = (
-                    connection.execute(
-                        """
-                        SELECT 1
-                        FROM runtime_sessions AS r
-                        JOIN cao_session_attachments AS a ON a.runtime_session_id = r.id
-                        WHERE r.id = ? AND r.principal_id = ? AND r.state IN ('ready', 'waiting', 'busy')
-                          AND a.state = 'active' AND a.native_thread_id = ?
-                          AND a.lease_expires_at > ?
-                          AND (
-                            ? = 1 OR EXISTS(
-                                SELECT 1 FROM cao_runtime_tickets AS t
-                                WHERE t.attachment_id = a.id AND t.id = ?
-                                  AND t.state = 'pending' AND t.generation = ?
-                            )
-                          )
-                        """,
-                        (
-                            runtime["id"],
-                            delivery["recipient_id"],
-                            str(runtime.get("native_session_id") or ""),
-                            now,
-                            1 if desktop_cao_wake else 0,
-                            ticket_id,
-                            ticket_generation,
-                        ),
-                    ).fetchone()
-                    is not None
-                )
-            else:
-                launch_is_current = (
-                    connection.execute(
-                        """
-                        SELECT 1 FROM runtime_sessions
-                        WHERE id = ? AND principal_id = ?
-                          AND state NOT IN ('stopped', 'failed', 'missing')
-                        """,
-                        (runtime["id"], delivery["recipient_id"]),
-                    ).fetchone()
-                    is not None
-                )
-            if launch_is_current and managed_worker:
+            launch_is_current = self._launch_is_current_tx(connection, launch, now)
+            if launch_is_current and launch.managed_worker:
                 provider_dispatch = self.service._claim_provider_runtime_probe_tx(
                     connection,
                     runtime_id,
@@ -6313,75 +6445,8 @@ class Dispatcher:
                     ),
                 ).rowcount
                 if started == 1:
-                    if managed_worker or managed_cao:
-                        if desktop_cao_wake:
-                            reserved = (
-                                connection.execute(
-                                    """
-                                    UPDATE runtime_sessions
-                                    SET state = 'busy', updated_at = ?
-                                    WHERE id = ? AND principal_id = ?
-                                      AND state IN ('ready', 'waiting', 'busy')
-                                    """,
-                                    (now, runtime["id"], delivery["recipient_id"]),
-                                ).rowcount
-                                == 1
-                            )
-                            if not reserved:
-                                connection.execute(
-                                    """
-                                    UPDATE message_deliveries
-                                    SET state = 'leased', updated_at = ?
-                                    WHERE message_id = ? AND recipient_id = ?
-                                      AND generation = ? AND state = 'dispatched'
-                                      AND owner_token = ?
-                                    """,
-                                    (
-                                        now,
-                                        delivery["message_id"],
-                                        delivery["recipient_id"],
-                                        delivery["generation"],
-                                        self.owner_token,
-                                    ),
-                                )
-                        else:
-                            reserved = True
-                    else:
-                        reserved = (
-                            connection.execute(
-                                """
-                                UPDATE runtime_sessions
-                                SET state = ?, updated_at = ?
-                                WHERE id = ? AND principal_id = ?
-                                  AND state NOT IN ('stopped', 'failed', 'missing')
-                                """,
-                                (
-                                    RuntimeState.BUSY.value,
-                                    now,
-                                    runtime["id"],
-                                    delivery["recipient_id"],
-                                ),
-                            ).rowcount
-                            == 1
-                        )
-                        if not reserved:
-                            connection.execute(
-                                """
-                                UPDATE message_deliveries
-                                SET state = 'leased', updated_at = ?
-                                WHERE message_id = ? AND recipient_id = ?
-                                  AND generation = ? AND state = 'dispatched'
-                                  AND owner_token = ?
-                                """,
-                                (
-                                    now,
-                                    delivery["message_id"],
-                                    delivery["recipient_id"],
-                                    delivery["generation"],
-                                    self.owner_token,
-                                ),
-                            )
-                if managed_worker and not reserved:
+                    reserved = self._reserve_runtime_tx(connection, launch, now)
+                if launch.managed_worker and not reserved:
                     self.service._release_provider_runtime_probe_tx(
                         connection,
                         runtime_id,
@@ -6389,19 +6454,20 @@ class Dispatcher:
                         str(message.get("attempt_id") or ""),
                     )
         if not reserved:
-            if enrollment_broker is not None:
-                await enrollment_broker.close()
-            if ticket_id:
-                (
-                    self.service.revoke_runtime_launch_ticket(ticket_id)
-                    if managed_worker
-                    else self.service.revoke_cao_runtime_launch_ticket(ticket_id)
-                )
+            await self._release_launch(launch)
             if provider_dispatch != "allowed":
                 self._defer_provider_rate_limited_delivery(
                     delivery, next_attempt_at=provider_dispatch
                 )
-            return
+        return reserved
+
+    async def _dispatch_reserved(
+        self, launch: _DeliveryLaunch
+    ) -> tuple[RuntimeDispatchResult, str]:
+        runtime, message, delivery = launch.runtime, launch.message, launch.delivery
+        managed_worker, runtime_id = launch.managed_worker, launch.runtime_id
+        adapter_for_runtime, ticket_generation = launch.adapter, launch.ticket_generation
+        activity_monitor: _ManagedWorkerActivityMonitor | None = None
         output_terminal_observed = False
         output_capture_reserved = False
         if managed_worker:
@@ -6416,6 +6482,7 @@ class Dispatcher:
                 stop_on_work_cancel=message.get("kind") in {"assignment", "instruction", "user_input"},
             )
             runtime = dict(runtime)
+            launch.runtime = runtime
             runtime["_managed_worker_activity_monitor"] = activity_monitor
             bound_runtime_id = str(runtime_id)
             bound_attempt_id = str(message.get("attempt_id") or "")
@@ -6448,84 +6515,83 @@ class Dispatcher:
                     owner_token=bound_owner_token, event=event,
                 )
 
+        owner_private_launch_code = ""
         try:
-            owner_private_launch_code = ""
-            try:
-                if managed_worker and bound_attempt_id:
-                    self.service.begin_worker_output_capture(
-                        runtime_id=bound_runtime_id,
-                        attempt_id=bound_attempt_id,
-                        delivery_message_id=bound_message_id,
-                        delivery_generation=bound_delivery_generation,
-                        enrollment_generation=bound_enrollment_generation,
-                        owner_token=bound_owner_token,
-                    )
-                    output_capture_reserved = True
-                    runtime["_worker_output_observer"] = observe_worker_output
-                    runtime["_worker_dispatch_observer"] = observe_worker_dispatch
-                result = await adapter_for_runtime.dispatch(runtime, message)
-            except OwnerPrivateLaunchBlocked as error:
-                owner_private_launch_code = error.code
-                result = RuntimeDispatchResult(
-                    success=False,
-                    state=RuntimeState.FAILED,
-                    error=error.code,
+            if managed_worker and bound_attempt_id:
+                self.service.begin_worker_output_capture(
+                    runtime_id=bound_runtime_id,
+                    attempt_id=bound_attempt_id,
+                    delivery_message_id=bound_message_id,
+                    delivery_generation=bound_delivery_generation,
+                    enrollment_generation=bound_enrollment_generation,
+                    owner_token=bound_owner_token,
                 )
-            except Exception as error:
-                if (
-                    managed_worker
-                    and output_capture_reserved
-                    and not output_terminal_observed
-                    and isinstance(adapter_for_runtime, (ClaudeAdapter, CodexAppServerAdapter))
-                ):
-                    # Cancellation or a replacement generation can retire the
-                    # capture while its provider is returning. Keep that fence;
-                    # failure reporting must still reach dispatch settlement.
-                    with suppress(ConflictError):
-                        observe_worker_output(
-                            WorkerOutputEvent(
-                                native_thread_id=str(runtime.get("native_session_id") or ""),
-                                turn_id="",
-                                item_id="",
-                                kind="turn_end",
-                                status="failed",
-                                complete=False,
-                            )
+                output_capture_reserved = True
+                runtime["_worker_output_observer"] = observe_worker_output
+                runtime["_worker_dispatch_observer"] = observe_worker_dispatch
+            result = await adapter_for_runtime.dispatch(runtime, message)
+        except OwnerPrivateLaunchBlocked as error:
+            owner_private_launch_code = error.code
+            result = RuntimeDispatchResult(
+                success=False,
+                state=RuntimeState.FAILED,
+                error=error.code,
+            )
+        except Exception as error:
+            if (
+                managed_worker
+                and output_capture_reserved
+                and not output_terminal_observed
+                and isinstance(adapter_for_runtime, (ClaudeAdapter, CodexAppServerAdapter))
+            ):
+                # Cancellation or a replacement generation can retire the
+                # capture while its provider is returning. Keep that fence;
+                # failure reporting must still reach dispatch settlement.
+                with suppress(ConflictError):
+                    observe_worker_output(
+                        WorkerOutputEvent(
+                            native_thread_id=str(runtime.get("native_session_id") or ""),
+                            turn_id="",
+                            item_id="",
+                            kind="turn_end",
+                            status="failed",
+                            complete=False,
                         )
-                result = RuntimeDispatchResult(
-                    success=False,
-                    state=RuntimeState.FAILED,
-                    error=_runtime_failure_code(error),
-                    metadata=(
-                        dict(error.metadata) if isinstance(error, RuntimeDispatchPhaseError) else {}
-                    ),
-                )
+                    )
+            result = RuntimeDispatchResult(
+                success=False,
+                state=RuntimeState.FAILED,
+                error=_runtime_failure_code(error),
+                metadata=(
+                    dict(error.metadata) if isinstance(error, RuntimeDispatchPhaseError) else {}
+                ),
+            )
         finally:
             if activity_monitor is not None:
                 activity_monitor.close()
-            if enrollment_broker is not None:
-                await enrollment_broker.close()
-            if ticket_id:
-                (
-                    self.service.revoke_runtime_launch_ticket(ticket_id)
-                    if managed_worker
-                    else self.service.revoke_cao_runtime_launch_ticket(ticket_id)
-                )
-        if owner_private_launch_code:
-            if managed_worker:
-                self.service.release_provider_runtime_probe(
-                    runtime_id,
-                    str(message["id"]),
-                    str(message.get("attempt_id") or ""),
-                )
-            self._block_owner_private_delivery(
-                delivery,
-                expected_state=DeliveryState.DISPATCHED,
-                code=owner_private_launch_code,
-                decision_id=owner_private_decision_id,
+            await self._release_launch(launch)
+        return result, owner_private_launch_code
+
+    def _record_launch_denial(self, launch: _DeliveryLaunch, code: str) -> None:
+        if launch.managed_worker:
+            self.service.release_provider_runtime_probe(
+                launch.runtime_id,
+                str(launch.message["id"]),
+                str(launch.message.get("attempt_id") or ""),
             )
-            return
-        if result.success and managed_worker:
+        self._block_owner_private_delivery(
+            launch.delivery,
+            expected_state=DeliveryState.DISPATCHED,
+            code=code,
+            decision_id=launch.owner_private_decision_id,
+        )
+
+    def _validated_dispatch_result(
+        self, launch: _DeliveryLaunch, result: RuntimeDispatchResult
+    ) -> RuntimeDispatchResult:
+        runtime, ticket_generation = launch.runtime, launch.ticket_generation
+        owner_private_gate = launch.owner_private_gate
+        if result.success and launch.managed_worker:
             enrollment = self.db.fetchone(
                 "SELECT * FROM worker_enrollments WHERE runtime_session_id = ?",
                 (runtime["id"],),
@@ -6548,363 +6614,172 @@ class Dispatcher:
         # Sanitization removes known credentials/locators from values that
         # still need to drive in-memory control flow.  Durable sinks receive
         # the stricter allowlisted summary below, never this object itself.
-        result = RuntimeDispatchResult.model_validate(
+        return RuntimeDispatchResult.model_validate(
             _sanitize_runtime_value(
                 result.model_dump(mode="json"),
-                capability_path=capability_path,
+                capability_path=launch.capability_path,
                 private_workspace=(
                     owner_private_gate.workspace if owner_private_gate is not None else None
                 ),
             )
         )
-        durable_result = _durable_dispatch_summary(result)
-        if result.success and managed_cao:
-            cao_generation = (
-                desktop_attachment_generation if desktop_cao_wake else ticket_generation
-            )
-            if cao_generation is None:
-                return
-            with self.db.transaction() as connection:
-                now = utc_now()
-                current_delivery = connection.execute(
-                    """
-                    SELECT state, generation, owner_token FROM message_deliveries
-                    WHERE message_id = ? AND recipient_id = ? AND runtime_session_id = ?
-                    """,
-                    (delivery["message_id"], delivery["recipient_id"], runtime["id"]),
-                ).fetchone()
-                attachment = connection.execute(
-                    """
-                    SELECT a.id FROM cao_session_attachments AS a
-                    JOIN runtime_sessions AS r ON r.id = a.runtime_session_id
-                    WHERE a.runtime_session_id = ? AND a.state = 'active'
-                      AND a.generation = ? AND a.native_thread_id = ?
-                      AND a.lease_expires_at > ?
-                      AND r.state = 'busy' AND r.lease_expires_at > ?
-                      AND (
-                          ? = 1 OR EXISTS(
-                              SELECT 1 FROM cao_runtime_credentials AS c
-                              WHERE c.attachment_id = a.id AND c.generation = ?
-                                AND c.state = 'active' AND c.expires_at > ?
-                          )
-                      )
-                    """,
-                    (
-                        runtime["id"],
-                        cao_generation,
-                        str(runtime.get("native_session_id") or ""),
-                        now,
-                        now,
-                        1 if desktop_cao_wake else 0,
-                        cao_generation,
-                        now,
-                    ),
-                ).fetchone()
-                acceptable_delivery = (
-                    current_delivery is not None
-                    and int(current_delivery["generation"]) == int(delivery["generation"])
-                    and (
-                        (
-                            current_delivery["state"] == DeliveryState.DISPATCHED.value
-                            and current_delivery["owner_token"] == self.owner_token
-                        )
-                        or current_delivery["state"]
-                        in {
-                            DeliveryState.DELIVERED.value,
-                            DeliveryState.ACKNOWLEDGED.value,
-                            DeliveryState.HANDLED.value,
-                        }
-                    )
-                )
-                if attachment is None or not acceptable_delivery:
-                    return
-                updated_runtime = connection.execute(
-                    """
-                    UPDATE runtime_sessions
-                    SET state = 'waiting', native_session_id = CASE WHEN ? <> '' THEN ? ELSE native_session_id END,
-                        metadata_json = ?, updated_at = ?
-                    WHERE id = ? AND state = 'busy'
-                    """,
-                    (
-                        result.native_session_id,
-                        result.native_session_id,
-                        json.dumps(
-                            durable_runtime_metadata
-                            | {
-                                "last_dispatch": durable_result,
-                                "last_dispatch_message_id": str(message["id"]),
-                            },
-                            ensure_ascii=False,
-                            sort_keys=True,
-                            separators=(",", ":"),
-                        ),
-                        now,
-                        runtime["id"],
-                    ),
-                ).rowcount
-                if updated_runtime != 1:
-                    return
-                if not desktop_cao_wake:
-                    connection.execute(
-                        """
-                        UPDATE cao_runtime_credentials SET state = 'revoked', revoked_at = ?, updated_at = ?
-                        WHERE attachment_id = ? AND generation = ? AND state = 'active'
-                        """,
-                        (now, now, attachment["id"], cao_generation),
-                    )
-                boundary_id = (
-                    str(payload.get("boundary_id") or "") if isinstance(payload, Mapping) else ""
-                )
-                recovery_outcome = "not_required"
-                if (
-                    result.metadata.get("delivery_acceptance") != "queued"
-                    and current_delivery["state"] != DeliveryState.HANDLED.value
-                    and isinstance(payload, Mapping)
-                    and payload.get("action") == "requester_escalation"
-                ):
-                    recovery_outcome = self.service._recover_incomplete_requester_escalation_tx(
-                        connection,
-                        message_id=str(delivery["message_id"]),
-                        recipient_id=str(delivery["recipient_id"]),
-                        delivery_generation=int(delivery["generation"]),
-                    )
-                if (
-                    result.metadata.get("delivery_acceptance") != "queued"
-                    and current_delivery["state"] != DeliveryState.HANDLED.value
-                    and boundary_id
-                ):
-                    recovery_outcome = self.service._recover_incomplete_reasoner_delivery_tx(
-                        connection,
-                        message_id=str(delivery["message_id"]),
-                        recipient_id=str(delivery["recipient_id"]),
-                        delivery_generation=int(delivery["generation"]),
-                        boundary_id=boundary_id,
-                    )
-                if recovery_outcome == "scheduled":
-                    self.service._event(
-                        connection,
-                        "runtime.semantic_recovery_scheduled",
-                        "runtime",
-                        str(runtime["id"]),
-                        "",
-                        {
-                            "message_id": message["id"],
-                            "boundary_id": boundary_id,
-                        },
-                        correlation_id=str(message.get("correlation_id", "")),
-                        causation_id=str(message["id"]),
-                    )
-                elif (
+
+    def _can_settle_delivery(
+        self, current_delivery: sqlite3.Row | None, delivery: Mapping[str, Any]
+    ) -> bool:
+        return (
+            current_delivery is not None
+            and int(current_delivery["generation"]) == int(delivery["generation"])
+            and (
+                (
                     current_delivery["state"] == DeliveryState.DISPATCHED.value
-                    and connection.execute(
-                        """
-                        UPDATE message_deliveries SET state = 'delivered', delivered_at = ?,
-                            lease_until = NULL, owner_token = '', updated_at = ?
-                        WHERE message_id = ? AND recipient_id = ? AND generation = ?
-                          AND state = 'dispatched' AND owner_token = ?
-                        """,
-                        (
-                            now,
-                            now,
-                            delivery["message_id"],
-                            delivery["recipient_id"],
-                            delivery["generation"],
-                            self.owner_token,
-                        ),
-                    ).rowcount
-                    != 1
-                ):
-                    return
-                if recovery_outcome == "not_required":
-                    self.service._event(
-                        connection,
-                        "runtime.message_delivered",
-                        "runtime",
-                        str(runtime["id"]),
-                        "",
-                        {
-                            "message_id": message["id"],
-                            "adapter": runtime["adapter"],
-                            "result": durable_result,
-                        },
-                        correlation_id=str(message.get("correlation_id", "")),
-                        causation_id=str(message["id"]),
-                    )
+                    and current_delivery["owner_token"] == self.owner_token
+                )
+                or current_delivery["state"]
+                in {
+                    DeliveryState.DELIVERED.value,
+                    DeliveryState.ACKNOWLEDGED.value,
+                    DeliveryState.HANDLED.value,
+                }
+            )
+        )
+
+    def _settle_cao_delivery(
+        self, launch: _DeliveryLaunch, result: RuntimeDispatchResult, durable_result: dict[str, Any]
+    ) -> None:
+        runtime, message, delivery = launch.runtime, launch.message, launch.delivery
+        payload = launch.payload
+        desktop_cao_wake = launch.desktop_cao_wake
+        cao_generation = launch.desktop_generation if desktop_cao_wake else launch.ticket_generation
+        if cao_generation is None:
             return
-        if result.success and managed_worker:
-            if ticket_generation is None:
+        with self.db.transaction() as connection:
+            now = utc_now()
+            current_delivery = connection.execute(
+                """
+                SELECT state, generation, owner_token FROM message_deliveries
+                WHERE message_id = ? AND recipient_id = ? AND runtime_session_id = ?
+                """,
+                (delivery["message_id"], delivery["recipient_id"], runtime["id"]),
+            ).fetchone()
+            attachment = connection.execute(
+                """
+                SELECT a.id FROM cao_session_attachments AS a
+                JOIN runtime_sessions AS r ON r.id = a.runtime_session_id
+                WHERE a.runtime_session_id = ? AND a.state = 'active'
+                  AND a.generation = ? AND a.native_thread_id = ?
+                  AND a.lease_expires_at > ?
+                  AND r.state = 'busy' AND r.lease_expires_at > ?
+                  AND (
+                      ? = 1 OR EXISTS(
+                          SELECT 1 FROM cao_runtime_credentials AS c
+                          WHERE c.attachment_id = a.id AND c.generation = ?
+                            AND c.state = 'active' AND c.expires_at > ?
+                      )
+                  )
+                """,
+                (
+                    runtime["id"],
+                    cao_generation,
+                    str(runtime.get("native_session_id") or ""),
+                    now,
+                    now,
+                    1 if desktop_cao_wake else 0,
+                    cao_generation,
+                    now,
+                ),
+            ).fetchone()
+            acceptable_delivery = self._can_settle_delivery(current_delivery, delivery)
+            if attachment is None or not acceptable_delivery:
                 return
-
-            from .errors import ControlPlaneError
-            from .instruction_review import reviewed_command
-
-            def settle(service: ControlPlane, actor: dict[str, Any], *, source: str, check: str = "run") -> None:
-                with self.db.transaction() as connection:
-                    now = utc_now()
-                    current_delivery = connection.execute(
-                        """
-                        SELECT state, generation, owner_token
-                        FROM message_deliveries
-                        WHERE message_id = ? AND recipient_id = ?
-                          AND runtime_session_id = ?
-                        """,
-                        (
-                            delivery["message_id"],
-                            actor["id"],
-                            runtime["id"],
-                        ),
-                    ).fetchone()
-                    current_enrollment = connection.execute(
-                        """
-                        SELECT id FROM worker_enrollments
-                        WHERE runtime_session_id = ? AND state = 'ready'
-                          AND generation = ?
-                        """,
-                        (runtime["id"], ticket_generation),
-                    ).fetchone()
-                    acceptable_delivery = (
-                        current_delivery is not None
-                        and int(current_delivery["generation"]) == int(delivery["generation"])
-                        and (
-                            (
-                                current_delivery["state"] == DeliveryState.DISPATCHED.value
-                                and current_delivery["owner_token"] == self.owner_token
-                            )
-                            or current_delivery["state"]
-                            in {
-                                DeliveryState.DELIVERED.value,
-                                DeliveryState.ACKNOWLEDGED.value,
-                                DeliveryState.HANDLED.value,
-                            }
-                        )
-                    )
-                    if current_enrollment is None or not acceptable_delivery:
-                        return
-                    if not self._quiesce_worker_runtime_tx(
-                        connection, runtime_id=str(runtime["id"]),
-                        enrollment_id=str(current_enrollment["id"]), generation=ticket_generation,
-                        native_session_id=result.native_session_id,
-                        metadata=durable_runtime_metadata | {
-                            "last_dispatch": durable_result, "last_dispatch_message_id": source,
-                        },
-                    ):
-                        return
-                    if current_delivery["state"] == DeliveryState.DISPATCHED.value:
-                        updated = connection.execute(
-                            """
-                            UPDATE message_deliveries
-                            SET state = ?, delivered_at = ?, lease_until = NULL,
-                                owner_token = '', updated_at = ?
-                            WHERE message_id = ? AND recipient_id = ?
-                              AND generation = ? AND state = ? AND owner_token = ?
-                            """,
-                            (
-                                DeliveryState.DELIVERED.value,
-                                now,
-                                now,
-                                delivery["message_id"],
-                                actor["id"],
-                                delivery["generation"],
-                                DeliveryState.DISPATCHED.value,
-                                self.owner_token,
-                            ),
-                        ).rowcount
-                        if updated != 1:
-                            return
-                    service._event(
-                        connection,
-                        "runtime.message_delivered",
-                        "runtime",
-                        str(runtime["id"]),
-                        "",
-                        {
-                            "message_id": message["id"],
-                            "adapter": runtime["adapter"],
-                            "result": durable_result,
-                        },
-                        correlation_id=str(message.get("correlation_id", "")),
-                        causation_id=source,
-                    )
-                    service._advance_completed_worker_delivery_lane_tx(
-                        connection,
-                        runtime_id=str(runtime["id"]),
-                        attempt_id=str(message.get("attempt_id") or ""),
-                        delivery_message_id=source,
-                    )
-                    service._finalize_worker_output_capture_tx(
-                        connection, submission_check=check,
-                        runtime_id=str(runtime["id"]),
-                        attempt_id=str(message.get("attempt_id") or ""),
-                        delivery_message_id=source,
-                    )
-                    service._reconcile_completed_worker_turn_tx(
-                        connection,
-                        runtime_id=str(runtime["id"]),
-                        attempt_id=str(message.get("attempt_id") or ""),
-                        delivery_message_id=source,
-                    )
-                    service._mark_provider_runtime_probe_unknown_tx(connection, str(runtime["id"]))
-                    service._reconcile_terminal_headless_delivery_lanes_tx(
-                        connection,
-                        runtime_id=str(runtime["id"]),
-                    )
-
-            # Only replay the fenced settlement, never the provider turn.
-            worker = {"id": str(delivery["recipient_id"])}
-            try:
-                await asyncio.to_thread(reviewed_command(settle), self.service, worker, source=message["id"])
-            except ControlPlaneError as error:
-                reason = (error.details or {}).get("reason_code") or "revision_not_admitted"
-                settle(self.service, worker, source=message["id"], check=reason)
-            return
-        if result.success:
-            with self.db.transaction() as connection:
-                now = utc_now()
+            updated_runtime = connection.execute(
+                """
+                UPDATE runtime_sessions
+                SET state = 'waiting', native_session_id = CASE WHEN ? <> '' THEN ? ELSE native_session_id END,
+                    metadata_json = ?, updated_at = ?
+                WHERE id = ? AND state = 'busy'
+                """,
+                (
+                    result.native_session_id,
+                    result.native_session_id,
+                    launch.metadata_json(durable_result),
+                    now,
+                    runtime["id"],
+                ),
+            ).rowcount
+            if updated_runtime != 1:
+                return
+            if not desktop_cao_wake:
                 connection.execute(
                     """
-                    UPDATE runtime_sessions
-                    SET native_session_id = CASE WHEN ? <> '' THEN ? ELSE native_session_id END,
-                        metadata_json = ?, updated_at = ?
-                    WHERE id = ?
+                    UPDATE cao_runtime_credentials SET state = 'revoked', revoked_at = ?, updated_at = ?
+                    WHERE attachment_id = ? AND generation = ? AND state = 'active'
                     """,
-                    (
-                        result.native_session_id,
-                        result.native_session_id,
-                        json.dumps(
-                            durable_runtime_metadata
-                            | {
-                                "last_dispatch": durable_result,
-                                "last_dispatch_message_id": str(message["id"]),
-                            },
-                            ensure_ascii=False,
-                            sort_keys=True,
-                            separators=(",", ":"),
-                        ),
-                        now,
-                        runtime["id"],
-                    ),
+                    (now, now, attachment["id"], cao_generation),
                 )
-                updated = connection.execute(
+            boundary_id = (
+                str(payload.get("boundary_id") or "") if isinstance(payload, Mapping) else ""
+            )
+            recovery_outcome = "not_required"
+            needs_recovery_check = (
+                result.metadata.get("delivery_acceptance") != "queued"
+                and current_delivery["state"] != DeliveryState.HANDLED.value
+            )
+            if (
+                needs_recovery_check
+                and isinstance(payload, Mapping)
+                and payload.get("action") == "requester_escalation"
+            ):
+                recovery_outcome = self.service._recover_incomplete_requester_escalation_tx(
+                    connection,
+                    message_id=str(delivery["message_id"]),
+                    recipient_id=str(delivery["recipient_id"]),
+                    delivery_generation=int(delivery["generation"]),
+                )
+            if needs_recovery_check and boundary_id:
+                recovery_outcome = self.service._recover_incomplete_reasoner_delivery_tx(
+                    connection,
+                    message_id=str(delivery["message_id"]),
+                    recipient_id=str(delivery["recipient_id"]),
+                    delivery_generation=int(delivery["generation"]),
+                    boundary_id=boundary_id,
+                )
+            if recovery_outcome == "scheduled":
+                self.service._event(
+                    connection,
+                    "runtime.semantic_recovery_scheduled",
+                    "runtime",
+                    str(runtime["id"]),
+                    "",
+                    {
+                        "message_id": message["id"],
+                        "boundary_id": boundary_id,
+                    },
+                    correlation_id=str(message.get("correlation_id", "")),
+                    causation_id=str(message["id"]),
+                )
+            elif (
+                current_delivery["state"] == DeliveryState.DISPATCHED.value
+                and connection.execute(
                     """
-                    UPDATE message_deliveries
-                    SET state = ?, delivered_at = ?, lease_until = NULL,
-                        owner_token = '', updated_at = ?
-                    WHERE message_id = ? AND recipient_id = ?
-                      AND generation = ? AND state = ? AND owner_token = ?
+                    UPDATE message_deliveries SET state = 'delivered', delivered_at = ?,
+                        lease_until = NULL, owner_token = '', updated_at = ?
+                    WHERE message_id = ? AND recipient_id = ? AND generation = ?
+                      AND state = 'dispatched' AND owner_token = ?
                     """,
                     (
-                        DeliveryState.DELIVERED.value,
                         now,
                         now,
                         delivery["message_id"],
                         delivery["recipient_id"],
                         delivery["generation"],
-                        DeliveryState.DISPATCHED.value,
                         self.owner_token,
                     ),
                 ).rowcount
-                if updated != 1:
-                    return
+                != 1
+            ):
+                return
+            if recovery_outcome == "not_required":
                 self.service._event(
                     connection,
                     "runtime.message_delivered",
@@ -6919,7 +6794,186 @@ class Dispatcher:
                     correlation_id=str(message.get("correlation_id", "")),
                     causation_id=str(message["id"]),
                 )
+
+    async def _settle_worker_delivery(
+        self, launch: _DeliveryLaunch, result: RuntimeDispatchResult, durable_result: dict[str, Any]
+    ) -> None:
+        runtime, message, delivery = launch.runtime, launch.message, launch.delivery
+        durable_runtime_metadata = launch.durable_runtime_metadata
+        ticket_generation = launch.ticket_generation
+        if ticket_generation is None:
             return
+
+        from .errors import ControlPlaneError
+        from .instruction_review import reviewed_command
+
+        def settle(service: ControlPlane, actor: dict[str, Any], *, source: str, check: str = "run") -> None:
+            with self.db.transaction() as connection:
+                now = utc_now()
+                current_delivery = connection.execute(
+                    """
+                    SELECT state, generation, owner_token
+                    FROM message_deliveries
+                    WHERE message_id = ? AND recipient_id = ?
+                      AND runtime_session_id = ?
+                    """,
+                    (
+                        delivery["message_id"],
+                        actor["id"],
+                        runtime["id"],
+                    ),
+                ).fetchone()
+                current_enrollment = connection.execute(
+                    """
+                    SELECT id FROM worker_enrollments
+                    WHERE runtime_session_id = ? AND state = 'ready'
+                      AND generation = ?
+                    """,
+                    (runtime["id"], ticket_generation),
+                ).fetchone()
+                acceptable_delivery = self._can_settle_delivery(current_delivery, delivery)
+                if current_enrollment is None or not acceptable_delivery:
+                    return
+                if not self._quiesce_worker_runtime_tx(
+                    connection, runtime_id=str(runtime["id"]),
+                    enrollment_id=str(current_enrollment["id"]), generation=ticket_generation,
+                    native_session_id=result.native_session_id,
+                    metadata=durable_runtime_metadata | {
+                        "last_dispatch": durable_result, "last_dispatch_message_id": source,
+                    },
+                ):
+                    return
+                if current_delivery["state"] == DeliveryState.DISPATCHED.value:
+                    updated = connection.execute(
+                        """
+                        UPDATE message_deliveries
+                        SET state = ?, delivered_at = ?, lease_until = NULL,
+                            owner_token = '', updated_at = ?
+                        WHERE message_id = ? AND recipient_id = ?
+                          AND generation = ? AND state = ? AND owner_token = ?
+                        """,
+                        (
+                            DeliveryState.DELIVERED.value,
+                            now,
+                            now,
+                            delivery["message_id"],
+                            actor["id"],
+                            delivery["generation"],
+                            DeliveryState.DISPATCHED.value,
+                            self.owner_token,
+                        ),
+                    ).rowcount
+                    if updated != 1:
+                        return
+                service._event(
+                    connection,
+                    "runtime.message_delivered",
+                    "runtime",
+                    str(runtime["id"]),
+                    "",
+                    {
+                        "message_id": message["id"],
+                        "adapter": runtime["adapter"],
+                        "result": durable_result,
+                    },
+                    correlation_id=str(message.get("correlation_id", "")),
+                    causation_id=source,
+                )
+                service._advance_completed_worker_delivery_lane_tx(
+                    connection,
+                    runtime_id=str(runtime["id"]),
+                    attempt_id=str(message.get("attempt_id") or ""),
+                    delivery_message_id=source,
+                )
+                service._finalize_worker_output_capture_tx(
+                    connection, submission_check=check,
+                    runtime_id=str(runtime["id"]),
+                    attempt_id=str(message.get("attempt_id") or ""),
+                    delivery_message_id=source,
+                )
+                service._reconcile_completed_worker_turn_tx(
+                    connection,
+                    runtime_id=str(runtime["id"]),
+                    attempt_id=str(message.get("attempt_id") or ""),
+                    delivery_message_id=source,
+                )
+                service._mark_provider_runtime_probe_unknown_tx(connection, str(runtime["id"]))
+                service._reconcile_terminal_headless_delivery_lanes_tx(
+                    connection,
+                    runtime_id=str(runtime["id"]),
+                )
+
+        # Only replay the fenced settlement, never the provider turn.
+        worker = {"id": str(delivery["recipient_id"])}
+        try:
+            await asyncio.to_thread(reviewed_command(settle), self.service, worker, source=message["id"])
+        except ControlPlaneError as error:
+            reason = (error.details or {}).get("reason_code") or "revision_not_admitted"
+            settle(self.service, worker, source=message["id"], check=reason)
+
+    def _settle_unmanaged_delivery(
+        self, launch: _DeliveryLaunch, result: RuntimeDispatchResult, durable_result: dict[str, Any]
+    ) -> None:
+        runtime, message, delivery = launch.runtime, launch.message, launch.delivery
+        with self.db.transaction() as connection:
+            now = utc_now()
+            connection.execute(
+                """
+                UPDATE runtime_sessions
+                SET native_session_id = CASE WHEN ? <> '' THEN ? ELSE native_session_id END,
+                    metadata_json = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    result.native_session_id,
+                    result.native_session_id,
+                    launch.metadata_json(durable_result),
+                    now,
+                    runtime["id"],
+                ),
+            )
+            updated = connection.execute(
+                """
+                UPDATE message_deliveries
+                SET state = ?, delivered_at = ?, lease_until = NULL,
+                    owner_token = '', updated_at = ?
+                WHERE message_id = ? AND recipient_id = ?
+                  AND generation = ? AND state = ? AND owner_token = ?
+                """,
+                (
+                    DeliveryState.DELIVERED.value,
+                    now,
+                    now,
+                    delivery["message_id"],
+                    delivery["recipient_id"],
+                    delivery["generation"],
+                    DeliveryState.DISPATCHED.value,
+                    self.owner_token,
+                ),
+            ).rowcount
+            if updated != 1:
+                return
+            self.service._event(
+                connection,
+                "runtime.message_delivered",
+                "runtime",
+                str(runtime["id"]),
+                "",
+                {
+                    "message_id": message["id"],
+                    "adapter": runtime["adapter"],
+                    "result": durable_result,
+                },
+                correlation_id=str(message.get("correlation_id", "")),
+                causation_id=str(message["id"]),
+            )
+
+    def _settle_dispatch_failure(
+        self, launch: _DeliveryLaunch, result: RuntimeDispatchResult, durable_result: dict[str, Any]
+    ) -> None:
+        runtime, delivery = launch.runtime, launch.delivery
+        managed_worker, managed_cao = launch.managed_worker, launch.managed_cao
+        ticket_id, ticket_generation = launch.ticket_id, launch.ticket_generation
         with self.db.transaction() as connection:
             if managed_worker:
                 current = connection.execute(
@@ -6936,16 +6990,7 @@ class Dispatcher:
                 WHERE id = ?
                 """,
                 (
-                    json.dumps(
-                        durable_runtime_metadata
-                        | {
-                            "last_dispatch": durable_result,
-                            "last_dispatch_message_id": str(message["id"]),
-                        },
-                        ensure_ascii=False,
-                        sort_keys=True,
-                        separators=(",", ":"),
-                    ),
+                    launch.metadata_json(durable_result),
                     utc_now(),
                     runtime["id"],
                 ),
@@ -6972,12 +7017,12 @@ class Dispatcher:
             )
             return
         if (
-            desktop_cao_wake
+            launch.desktop_cao_wake
             and _runtime_failure_code(result.error) == "desktop_wake_pre_start_unavailable"
             and self._retry_unstarted_desktop_cao_delivery(
                 delivery,
                 runtime_id=str(runtime["id"]),
-                attachment_generation=desktop_attachment_generation,
+                attachment_generation=launch.desktop_generation,
             )
         ):
             # A direct Desktop socket failure happened before ``turn/start``.
@@ -6986,81 +7031,40 @@ class Dispatcher:
             # outage into the very permanent orphan it is meant to recover.
             return
         if managed_worker:
-            failure_code = str(durable_result["diagnostics"]["failure_code"])
-            if result.metadata.get("delivery_acceptance") == "not_submitted":
-                marked_not_submitted = self._mark_delivery_not_submitted(
-                    delivery,
-                    error_code=failure_code,
-                    dispatch_phase=result.metadata.get("dispatch_phase"),
-                )
-                if not marked_not_submitted:
-                    return
-                with self.db.transaction() as connection:
-                    self.service.fail_runtime_enrollment(
-                        str(runtime["id"]),
-                        reason=failure_code,
-                        _connection=connection,
-                    )
-                    self.service.recover_terminal_worker_attempt(
-                        str(runtime["id"]),
-                        reason="runtime_dispatch_failed",
-                        _connection=connection,
-                    )
-                return
-            if failure_code == "runtime_provider_rate_limited":
-                self.service.fail_runtime_enrollment_and_recover_provider_rate_limit(
-                    str(runtime["id"]),
-                    delivery=delivery,
-                    owner_token=self.owner_token,
-                    provider_reset_at=result.metadata.get("provider_reset_at", 0),
-                )
-                return
-            self._mark_delivery_unknown(
-                delivery,
-                error_code=result.error,
+            self._settle_worker_failure(launch, result, durable_result)
+            return
+        self._mark_delivery_unknown(
+            delivery,
+            error_code=result.error,
+        )
+        if managed_cao:
+            self.service.fail_cao_session_attachment(
+                str(runtime["id"]),
+                reason=_runtime_failure_code(result.error),
             )
-            # Provider handoff occurred and the Delivery outcome is unknown.
-            # Keep the exact half-open tuple fenced until an authoritative
-            # report or outcome resolution arrives; reopening here would let
-            # a second Assignment amplify an uncertain external effect.
+        else:
             with self.db.transaction() as connection:
-                retired = connection.execute(
-                    """SELECT enrollment.id AS enrollment_id
-                       FROM attempts attempt JOIN work_items work ON work.id = attempt.work_item_id
-                       JOIN message_deliveries delivery ON delivery.message_id = ?
-                         AND delivery.recipient_id = attempt.worker_id
-                         AND delivery.runtime_session_id = attempt.runtime_session_id
-                       JOIN worker_enrollments enrollment ON enrollment.runtime_session_id = attempt.runtime_session_id
-                       WHERE attempt.id = ? AND attempt.runtime_session_id = ?
-                         AND delivery.generation = ? AND delivery.state IN ('delivered', 'acknowledged', 'handled')
-                         AND enrollment.state = 'ready' AND enrollment.generation = ?
-                         AND (work.state IN ('completed', 'canceled', 'failed')
-                              OR attempt.state IN ('completed', 'canceled', 'failed'))""",
-                    (message["id"], message.get("attempt_id"), runtime["id"], delivery["generation"], ticket_generation),
-                ).fetchone()
-                if retired is not None and ticket_generation is not None:
-                    quiesced = self._quiesce_worker_runtime_tx(
-                        connection, runtime_id=str(runtime["id"]),
-                        enrollment_id=str(retired["enrollment_id"]), generation=ticket_generation,
-                        native_session_id=result.native_session_id,
-                        metadata=durable_runtime_metadata | {
-                            "last_dispatch": durable_result, "last_dispatch_message_id": str(message["id"]),
-                        },
-                    )
-                    if quiesced:
-                        self.service._event(
-                            connection, "runtime.retired_worker_dispatch_failed", "attempt",
-                            str(message["attempt_id"]), "", {"message_id": str(message["id"]),
-                            "failure_code": failure_code}, causation_id=str(message["id"]),
-                        )
-                        self.service._finalize_worker_output_capture_tx(
-                            connection, runtime_id=str(runtime["id"]),
-                            attempt_id=str(message["attempt_id"]), delivery_message_id=str(message["id"]),
-                        )
-                        self.service._reconcile_terminal_headless_delivery_lanes_tx(
-                            connection, runtime_id=str(runtime["id"]),
-                        )
-                    return
+                connection.execute(
+                    "UPDATE runtime_sessions SET state = ?, updated_at = ? WHERE id = ?",
+                    (result.state.value, utc_now(), runtime["id"]),
+                )
+
+    def _settle_worker_failure(
+        self, launch: _DeliveryLaunch, result: RuntimeDispatchResult, durable_result: dict[str, Any]
+    ) -> None:
+        runtime, message, delivery = launch.runtime, launch.message, launch.delivery
+        durable_runtime_metadata = launch.durable_runtime_metadata
+        ticket_generation = launch.ticket_generation
+        failure_code = str(durable_result["diagnostics"]["failure_code"])
+        if result.metadata.get("delivery_acceptance") == "not_submitted":
+            marked_not_submitted = self._mark_delivery_not_submitted(
+                delivery,
+                error_code=failure_code,
+                dispatch_phase=result.metadata.get("dispatch_phase"),
+            )
+            if not marked_not_submitted:
+                return
+            with self.db.transaction() as connection:
                 self.service.fail_runtime_enrollment(
                     str(runtime["id"]),
                     reason=failure_code,
@@ -7068,32 +7072,78 @@ class Dispatcher:
                 )
                 self.service.recover_terminal_worker_attempt(
                     str(runtime["id"]),
-                    reason=(
-                        "worker_inactive_timeout"
-                        if failure_code == "worker_inactive_timeout"
-                        else "runtime_dispatch_failed"
-                    ),
+                    reason="runtime_dispatch_failed",
                     _connection=connection,
                 )
-        elif managed_cao:
-            self._mark_delivery_unknown(
-                delivery,
-                error_code=result.error,
-            )
-            self.service.fail_cao_session_attachment(
+            return
+        if failure_code == "runtime_provider_rate_limited":
+            self.service.fail_runtime_enrollment_and_recover_provider_rate_limit(
                 str(runtime["id"]),
-                reason=_runtime_failure_code(result.error),
+                delivery=delivery,
+                owner_token=self.owner_token,
+                provider_reset_at=result.metadata.get("provider_reset_at", 0),
             )
-        else:
-            self._mark_delivery_unknown(
-                delivery,
-                error_code=result.error,
-            )
-            with self.db.transaction() as connection:
-                connection.execute(
-                    "UPDATE runtime_sessions SET state = ?, updated_at = ? WHERE id = ?",
-                    (result.state.value, utc_now(), runtime["id"]),
+            return
+        self._mark_delivery_unknown(
+            delivery,
+            error_code=result.error,
+        )
+        # Provider handoff occurred and the Delivery outcome is unknown.
+        # Keep the exact half-open tuple fenced until an authoritative
+        # report or outcome resolution arrives; reopening here would let
+        # a second Assignment amplify an uncertain external effect.
+        with self.db.transaction() as connection:
+            retired = connection.execute(
+                """SELECT enrollment.id AS enrollment_id
+                   FROM attempts attempt JOIN work_items work ON work.id = attempt.work_item_id
+                   JOIN message_deliveries delivery ON delivery.message_id = ?
+                     AND delivery.recipient_id = attempt.worker_id
+                     AND delivery.runtime_session_id = attempt.runtime_session_id
+                   JOIN worker_enrollments enrollment ON enrollment.runtime_session_id = attempt.runtime_session_id
+                   WHERE attempt.id = ? AND attempt.runtime_session_id = ?
+                     AND delivery.generation = ? AND delivery.state IN ('delivered', 'acknowledged', 'handled')
+                     AND enrollment.state = 'ready' AND enrollment.generation = ?
+                     AND (work.state IN ('completed', 'canceled', 'failed')
+                          OR attempt.state IN ('completed', 'canceled', 'failed'))""",
+                (message["id"], message.get("attempt_id"), runtime["id"], delivery["generation"], ticket_generation),
+            ).fetchone()
+            if retired is not None and ticket_generation is not None:
+                quiesced = self._quiesce_worker_runtime_tx(
+                    connection, runtime_id=str(runtime["id"]),
+                    enrollment_id=str(retired["enrollment_id"]), generation=ticket_generation,
+                    native_session_id=result.native_session_id,
+                    metadata=durable_runtime_metadata | {
+                        "last_dispatch": durable_result, "last_dispatch_message_id": str(message["id"]),
+                    },
                 )
+                if quiesced:
+                    self.service._event(
+                        connection, "runtime.retired_worker_dispatch_failed", "attempt",
+                        str(message["attempt_id"]), "", {"message_id": str(message["id"]),
+                        "failure_code": failure_code}, causation_id=str(message["id"]),
+                    )
+                    self.service._finalize_worker_output_capture_tx(
+                        connection, runtime_id=str(runtime["id"]),
+                        attempt_id=str(message["attempt_id"]), delivery_message_id=str(message["id"]),
+                    )
+                    self.service._reconcile_terminal_headless_delivery_lanes_tx(
+                        connection, runtime_id=str(runtime["id"]),
+                    )
+                return
+            self.service.fail_runtime_enrollment(
+                str(runtime["id"]),
+                reason=failure_code,
+                _connection=connection,
+            )
+            self.service.recover_terminal_worker_attempt(
+                str(runtime["id"]),
+                reason=(
+                    "worker_inactive_timeout"
+                    if failure_code == "worker_inactive_timeout"
+                    else "runtime_dispatch_failed"
+                ),
+                _connection=connection,
+            )
 
     def _finish_delivery(
         self,

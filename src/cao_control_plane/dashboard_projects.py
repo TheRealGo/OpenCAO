@@ -122,7 +122,37 @@ def public_goals(
         if "display_ref" in w
     }
     goals = _validated_goals(values, workers)
+    _bind_finish_status(goals, groups)
     return {"shared_goals": goals} if goals else {}
+
+
+def _bind_finish_status(
+    goals: list[dict[str, Any]], groups: Mapping[str, list[dict[str, Any]]]
+) -> None:
+    """Bind only the candidate status inputs, never report text, clocks or unrelated cards."""
+    if not goals:
+        return
+    statuses = {}
+    for category in ("ready", "working", "cao_processing", "user_confirmation",
+                     "stopped_or_failed", "inactive_workers"):
+        for worker in groups.get(category, []):
+            if "display_ref" not in worker:
+                continue
+            tasks = [
+                [task.get(key) for key in (
+                    "state", "attempt_state", "latest_cao_review_decision",
+                    "pending_supervisor_boundary", "recovery_action", "requester_decision",
+                )]
+                for task in worker.get("current_work_items", [])
+            ]
+            statuses[worker["display_ref"]] = [
+                category, worker.get("purpose_status"), worker.get("purpose_supervision_state"),
+                worker.get("attention_reason"), sorted(tasks, key=canonical_sha256),
+            ]
+    for goal in goals:
+        if "finish_ref" in goal:
+            relevant = {ref: statuses.get(ref) for ref in _members(goal)}
+            goal["finish_ref"] = canonical_sha256([goal["finish_ref"], relevant])
 
 
 def _validated_goals(values: object, workers: set[str]) -> list[dict[str, Any]]:
@@ -265,7 +295,29 @@ def matches_goal_finish_tx(
     refs = _worker_refs(principals)
     if not selected.issubset(refs):
         return False
-    for goal in _goals_tx(connection, scopes, refs):
-        if goal.get("finish_ref") == finish_ref:
-            return {refs[t] for t in selected} <= _members(goal)
-    return False
+    selected_refs = {refs[t] for t in selected}
+    candidates = [
+        goal for goal in _goals_tx(connection, scopes, refs)
+        if "finish_ref" in goal and selected_refs <= _members(goal)
+    ]
+    if not candidates:
+        return False
+
+    # Rebuild the same public status fields inside this write transaction.
+    from .dashboard import build_operator_view
+    from .projection import (
+        _operator_visible_work_ids,
+        _operator_workers_projection,
+        project_work_items_from_connection,
+    )
+
+    members = set().union(*(_members(goal) for goal in candidates))
+    display = {principal: refs[t] for t, principal in principals.items() if refs[t] in members}
+    workers = _operator_workers_projection(connection, principal_ids=set(display))
+    for worker in workers:
+        worker["display_ref"] = display[worker["principal_id"]]
+    indexes = _operator_visible_work_ids(connection, list(display))
+    work = project_work_items_from_connection(connection, work_ids=list(indexes))
+    view = build_operator_view({"operator_workers": workers, "work_items": work})
+    _bind_finish_status(candidates, view)
+    return any(goal["finish_ref"] == finish_ref for goal in candidates)

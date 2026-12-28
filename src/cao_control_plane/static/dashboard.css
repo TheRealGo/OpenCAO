@@ -653,6 +653,8 @@ h1 span {
 
 .goal-cleanup { display: inline-flex; flex-direction: column; align-items: center; gap: .25rem; }
 .goal-finish { color: var(--accent); background: var(--panel); border-color: currentColor; }
+#goal-selection { display: flex; flex-wrap: wrap; gap: .5rem; margin-block: .75rem; }
+#goal-selection button { min-height: 2.75rem; padding-inline: .65rem; }
 #goal-candidates { max-height: 32dvh; overflow: auto; }
 #request-form #goal-candidates label {
   display: flex;

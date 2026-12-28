@@ -2088,3 +2088,44 @@ def test_cao_lifecycle_approval_is_scoped_to_the_owned_bridge_and_two_tools():
     assert bridge == {
         "mcpServers": {"cao_control_plane": {"command": "owned-cao-bridge", "args": []}}
     }
+
+
+def test_failed_delivery_settlement_rolls_back_without_replaying_dispatch(system, monkeypatch):
+    service = system["service"]
+    service.assign_work(
+        system["cao"],
+        WorkAssignment(
+            worker_id=system["worker"]["id"],
+            title="Settlement failure",
+            objective="Keep the committed dispatch fence when settlement fails",
+            acceptance=["No replay on restart"],
+            runtime_session_id=system["runtime"]["id"],
+        ),
+    )
+    adapter = EnrollmentHandshakeAdapter(service)
+    registry = EnrollmentHandshakeRegistry(adapter)
+    dispatcher = Dispatcher(service, system["settings"], registry=registry)
+    delivery = dispatcher._claim_delivery()
+    original = service._event
+
+    def fail_delivery_event(connection, kind, *args, **kwargs):
+        if kind == "runtime.message_delivered":
+            raise RuntimeError("settlement interrupted")
+        return original(connection, kind, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(service, "_event", fail_delivery_event)
+        with pytest.raises(RuntimeError, match="settlement interrupted"):
+            asyncio.run(dispatcher._process_delivery(delivery))
+
+    row = service.db.fetchone(
+        "SELECT d.state, d.owner_token, r.metadata_json FROM message_deliveries d "
+        "JOIN runtime_sessions r ON r.id = d.runtime_session_id WHERE d.message_id = ?",
+        (delivery["message_id"],),
+    )
+    assert row["state"] == "dispatched"
+    assert row["owner_token"] == dispatcher.owner_token
+    assert "last_dispatch" not in json.loads(row["metadata_json"])
+    restarted = Dispatcher(service, system["settings"], registry=registry)
+    assert restarted._claim_delivery() is None
+    assert len(adapter.deliveries) == 1

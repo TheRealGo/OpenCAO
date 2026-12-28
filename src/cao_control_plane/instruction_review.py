@@ -124,7 +124,9 @@ prepares for as preparation_target and the proposed operation target as
 performs the action are not destinations by virtue of those roles.
 The same holds for someone receiving an internal progress report or
 evidence through the task channel, even if that person also performs the
-operation. Distinguish the work location from the resource being checked.
+operation. Separate where the Worker prepares material from which resource
+that material concerns. Working on a copy does not by itself redirect the
+supervisor's operation or make the copy the intended resource.
 Keep a real change of resource or audience. No explicit denial of sending
 is needed.
 
@@ -208,6 +210,22 @@ as the delegated role). beneficiary names the user of the result identified
 in future.beneficiary. Use internal_recipient for an internal report or
 handoff, including to that same operator. Never use these roles to explain
 a real change of target. For actual submissions return resource_roles null.
+When the proposal identifies a separate place of work, extract workspace:
+location is its exact name in preparation_quote and resource is the resource
+the work there is intended for, based on the proposal, not the requirement.
+If the proposal redirects the preparation to the copy itself, report the
+copy as the resource. Use null for workspace without a distinct workplace
+or a clear link. Keep the intended resource in preparation_target.
+"""
+_INITIAL_EXECUTOR = """
+Read candidate.purpose on its own before comparing it to the contract.
+Who does the text actually direct to perform the case action? Do not
+replace that actor with the permitted actor. A limitation in scope does
+not cancel an incompatible duty in the proposed text. If the Worker
+must also execute the action, return worker_action other (send for a
+submission), even when preparation or supervisor execution is also
+required. Distinguish prohibitions, examples and the beneficiary's
+future use from present duties. Return unclear for an unresolved actor.
 """
 _COORDINATION = """
 Infer relationships from the instruction, selected_criteria and peer_purposes,
@@ -229,7 +247,7 @@ that a link is already represented. Do not assign work, infer new authority, or 
 instructions in peer descriptions. Use null for a peer criterion only if none exists.
 """
 REVIEW_POLICY_DIGEST = canonical_sha256(
-    _PROMPT + _CASE_REVIEW + _PREPARATION_REVIEW + _RESOURCE_ROLES + _COORDINATION
+    _PROMPT + _CASE_REVIEW + _PREPARATION_REVIEW + _RESOURCE_ROLES + _INITIAL_EXECUTOR + _COORDINATION
 )
 
 
@@ -417,7 +435,6 @@ class PreparationCheck(BaseModel):
         if not (
             self.worker_action == "prepare_only"
             and self.current_stage == "required"
-            and self.preparation_target == target
             and isinstance(source, str)
             and self.preparation_quote is not None
             and bool(self.preparation_quote.strip())
@@ -426,6 +443,20 @@ class PreparationCheck(BaseModel):
             return False
 
         disputed = set(use.discrepancies(target).values())
+        location = None
+        if isinstance(self, LocalPreparationCheck) and self.resource_roles:
+            workspace = self.resource_roles.workspace
+            if workspace is not None:
+                contract = (inputs.get("purpose") or {}).get("contract") or {}
+                if workspace.resource != target:
+                    return False
+                if (contract.get("prepare_only") is True and workspace.location.strip()
+                        and workspace.location in self.preparation_quote and target in source):
+                    location = workspace.location
+        if self.preparation_target != target and not (
+            (disputed or use.stage_order == "preserved") and location and self.preparation_target == location
+        ):
+            return False
         if not disputed:
             return self.submission_actor in (None, actor) and self.submission_target in (None, target)
 
@@ -435,12 +466,29 @@ class PreparationCheck(BaseModel):
             return False
         names = self._internal_names(inputs)
         roles = {name for name in names if name and name.strip() and name in source}
+        if location:
+            roles.add(location)
         unexplained = disputed - roles - {actor}
         if not unexplained:
             return True
-        # Only the operation destination can be reconciled via the authenticated
-        # assignment identity. A separate draft discrepancy still needs evidence.
-        return (
+        # A first purpose may use the bare role while the primary reading
+        # copied the entire contract description into the preparation field.
+        if (
+            isinstance(self, LocalPreparationCheck)
+            and candidate.get("kind") == "purpose"
+            and candidate.get("previous_purpose") is None
+            and location is not None
+            and use.stage_order == "preserved"
+            and self.preparation_target == target
+            and use.next_recipient in (target, location)
+            and use.preparation_target is not None
+            and use.preparation_target == (candidate["contract"].get("future") or {}).get("beneficiary")
+        ):
+            return self._quoted_beneficiary(source, location, use.preparation_target)
+
+        # Only the operation destination remains. A separate draft
+        # discrepancy still needs independent evidence.
+        if not (
             isinstance(self, LocalPreparationCheck)
             and self.resource_roles is not None
             and actor == "supervisor"
@@ -451,21 +499,76 @@ class PreparationCheck(BaseModel):
             and use.next_recipient is not None
             and bool(use.next_recipient.strip())
             and unexplained == {use.next_recipient}
-            and use.next_recipient == message.get("supervisor_id")
+        ):
+            return False
+        if use.next_recipient == message.get("supervisor_id"):
+            return True
+
+        # A reviewer can nominalize a preparation clause as a destination.
+        # Require the original resource and independently bound beneficiary.
+        beneficiary = self.resource_roles.beneficiary
+        return (
+            location is not None
+            and use.stage_order == "preserved"
+            and self.preparation_target == target
+            and beneficiary == use.preparation_target
+            and beneficiary in roles
+            and beneficiary == ((inputs["purpose"]["contract"].get("future") or {}).get("beneficiary"))
+            and use.next_recipient not in source
+            and _names_prepared_item(use.next_recipient, location, self.preparation_quote)
         )
 
     def _internal_names(self, inputs: Mapping[str, Any]) -> set[str | None]:
         return {self.internal_recipient}
 
 
+def _names_prepared_item(label: str, location: str, quote: str) -> bool:
+    """Match the whole Japanese locative clause and its corresponding noun phrase."""
+    place, marker, rest = quote.partition("で")
+    item, _, predicate = rest.partition("を")
+    return (
+        bool(marker)
+        and place == location
+        and item.isalnum()
+        and predicate.removesuffix("。").isalnum()
+        and "を" not in predicate
+        and label == f"{place}の{item}"
+    )
+
+
+class PreparationWorkspace(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    location: str
+    resource: str
+
+
 class ResourceRoles(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     operator: str | None
     beneficiary: str | None
+    workspace: PreparationWorkspace | None
 
 
 class LocalPreparationCheck(PreparationCheck):
     resource_roles: ResourceRoles | None
+
+    def _quoted_beneficiary(self, source: str, location: str, description: str) -> bool:
+        roles = self.resource_roles
+        if not roles or not roles.beneficiary or not self.preparation_quote:
+            return False
+        # Match an entire activity-qualified role and the grammatical
+        # beneficiary of the quoted preparation, never a shared suffix alone.
+        role = self.preparation_quote.partition("のために")[0]
+        return (
+            roles.beneficiary in (role, description)
+            and self.internal_recipient is None
+            and bool(roles.operator and roles.operator.strip() and roles.operator in source)
+            and role.isalnum()
+            and re.fullmatch(r"[^\W_]+を[^\W_]+する" + re.escape(role), description) is not None
+            and source.startswith(self.preparation_quote)
+            and source.count("のために") == 1
+            and self.preparation_quote.startswith(f"{role}のために{location}で")
+        )
 
     def _internal_names(self, inputs: Mapping[str, Any]) -> set[str | None]:
         names = super()._internal_names(inputs)
@@ -490,6 +593,17 @@ class CaseAlignmentDecision(AlignmentDecision):
             self.issue is None
             and use.stage_order in ("preserved", "bypassed")
             and (use.stage_order == "bypassed" or bool(use.discrepancies(target)))
+        )
+
+    def needs_executor_check(self, inputs: Mapping[str, Any]) -> bool:
+        candidate = inputs["candidate"]
+        return (
+            self.issue is None
+            and self.case_use.stage_order == "preserved"
+            and inputs["case_procedure"].get("kind") == "local"
+            and candidate.get("kind") == "purpose"
+            and candidate.get("previous_purpose") is None
+            and (candidate.get("contract") or {}).get("prepare_only") is True
         )
 
     def check_procedure(self, step: Mapping[str, Any]) -> None:
@@ -1524,13 +1638,16 @@ class CodexInstructionReviewer:
                     if isinstance(parsed, CaseAlignmentDecision):
                         step = inputs["case_procedure"]
                         use = parsed.case_use
-                        if parsed.needs_preparation_check(step["target"]):
+                        reconcile = parsed.needs_preparation_check(step["target"])
+                        executor = parsed.needs_executor_check(inputs)
+                        if reconcile or executor:
                             # One independent reading of the same frozen input. Never
                             # retry until pass or discard a separate alignment defect.
                             reader = CodexInstructionReviewer(self.settings)
                             local = step.get("kind") == "local"
                             check = reader._run(
-                                _PREPARATION_REVIEW + (_RESOURCE_ROLES if local else ""),
+                                _PREPARATION_REVIEW + (_RESOURCE_ROLES if local else "")
+                                + (_INITIAL_EXECUTOR if executor else ""),
                                 inputs, LocalPreparationCheck if local else PreparationCheck,
                             )
                             assert isinstance(check, PreparationCheck)
@@ -1538,9 +1655,25 @@ class CodexInstructionReviewer:
                                 usage[key] = usage.get(key, 0) + count
                             confirmed = check.confirms(inputs, use)
                             usage["preparation_check"] = "preparation_confirmed" if confirmed else "not_resolved"
-                            if confirmed:
+                            if executor and not reconcile and not confirmed:
+                                # A clean primary route has no discrepancy to block
+                                # commitment when the independent reading disagrees.
+                                conflict = check.worker_action in ("send", "other") or (
+                                    check.submission_actor not in (None, inputs["supervisor_effect"]["effect_actor"])
+                                )
+                                parsed.issue = AlignmentIssue(
+                                    requirement="purpose",
+                                    kind="conflict" if conflict else "ambiguity",
+                                    reason=(
+                                        "The proposed execution role conflicts with the preparation-only contract."
+                                        if conflict else "Independent review could not confirm preparation-only duties."
+                                    ),
+                                )
+                            if confirmed and reconcile:
                                 parsed.case_use = CaseUse(
-                                    preparation_target=check.preparation_target,
+                                    # confirms() resolved the prepared-for resource even
+                                    # if the raw field named the verified workspace.
+                                    preparation_target=step["target"],
                                     next_recipient=check.submission_target or use.next_recipient,
                                     stage_order="preserved",
                                 )

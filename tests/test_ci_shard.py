@@ -19,8 +19,10 @@ def test_ci_partition_and_failure_gate(monkeypatch):
     assert matrix == list(range(count))
     assert workflow.count('python-version: ["3.11", "3.13"]') == 2
     assert "--ci-shard ${{ matrix.shard }}" in workflow
-    assert "  test:\n    needs: pytest\n    if: always()" in workflow
+    assert "  test:\n    needs: [pytest, dashboard-browser]\n    if: always()" in workflow
     assert 'run: test "${{ needs.pytest.result }}" = success' in workflow
+    assert workflow.count("run: node tests/dashboard_browser.mjs") == 1
+    assert 'run: test "${{ needs.dashboard-browser.result }}" = success' in workflow
     assert "continue-on-error" not in workflow
 
     partition = runpy.run_path(str(ROOT / "tools/ci_shard.py"))["partition"]

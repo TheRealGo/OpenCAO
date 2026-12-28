@@ -47,6 +47,11 @@
               <label for="request-choice">依頼内容</label>
               <select id="request-choice" aria-describedby="request-help"></select>
               <p id="request-help"></p>
+              <div id="goal-selection" role="group" aria-label="関連ワーカーの選択" hidden>
+                <button type="button" id="goal-select-all" aria-controls="goal-candidates">すべて選択</button>
+                <button type="button" id="goal-exclude-shared" aria-controls="goal-candidates">兼務を除いて選択</button>
+                <button type="button" id="goal-clear" aria-controls="goal-candidates">選択解除</button>
+              </div>
               <div id="goal-candidates" hidden></div>
               <p id="goal-count" role="status" hidden></p>
               <label for="request-note">コメント <span id="request-required"></span></label>
