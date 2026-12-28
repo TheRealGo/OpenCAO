@@ -192,7 +192,9 @@ def test_dashboard_test_extension():
         ("uid", 17, "raw"),
         ("gid", 23, "raw"),
         ("uid", 17, "masked"),
+        ("gid", 23, "masked"),
         ("uname", "synthetic", "masked"),
+        ("gname", "synthetic", "masked"),
         ("uname", "synthetic", "local"),
         ("gname", "synthetic", "local"),
         ("uid", "0", "local"),
@@ -211,7 +213,7 @@ def test_sdist_ownership(tmp_path, monkeypatch, directory, field, value, header)
     if header in {"raw", "masked"}:
         setattr(entry, field, value)
     if header == "masked":
-        entry.pax_headers[field] = "0" if field == "uid" else ""
+        entry.pax_headers[field] = "0" if field in {"uid", "gid"} else ""
     if header in {"local", "clean"}:
         entry.pax_headers[field] = value
     global_headers = {field: value} if header == "global" else {}
@@ -224,7 +226,7 @@ def test_sdist_ownership(tmp_path, monkeypatch, directory, field, value, header)
     else:
         with pytest.raises(dist.DistributionError) as error:
             dist.verify(path, "sdist", {})
-        assert str(error.value) in {
-            "sdist ownership metadata",
-            "sdist unexpected extended metadata",
-        }
+        if header in {"raw", "masked"}:
+            assert str(error.value) == "sdist ownership metadata"
+        else:
+            assert str(error.value) == "sdist unexpected extended metadata"

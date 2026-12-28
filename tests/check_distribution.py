@@ -111,13 +111,12 @@ def distribution_layout(source, kind):
 
 
 class AnonymousMember(tarfile.TarInfo):
-    @classmethod
-    def frombuf(cls, buf, encoding, errors):
-        # Inspect each physical header before a PAX override can hide its owner.
-        member = super().frombuf(buf, encoding, errors)
-        if member.uid or member.gid or member.uname or member.gname:
+    def _proc_member(self, archive):
+        # CPython can decode via _frombuf without calling frombuf. Both paths
+        # dispatch each physical header here before applying local or global PAX.
+        if self.uid or self.gid or self.uname or self.gname:
             raise DistributionError("sdist ownership metadata")
-        return member
+        return super()._proc_member(archive)
 
 
 def verify(path, kind, source):
