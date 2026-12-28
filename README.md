@@ -441,8 +441,11 @@ See:
 
 CI collects the full suite on each isolated runner for Python 3.11 and 3.13.
 The plugin in `tools/ci_shard.py` splits each version into eight shards. Shard 0 runs every eighth sorted node ID
-starting at the first. Reproduce it with
-`uv run python -m pytest -p tools.ci_shard --ci-shard 0 --ci-count 8`.
+starting at the first. Each runner uses two concurrent pytest processes for
+alternate items in its shard (indices i and i+8 out of 16). They share the
+checkout but have separate home, temporary and pytest cache directories.
+Both must exit successfully. Reproduce the first runner with
+`uv run python tools/run_ci_shard.py --ci-shard 0 --ci-count 8`.
 Keep collection deterministic across runners of the same version.
 Both test checks require every shard to succeed. Local `pytest` runs all tests.
 
