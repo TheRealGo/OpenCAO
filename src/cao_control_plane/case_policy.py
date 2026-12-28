@@ -8,7 +8,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from .errors import ConflictError, ValidationError
-from .models import CasePractice, CaseStep, Delegation, EffectCheckInput
+from .models import CaseEvidence, CasePractice, CaseStep, Delegation, EffectCheckInput
 from .security import matches
 
 
@@ -331,9 +331,15 @@ def review_context(
     scope = attachment(db, attachment_id)
     step = CaseStep.model_validate(contract["case_step"])
     owner = scope["principal_id"]
-    if not current(db, owner, step.case_id, scope["project_scope_digest"]):
-        raise ConflictError("Unknown case in this project", reason_code="practice_mismatch")
+    practice = current(db, owner, step.case_id, scope["project_scope_digest"])
+    if not practice:
+        raise ConflictError(
+            "Check the exact registered procedure in this project",
+            reason_code="practice_mismatch",
+            case_decision=unregistered_decision(db, scope, step.case_id),
+        )
     value = service._effect_decision_tx(db, request_for(owner, step))
+    value.update(evidence_context(db, scope, step.case_id, practice))
     value.pop("grant_id", None)
     value.pop("operation_id", None)
     if contract.get("prepare_only") and value["decision"] in {
@@ -349,3 +355,100 @@ def review_context(
             case_decision=value,
         )
     return {"case_decision": value}
+
+
+def _candidates(db: sqlite3.Connection, scope: sqlite3.Row, case_id: str) -> list[str]:
+    # CaseLabel is ASCII. Keep binary identity for UNION, including historical
+    # administrative cases whose spellings differ only by case.
+    params = (scope["principal_id"], scope["project_scope_digest"], case_id)
+    return [
+        row[0]
+        for row in db.execute(
+            """SELECT case_id FROM case_practices
+               WHERE principal_id=? AND project_scope=? AND case_id=? COLLATE NOCASE
+               UNION SELECT case_id FROM case_evidence
+               WHERE principal_id=? AND project_scope=? AND case_id=? COLLATE NOCASE
+               ORDER BY case_id""",
+            params + params,
+        )
+    ]
+
+
+def record_evidence(db: sqlite3.Connection, identity: str, entry: CaseEvidence) -> bool:
+    scope = attachment(db, identity)
+    case_id = entry.step.case_id
+    candidates = _candidates(db, scope, case_id)
+    if candidates and case_id not in candidates:
+        raise ConflictError("Confirm exact case ID", reason_code="case_spelling", candidates=candidates)
+    key = (scope["principal_id"], scope["project_scope_digest"], case_id, entry.category)
+    latest = db.execute(
+        """SELECT MAX(revision) FROM case_evidence
+           WHERE principal_id=? AND project_scope=? AND case_id=? AND category=?""",
+        key,
+    ).fetchone()[0] or 0
+    if entry.revision <= latest:
+        saved = db.execute(
+            """SELECT evidence_json FROM case_evidence
+               WHERE principal_id=? AND project_scope=? AND case_id=? AND category=? AND revision=?""",
+            (*key, entry.revision),
+        ).fetchone()
+        if saved and CaseEvidence.model_validate_json(saved[0]) == entry:
+            return True
+    if entry.revision != latest + 1:
+        raise ConflictError("Read latest evidence first", reason_code="case_revision_conflict")
+    db.execute(
+        """INSERT INTO case_evidence
+           (principal_id,project_scope,case_id,category,revision,evidence_json) VALUES(?,?,?,?,?,?)""",
+        (*key, entry.revision, entry.model_dump_json()),
+    )
+    return False
+
+
+def evidence_context(
+    db: sqlite3.Connection, scope: sqlite3.Row, case_id: str, practice: CasePractice | None
+) -> dict[str, Any]:
+    records = {}
+    for category in ("procedure", "requester_approval"):
+        row = db.execute(
+            """SELECT evidence_json, recorded_at FROM case_evidence
+               WHERE principal_id=? AND project_scope=? AND case_id=? AND category=?
+               ORDER BY revision DESC LIMIT 1""",
+            (scope["principal_id"], scope["project_scope_digest"], case_id, category),
+        ).fetchone()
+        if row:
+            entry = CaseEvidence.model_validate_json(row["evidence_json"])
+            data = entry.model_dump(mode="json")
+            records[category] = {
+                **data,
+                "recorded_at": row["recorded_at"],
+                "matches_current_step": bool(practice and entry.step == practice.step),
+                "expired": expired(data["valid_until"]),
+            }
+    result: dict[str, Any] = {}
+    if practice:
+        result["administrative_practice"] = {
+            "paused": practice.paused,
+            "valid": practice.valid,
+            "assessment_source": practice.assessment_source,
+            "valid_until": practice.valid_until.isoformat() if practice.valid_until else None,
+        }
+    if records:
+        result["conversation_evidence"] = {"authority": "none", **records}
+    return result
+
+
+def unregistered_decision(
+    db: sqlite3.Connection, scope: sqlite3.Row, case_id: str
+) -> dict[str, Any]:
+    context = evidence_context(db, scope, case_id, None)
+    result: dict[str, Any] = {"decision": "practice_mismatch"}
+    if context:
+        return {**result, **context, "reason": "administrative_practice_required"}
+    candidates = _candidates(db, scope, case_id)
+    if candidates:
+        return {
+            **result,
+            "reason": "ambiguous_case" if len(candidates) > 1 else "case_spelling",
+            "candidates": candidates,
+        }
+    return {**result, "reason": "unknown_case"}

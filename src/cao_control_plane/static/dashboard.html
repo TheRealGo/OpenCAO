@@ -20,7 +20,7 @@
       <section id="current-workers" hidden aria-labelledby="current-workers-title">
         <aside class="overview">
           <nav aria-label="Workerの状態">
-            <h2 id="current-workers-title">Worker一覧 <span id="worker-count"></span></h2>
+            <h2 id="current-workers-title" tabindex="-1">Worker一覧 <span id="worker-count"></span></h2>
             <div class="group-links">
               <a id="cao-processing-link" href="#cao-processing-section" class="processing">CAOが処理中 <span id="cao-processing-count"></span></a>
               <a id="user-confirmation-link" href="#user-confirmation-section" class="confirmation">確認待ち <span id="user-confirmation-count"></span></a>
@@ -47,6 +47,8 @@
               <label for="request-choice">依頼内容</label>
               <select id="request-choice" aria-describedby="request-help"></select>
               <p id="request-help"></p>
+              <div id="goal-candidates" hidden></div>
+              <p id="goal-count" role="status" hidden></p>
               <label for="request-note">コメント <span id="request-required"></span></label>
               <textarea id="request-note" placeholder="補足や希望を入力" maxlength="500"></textarea>
               <div class="dialog-actions">
@@ -55,6 +57,14 @@
               </div>
             </form>
           </dialog>
+          <section id="projects" class="map-section" hidden>
+            <h3>プロジェクト</h3>
+            <div id="project-list"></div>
+          </section>
+          <section id="shared-goals" class="map-section" hidden>
+            <h3>全体ゴール</h3>
+            <div id="goal-list"></div>
+          </section>
           <section id="cao-processing-section" class="worker-group processing" hidden
                    aria-labelledby="cao-processing-title">
             <h3 id="cao-processing-title">CAOが処理中</h3>

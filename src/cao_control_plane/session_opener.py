@@ -286,7 +286,7 @@ _WAIT_DIALOG = (
 def _wait_for_release(pids: set[int]) -> bool:
     """A user click waits on process exit or Cancel, with no polling or daemon."""
     if sys.platform != "darwin":
-        raise RuntimeError("Waiting for a desktop session requires macOS")
+        raise SessionUnavailable("セッションの終了待ちはmacOSでのみ利用できます。")
     with closing(select.kqueue()) as queue:
         remaining = set()
         for pid in pids:

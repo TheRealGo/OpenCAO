@@ -10,6 +10,7 @@ import cao_control_plane.service as service_module
 from cao_control_plane.errors import ConflictError
 from cao_control_plane.mcp import MCPServer
 from cao_control_plane.models import (
+    BoundaryDispositionInput,
     CompletionContract,
     ReportInput,
     RuntimeHeartbeat,
@@ -185,6 +186,47 @@ def test_open_completion_boundary_review_precedes_matching_disposition(
         assert payload["action"] == "correct"
         assert payload["instruction"] == instruction
         assert instruction_message["runtime_session_id"] == system["runtime"]["id"]
+
+
+def test_correction_rolls_back_after_dispatch_and_replays_once(system, monkeypatch):
+    service = system["service"]
+    key = "late-correction-failure"
+    cao, work, boundary = _completion_boundary(system, key=key)
+    _, _, turn = _review_open_boundary(
+        system, cao=cao, work=work, boundary=boundary, verdict="needs_work", key=key,
+    )
+    request = BoundaryDispositionInput(
+        turn_id=turn["id"], lease_token=turn["lease_token"], expected_generation=work["generation"],
+        kind="correct", reason="The evidence is incomplete.", instruction="Supply the missing evidence.",
+    )
+    deliveries = (
+        "SELECT COUNT(*) AS n FROM messages m JOIN message_deliveries d ON m.id = d.message_id "
+        "WHERE m.work_item_id = ? AND m.kind = 'instruction'"
+    )
+    original = service._event
+
+    def fail_after_event(connection, event_type, *args, **kwargs):
+        result = original(connection, event_type, *args, **kwargs)
+        if event_type == "boundary.disposed":
+            assert connection.execute(deliveries, (work["id"],)).fetchone()["n"] == 1
+            raise RuntimeError("late failure")
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(service, "_event", fail_after_event)
+        with pytest.raises(RuntimeError, match="late failure"):
+            service.dispose_boundary(cao, boundary["id"], request)
+
+    assert service.db.fetchone(deliveries, (work["id"],))["n"] == 0
+    assert service.db.fetchone(
+        "SELECT 1 FROM boundary_dispositions WHERE boundary_id = ?", (boundary["id"],)
+    ) is None
+    assert service.db.fetchone(
+        "SELECT state FROM reasoner_turns WHERE id = ?", (turn["id"],)
+    )["state"] == "leased"
+    committed = service.dispose_boundary(cao, boundary["id"], request)
+    assert service.dispose_boundary(cao, boundary["id"], request) == committed
+    assert service.db.fetchone(deliveries, (work["id"],))["n"] == 1
 
 
 @pytest.mark.parametrize("verdict", ["ok", "needs_work"])

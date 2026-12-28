@@ -19,6 +19,7 @@ from typing import Any
 from .canonical import canonical_json as _canonical_json
 from .canonical import canonical_sha256 as _digest
 from .dashboard_history import full_operator_text, history_reference, work_exchanges
+from .dashboard_projects import public_goals, public_membership
 from .dashboard_purpose import public_card
 from .dashboard_status import ATTENTION_REASONS, CAO_SUPERVISION_STATES, CURRENT_WORK_STATES
 from .dashboard_status import is_successful_completion as _is_successful_completion_fields
@@ -603,6 +604,7 @@ def build_operator_view(snapshot: Mapping[str, Any]) -> dict[str, Any]:
         # Dashboard renders the explicit ownership categories below.
         "needs_attention": legacy_needs_attention,
         **public_groups,
+        **public_goals(snapshot.get("shared_goals"), public_groups),
         "recently_completed": public_recently_completed,
         # Compatibility for existing consumers.  A canonical scoped snapshot
         # contains only current production Work here; old direct unit fixtures
@@ -871,6 +873,7 @@ def _worker_view(
 ) -> dict[str, Any]:
     return {
         "worker_label": worker_label,
+        **public_membership(raw),
         **public_card(raw.get("purpose_card")),
         "purpose_status": raw.get("purpose_status", "unset"),
         "purpose_supervision_state": (

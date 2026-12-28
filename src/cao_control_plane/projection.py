@@ -326,9 +326,11 @@ def build_operator_snapshot(
         try:
             authority = _authority_projection(connection)
             from .card_requests import inventory
+            from .dashboard_projects import enrich_tx
             from .dashboard_purpose import read_notes
 
             workers = _operator_workers_projection(connection, notes=read_notes(database.settings.state_dir))
+            goals = enrich_tx(connection, database.settings.state_dir, workers)
             cards = inventory(connection, database.settings)
             for worker in workers:
                 if worker["principal_id"] in cards:
@@ -346,6 +348,7 @@ def build_operator_snapshot(
             snapshot = {
                 "authority": authority,
                 "operator_workers": workers,
+                "shared_goals": goals,
                 "work_items": work_items,
                 "operator_runtime_delivery": _operator_runtime_delivery_projection(
                     connection, comparison_time

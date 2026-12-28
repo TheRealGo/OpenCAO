@@ -1,11 +1,16 @@
 import json
+import subprocess
+from pathlib import Path
 
+import pytest
 from test_dashboard_read_model import _dashboard_app
+from test_goal_graph import node, roster, verdict
 from test_worker_thread_lifecycle_core import _attached, _seed_managed_thread
 
 from cao_control_plane.card_requests import CardRequest, submit
 from cao_control_plane.dashboard import DashboardReadModel
 from cao_control_plane.dashboard_edge import _edge_snapshot
+from cao_control_plane.goal_graph import GoalUpdate
 from cao_control_plane.mcp import _conversation_message_projection
 
 
@@ -69,7 +74,11 @@ def test_owner_request(system):
     assert not snapshot()
 
 
-def test_owner_web_path(system, monkeypatch):
+@pytest.mark.parametrize(
+    "case",
+    ["start", "finish", "unmet", "removed", "overlap", "unverified", "verify_outcome", "unrelated"],
+)
+def test_owner_web_path(system, monkeypatch, case):
     from dataclasses import replace
     from types import SimpleNamespace
 
@@ -81,8 +90,33 @@ def test_owner_web_path(system, monkeypatch):
     from cao_control_plane.dashboard_edge import create_dashboard_edge
 
     actor = _attached(system)
-    for i in (1, 2):
-        _seed_managed_thread(system, actor, ordinal=i)
+    guarded = case not in {"start", "finish"}
+    action = "start" if case == "start" else "finish"
+    count = 4 if guarded else 2
+    workers = [_seed_managed_thread(system, actor, ordinal=i) for i in range(1, count + 1)]
+    if guarded:
+        bindings = [
+            dict(
+                node="entry",
+                worker_thread_id=w["thread_id"],
+                purpose_version=1,
+                criterion_id="reliability",
+                role=role,
+            )
+            for w, role in zip(workers[:3], ["produce", "verify", "use"], strict=True)
+        ]
+        definition = dict(root="entry", future=roster()["future"], conditions=[node("entry")])
+        system["service"].decide_shared_goal(
+            actor,
+            GoalUpdate(
+                goal_id="doors",
+                expected_revision=0,
+                definition=definition,
+                judgments=[verdict("entry")],
+                bindings=bindings,
+                observed_use="The attendee presented a pass twice. Only the first entry succeeded.",
+            ),
+        )
     settings = system["settings"]
     path = settings.state_dir / "maintenance/hourly/state.json"
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -136,7 +170,12 @@ def test_owner_web_path(system, monkeypatch):
             ).status_code
             == 403
         )
-        snapshot = client.get("/dashboard/api/snapshot", headers=headers).json()["operator"]
+
+        def read():
+            return client.get("/dashboard/api/snapshot", headers=headers).json()
+
+        live = read()
+        snapshot = live["operator"]
         refs = [
             item["card_ref"]
             for k in (
@@ -150,21 +189,111 @@ def test_owner_web_path(system, monkeypatch):
             for item in snapshot[k]
             if item.get("card_ref")
         ]
-        assert len(refs) == 2
+        assert len(refs) == count
         assert (
             client.post(url, json=dict(cards=refs, action="delete"), headers=headers).status_code
             == 400
         )
-        data = dict(cards=refs, action="start")
-        assert client.post(url, json=data, headers=headers).status_code == 202
-        assert client.post(url, json=data, headers=headers).status_code == 409
-        assert (
-            len(
+        data = dict(cards=refs, action=action)
+        if guarded:
+            (goal,) = snapshot["shared_goals"]
+            assert goal["status"] == "met"
+            cards = {w["display_ref"]: w["card_ref"] for w in snapshot["ready"]}
+            refs = [cards[link["worker"]] for link in goal["nodes"][0]["links"]]
+            (outsider,) = set(cards.values()) - set(refs)
+            tests = Path(__file__).parent
+            rendered = subprocess.run(
                 [
-                    m
-                    for m in app.state.service.get_inbox(actor)["items"]
-                    if m["payload"].get("action") == "dashboard_request"
-                ]
+                    "node",
+                    str(tests / "dashboard_reading_runtime.mjs"),
+                    str(tests.parent / "src/cao_control_plane/static/dashboard.js"),
+                    "--goal-finish",
+                ],
+                input=json.dumps(dict(refs=refs, live=live, stale=case != "unrelated")),
+                text=True,
+                capture_output=True,
+                check=False,
             )
-            == 2
-        )
+            assert rendered.returncode == 0, rendered.stderr
+            *checks, payload = rendered.stdout.splitlines()
+            print(*checks, sep="\n")
+            data = json.loads(payload)
+            assert data == dict(
+                cards=refs[1:], action="finish", comment="", goal_finish_ref=goal["finish_ref"]
+            )
+            for invalid_request in [
+                dict(data, cards=[refs[1], outsider]),
+                dict(data, goal_finish_ref="0" * 64),
+                dict(data, goal_finish_ref=None),
+                dict(data, action="start"),
+            ]:
+                assert client.post(url, json=invalid_request, headers=headers).status_code == 409
+            for invalid in ([refs[0], refs[0]], [refs[0], "invalid"]):
+                assert (
+                    client.post(url, json=dict(data, cards=invalid), headers=headers).status_code
+                    == 409
+                )
+            assert client.post(url, json=data).status_code == 403
+            # Commit after confirmation, without delivering a redraw to the client.
+            if case == "unmet":
+                change = GoalUpdate(
+                    goal_id="doors", expected_revision=1, judgments=[verdict("entry", "unmet")]
+                )
+            elif case == "removed":
+                change = GoalUpdate(goal_id="doors", expected_revision=1, bindings=bindings[:2])
+            else:
+                other = (
+                    bindings[2]
+                    if case != "unrelated"
+                    else {**bindings[2], "worker_thread_id": workers[3]["thread_id"]}
+                )
+                status = {"unverified": "unverified", "verify_outcome": "met"}.get(case, "unmet")
+                change = GoalUpdate(
+                    goal_id="other",
+                    expected_revision=0,
+                    definition=definition,
+                    judgments=[verdict("entry", status)],
+                    bindings=[other],
+                )
+            system["service"].decide_shared_goal(actor, change)
+            result = client.post(url, json=data, headers=headers)
+            latest = read()["operator"]
+            if case != "unrelated":
+                assert result.status_code == 409
+                assert {w["display_ref"]: w["card_ref"] for w in latest["ready"]} == cards
+                assert not any(
+                    m["payload"].get("action") == "dashboard_request"
+                    for m in app.state.service.get_inbox(actor)["items"]
+                )
+                refreshed = next(
+                    g for g in latest["shared_goals"] if g["display_ref"] == goal["display_ref"]
+                )
+                assert refreshed.get("finish_ref") != goal["finish_ref"]
+                if case in {"overlap", "unverified", "verify_outcome"}:
+                    other_goal = next(g for g in latest["shared_goals"] if g != refreshed)
+                    assert other_goal["status"] == ("unmet" if case == "overlap" else case)
+                print(case, "unchanged cards, stale POST 409, zero notices")
+                if case == "unmet":
+                    assert "finish_ref" not in refreshed
+                    return
+                data["goal_finish_ref"] = refreshed["finish_ref"]
+                if case == "removed":
+                    assert client.post(url, json=data, headers=headers).status_code == 409
+                    data["cards"] = refs[:2]
+                result = client.post(url, json=data, headers=headers)
+            else:
+                print("unrelated goal does not invalidate confirmation")
+        else:
+            result = client.post(url, json=data, headers=headers)
+        assert result.status_code == 202
+        assert client.post(url, json=data, headers=headers).status_code == 409
+        service = app.state.service
+        received = [
+            service.get_inbox(actor, message_id=m["id"])["items"][0]["payload"]
+            for m in service.get_inbox(actor)["items"]
+            if m["payload"].get("action") == "dashboard_request"
+        ]
+        assert sorted(p["card_ref"] for p in received) == sorted(data["cards"])
+        assert all(p["request"] == action for p in received)
+        assert len({p["worker_thread_id"] for p in received}) == 2
+        print(action, "202, repeat 409, exactly two selected recipients")

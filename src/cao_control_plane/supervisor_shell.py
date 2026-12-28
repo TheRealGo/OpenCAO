@@ -112,6 +112,10 @@ def shell_decision(event: Mapping[str, Any], settings: Settings) -> dict[str, An
         ).fetchall()
     if not rows:
         return {}
+    # Inspect only the supervisor's own session ID. Match the raw command so
+    # no additional argument, redirect or shell operation shares the exception.
+    if command == "printenv CODEX_THREAD_ID":
+        return {}
     try:
         words = shlex.split(command)
     except ValueError:

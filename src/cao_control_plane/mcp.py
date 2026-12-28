@@ -42,6 +42,7 @@ from .models import (
     BoundaryDispositionInput,
     BoundaryDispositionKind,
     BoundaryKind,
+    CaseEvidence,
     CloseCAOConversationInput,
     Delegation,
     DeleteWorkerThreadInput,
@@ -97,6 +98,7 @@ from .security import (
 from .service import ControlPlane
 from .supervision_control import evidence_text
 from .supervision_memory import require_memory_safe_payload
+from .worker_projects import public_project_label
 from .worker_purpose import ALLOCATION_GUIDANCE, PURPOSE_GUIDANCE
 
 MCP_LATEST_VERSION = "2026-07-28"
@@ -393,8 +395,12 @@ def _integer(*, minimum: int = 0, maximum: int | None = None) -> dict[str, Any]:
 def _new_worker_thread_schema() -> dict[str, Any]:
     """Expose placement-only New without fabricating a first Goal."""
 
-    return _object_schema(
+    schema = _object_schema(
         {
+            "project_label": _string(description=(
+                "Public Codex project name within the authenticated scope. Supply working_directory "
+                "on first use. Omit it to reuse that root. A different Directory is rejected."
+            )),
             "working_directory": _string(
                 description=(
                     "Absolute path of the existing Directory where the new Worker must "
@@ -428,8 +434,10 @@ def _new_worker_thread_schema() -> dict[str, Any]:
             ),
             "idempotency_key": _string(),
         },
-        ["working_directory", "idempotency_key"],
+        ["idempotency_key"],
     )
+    schema["anyOf"] = [{"required": ["working_directory"]}, {"required": ["project_label"]}]
+    return schema
 
 
 def _worker_thread_lifecycle_schema() -> dict[str, Any]:
@@ -1006,7 +1014,11 @@ def _conversation_task_projection(value: Any, *, case_step: bool = False) -> Any
             if case_step and key in {"content_digest", "argv_digest", "workdir_digest"} and item == "":
                 result[key] = ""
             else:
-                result[key] = _conversation_task_projection(item, case_step=key == "case_step")
+                result[key] = _conversation_task_projection(
+                    item, case_step=key == "case_step" or (
+                        key == "step" and value.get("category") in ("procedure", "requester_approval")
+                    ),
+                )
         return result
     if isinstance(value, list):
         return [_conversation_task_projection(item) for item in value]
@@ -2178,6 +2190,8 @@ def _conversation_new_worker_thread_result(value: Mapping[str, Any]) -> dict[str
         "name": sanitize_operator_text(value.get("name") or value.get("operator_label")) or "",
         "runner": runner if runner in {"codex", "claude"} else "",
     }
+    if label := public_project_label(value.get("project_label")):
+        result["project_label"] = label
     assignment_readiness = str(value.get("assignment_readiness", ""))
     result.update(
         _conversation_worker_connection_projection(
@@ -3536,6 +3550,15 @@ def conversation_server_tools() -> list[dict[str, Any]]:
     tools = {name: tool for name, tool in tools.items() if name in CONVERSATION_TOOL_NAMES}
     tools["cao_new_worker_thread"] = CONVERSATION_NEW_WORKER_THREAD_TOOL
     tools["cao_instruct_worker_thread"] = CONVERSATION_INSTRUCT_WORKER_THREAD_TOOL
+    tools["cao_record_case_evidence"] = _tool(
+        "cao_record_case_evidence",
+        "Record a procedure or requester_approval in this project. Use exact step.case_id, "
+        "safe source and role labels, condition and restriction labels. Approval requires usage. "
+        "Increment revision per category from 1. Replay identical revisions safely. "
+        "Read cao_list_managed_workers(case_id) before deciding. Never grants or unpauses.",
+        _memory_request_schema(CaseEvidence),
+        annotations=_local_tool_annotations(read_only=False, idempotent=True),
+    )
     tools["cao_decide_shared_goal"] = _tool(
         "cao_decide_shared_goal",
         "Record a project Futura decision. Create with expected_revision=0 and definition. "
@@ -4693,6 +4716,9 @@ class MCPServer:
             except ControlPlaneError as error:
                 reason_code = str((error.details or {}).get("reason_code") or "")
                 invalid_messages = {
+                    "project_directory_required": "First project registration requires a Directory",
+                    "project_directory_conflict": "Directory differs from the registered project root",
+                    "invalid_project_label": "Choose a safe public project label",
                     "worker_reasoning_effort_not_allowed": (
                         "new Worker reasoning effort is unavailable for the selected runner"
                     ),
@@ -4731,6 +4757,8 @@ class MCPServer:
                     safe_details or None,
                 ) from None
             return _conversation_new_worker_thread_result(result)
+        if name == "cao_record_case_evidence":
+            return self.service.record_case_evidence(actor, CaseEvidence.model_validate(values))
         if name == "cao_decide_shared_goal":
             return self.service.decide_shared_goal(actor, goal_graph.GoalUpdate.model_validate(values))
         if name == "cao_set_worker_purpose":

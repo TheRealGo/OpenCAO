@@ -29,10 +29,12 @@ class CardRequest(BaseModel):
     cards: list[str] = Field(min_length=1, max_length=50)
     action: Literal["start", "wait", "finish", "comment", "high", "normal", "low"]
     comment: str = Field(default="", max_length=500)
+    goal_finish_ref: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
 
 
 def inventory(
-    connection: sqlite3.Connection, settings: Settings,
+    connection: sqlite3.Connection,
+    settings: Settings,
 ) -> dict[str, tuple[dict[str, str], sqlite3.Row, sqlite3.Row, sqlite3.Row | None]]:
     if (settings.state_dir / "dashboard-requests.disabled").exists():
         return {}
@@ -117,6 +119,14 @@ def submit(service: "ControlPlane", sender: str, request: CardRequest) -> bool:
             for ref in request.cards
         ):
             return False
+        if "goal_finish_ref" in request.model_fields_set:
+            from .dashboard_projects import matches_goal_finish_tx
+
+            if request.action != "finish" or not request.goal_finish_ref:
+                return False
+            selected = {current[ref][2]["id"] for ref in request.cards}
+            if not matches_goal_finish_tx(connection, request.goal_finish_ref, selected):
+                return False
         for ref in request.cards:
             card, target, row, work = current[ref]
             service._message(

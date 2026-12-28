@@ -197,6 +197,18 @@ excluded from the assigned packet.
   optional enhancement cannot block success. `verify_outcome` still requires
   `observed_use` and Futura's literal comparison against the scene and required
   observations. For a shared outcome it traces the observed route across conditions.
+  For shared goals, cite the start and result directly from `observed_use`.
+  A condition's assessment can support its own coverage only. A positive
+  comparison cannot use a clause ending in an explicit non-execution
+  status such as `未実行`, `未実施` or `not run`, even by quoting just its
+  subject. A comma following such a status ends that clause. In
+  `予備試験は未実施、東口だけが開いた。` the gate opening can support a
+  result, while `予備試験` cannot. The same applies in reverse order when
+  the negative clause names its own topic. A comma between a topic and
+  its negative predicate does not separate them. Never join excerpts
+  across an excluded clause. This limited check
+  does not establish the meaning of arbitrary prose. Rejection leaves the
+  previous revision intact.
   The same dependency rules decide whether the supported observations suffice:
   a working alternative can carry its branch while independent mandatory checks still apply.
   For individual and shared achievement, the comparison must

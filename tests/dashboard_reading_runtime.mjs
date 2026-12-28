@@ -31,7 +31,7 @@ const document = {
 };
 const requests = [];
 const fetch = async (url, options) => new Promise((resolve, reject) => {
-  requests.push({ url, resolve, signal: options.signal });
+  requests.push({ url, resolve, method:options.method, body:options.body, signal: options.signal });
   options.signal.addEventListener("abort", () => reject(new Error("Request deadline")));
 });
 let now = 0;
@@ -258,6 +258,7 @@ assert.equal(node("request-choice").value, "start");
 node("request-cancel").onclick();
 find(readyCard, el => el.className === "request-finish").onclick();
 assert.equal(node("request-send").textContent, "クローズを依頼");
+assert.equal(node("request-send").className, "finish");
 assert.match(node("request-help").textContent, /未完了/);
 node("request-choice").value = "comment";
 node("request-choice").onchange();
@@ -327,3 +328,357 @@ for (const id of ["cao-processing", "user-confirmation", "stopped-or-failed"]) {
 }
 api.renderSnapshot({can_request:true, operator:{}});
 checkGroups();
+
+if (process.argv[3] === "--projects") {
+  const [view, detached] = JSON.parse(fs.readFileSync(0, "utf8"));
+  Element.prototype.focus = function () { document.activeElement = this; };
+  Element.prototype.scrollIntoView = function () { document.scrolled = this; };
+  document.querySelectorAll = selector => {
+    const key = selector.includes("reading") ? "data-reading-key" : "data-map-key";
+    const walk = el => !(el instanceof Element) ? [] : [...(el.getAttribute(key) ? [el] : []), ...el.children.flatMap(walk)];
+    return [...elements.values()].flatMap(walk);
+  };
+  Element.prototype.getBoundingClientRect = () => ({top:0});
+  clock.scrollBy = (x, y) => assert.ok(x === 0 && Number.isFinite(y));
+  const observers = new Map();
+  document.createElementNS = (_, tag) => new Element(tag);
+  sandbox.ResizeObserver = class {
+    constructor(callback) { this.callback = callback; }
+    observe(el) { observers.set(el, this.callback); }
+    disconnect() { for (const [el, cb] of observers) if (cb === this.callback) observers.delete(el); }
+  };
+  const projects = () => node("project-list").children;
+  const goals = () => node("goal-list").children;
+  const open = el => { el.open = true; el.ontoggle(); };
+  const go = el => {
+    el.onclick();
+    assert.equal(document.activeElement, document.scrolled);
+    return document.activeElement;
+  };
+  api.renderSnapshot({operator:view});
+  assert.deepEqual(projects().map(p => p.children[0].textContent), ["Alpha · 2人", "Beta · 1人", "未分類 · 1人"]);
+  for (const panel of projects()) open(panel);
+  const [alpha, beta, other] = projects();
+  assert.match(text(alpha, true), /8101.*作業中.*8102.*待機・再開可能/s);
+  assert.doesNotMatch(text(alpha), /8103|8104/);
+  assert.match(text(beta, true), /8103/);
+  assert.match(text(other, true), /8104/);
+  const current = go(alpha.children[1]);
+  assert.equal(current, node("working").children[0]);
+  assert.match(text(current, true), /99.95 percent/);
+  assert.equal(go(alpha.children[2]), node("ready").children[0]);
+  assert.equal(node("working-link").getAttribute("href"), "#working-section");
+  const goal = goals()[0];
+  assert.equal(goal.open, false);
+  assert.equal(goal.children[0].children[0].textContent, "Alpha");
+  assert.match(text(goal, true), /関係図を開く/);
+  open(goal);
+  const boxes = goal.children.filter(c => c.className === "map-node");
+  const saved = view.shared_goals[0];
+  const statuses = {met:"達成", unmet:"未達", unverified:"未確認"};
+  assert.equal(goal.children[0].children[1].textContent, saved.title);
+  assert.equal(goal.children[0].children[2].textContent, statuses[saved.status]);
+  assert.equal(go(goal.children[1]), boxes[saved.root - 1]);
+  assert.equal(boxes.length, 8);
+  boxes.forEach((box, i) => {
+    const record = saved.nodes[i];
+    assert.ok(text(box, true).includes(record.title));
+    assert.equal(box.children[1].textContent, statuses[record.status]);
+    assert.deepEqual(box.children[2].children.map(go), record.inputs.map(n => boxes[n - 1]));
+    if (i) assert.match(text(box, true), /未割当/);
+  });
+  // Supply layout rectangles to the real ResizeObserver callback without a browser.
+  function compareDiagram(panel, records, width) {
+    const canvas = find(panel, el => el.className === "goal-canvas");
+    const rows = canvas.children.slice(0, -1);
+    const lines = canvas.children.at(-1);
+    const buttons = [];
+    const unit = width <= 540 ? 128 : 160;
+    const span = row => row.children.reduce((sum, el) => sum + (el.tagName === "button" ? unit : 8) + 10, 0);
+    const extent = Math.max(width, ...rows.map(span));
+    canvas.getBoundingClientRect = () => ({left:0, top:0, width:extent});
+    rows.forEach((row, level) => {
+      let left = (extent - span(row)) / 2;
+      for (const item of row.children) {
+        const rect = {left, top:level * 168, bottom:level * 168 + 120, width:item.tagName === "button" ? unit : 8};
+        item.getBoundingClientRect = () => rect;
+        left += rect.width + 10;
+        if (item.tagName === "button") {
+          const index = Number(item.getAttribute("data-map-key").split(":").at(-1));
+          buttons[index] = item;
+          assert.ok(text(item).includes(records.nodes[index].title));
+          assert.equal(item.className.includes("goal-root"), index + 1 === records.root);
+          assert.equal(go(item), panel.children.filter(c => c.className === "map-node")[index]);
+          assert.equal(go(document.activeElement.children.at(-1)), item);
+        }
+      }
+    });
+    observers.get(canvas)();
+    assert.equal(lines.tagName, "svg");
+    const expected = records.nodes.flatMap((n, i) => n.inputs.map(from => from + "-" + (i + 1)));
+    assert.deepEqual(lines.children.map(p => p.getAttribute("data-input")), expected);
+    for (const path of lines.children) {
+      const [a,b] = path.getAttribute("data-input").split("-").map(Number);
+      const start = buttons[a - 1].getBoundingClientRect();
+      const end = buttons[b - 1].getBoundingClientRect();
+      const d = path.getAttribute("d").split(" ");
+      assert.equal(Number(d[1]), start.left + start.width / 2);
+      assert.equal(Number(d[2]), start.bottom);
+      assert.ok(start.bottom < end.top);
+      assert.ok(Number(d.at(-10)) > end.left && Number(d.at(-10)) < end.left + end.width);
+      assert.equal(Number(d.at(-9)), end.top - 3);
+      assert.match(path.getAttribute("d"), /m -4 -5 l 4 6 4 -6$/);
+    }
+    console.log("Synthetic width", width, "canvas", extent, "edges", expected.join(","));
+    return buttons;
+  }
+  compareDiagram(goal, saved, 320);
+  const graph = compareDiagram(goal, saved, 1024);
+  assert.match(text(graph[2]), /いずれか/);
+  assert.match(text(graph[saved.root - 1]), /すべて.*最終条件/s);
+  graph.forEach((button, i) => {
+    assert.equal(button.tagName, "button");
+    assert.equal(button.type, "button");
+    assert.equal(button.children[2].textContent, statuses[saved.nodes[i].status]);
+  });
+  assert.equal(go(boxes[0].children.at(-2)), current);
+  const notes = find(goal, el => el.className === "map-notes");
+  assert.match(text(notes), /参考.*改善.*悪化.*競合.*可能にする/s);
+  for (const line of notes.children) {
+    assert.equal(line.children[1].className, "goal-effect");
+    assert.equal(go(line.children[0]), boxes[6]);
+    assert.equal(go(line.children[2]), boxes[7]);
+  }
+  const oldCanvas = find(goal, el => el.className === "goal-canvas");
+  const member = alpha.children[1];
+  member.focus();
+  api.renderSnapshot({operator:view});
+  assert.equal(document.activeElement, projects()[0].children[1]);
+  assert.ok(observers.has(oldCanvas));
+  assert.ok(goals()[0].open && projects().every(p => p.open));
+  api.renderSnapshot({operator:detached});
+  assert.ok(goals()[0].open);
+  assert.equal(goals()[0].children[0].children[0].textContent, "未分類");
+  assert.match(text(goals()[0]), /担当なし/);
+  assert.doesNotMatch(text(goals()[0]), /8101/);
+  assert.equal(text(goals()[0], true).match(/未割当/g).length, 8);
+  console.log("3 groups, 4 workers, report, 8 nodes, all inputs, 4 influences and final unlink passed.");
+
+  const mixed = structuredClone(view);
+  const record = mixed.shared_goals[0];
+  const link = (i, role) => ({worker:view.ready[i].display_ref, role});
+  record.status = "verify_outcome";
+  record.nodes[1].links = [link(0, "verify"), link(1, "use")];
+  record.nodes[4].links = [link(2, "verify")];
+  record.nodes[4].title = "長い日本語の条件".repeat(60);
+  Object.assign(record.nodes[2], {rule:"sum", total:4, threshold:6, recheck:true});
+  mixed.shared_goals.push({...detached.shared_goals[0], display_ref:"9".repeat(64)});
+  api.renderSnapshot({operator:mixed});
+  assert.deepEqual(goals().map(g => g.children[0].children[0].textContent), ["Alpha ／ Beta ／ 未分類", "未分類"]);
+  assert.equal(goals()[1].open, false);
+  assert.equal(goals()[0].children[0].children[2].textContent, "利用結果の確認待ち");
+  const mixedBoxes = goals()[0].children.filter(c => c.className === "map-node");
+  assert.match(text(mixedBoxes[2]), /再確認が必要.*合計 4 \/ 基準 6/s);
+  assert.equal(go(find(mixedBoxes[1], el => el.textContent.startsWith("検証 →"))), node("ready").children[0]);
+  assert.equal(go(find(mixedBoxes[1], el => el.textContent.startsWith("利用 →"))), node("ready").children[1]);
+  const chosen = compareDiagram(goals()[0], record, 320)[4];
+  chosen.focus();
+  find(goals()[0], el => el.className === "goal-viewport").scrollLeft = 94;
+  api.renderSnapshot({operator:mixed});
+  assert.equal(document.activeElement, chosen);
+  assert.equal(document.activeElement.getAttribute("data-map-key"), chosen.getAttribute("data-map-key"));
+  assert.equal(find(goals()[0], el => el.className === "goal-viewport").scrollLeft, 94);
+  console.log("Mixed roles, deduplication, unclassified, Japanese, recheck, sum, focus and scroll passed.");
+
+  const one = {...card, project_label:"Alpha", display_ref:"1".repeat(64)};
+  const two = {...one, card_ref:"b".repeat(64), display_ref:"2".repeat(64)};
+  api.renderSnapshot({can_request:true, operator:{ready:[one, two]}});
+  const check = find(node("ready").children[1], el => el.type === "checkbox");
+  check.checked = true;
+  check.onchange();
+  check.focus();
+  api.renderSnapshot({can_request:true, operator:{user_confirmation:[two], ready:[one]}});
+  const moved = find(node("user-confirmation"), el => el.type === "checkbox");
+  assert.equal(moved, document.activeElement);
+  assert.equal(moved.checked, true);
+  assert.equal(find(node("ready"), el => el.type === "checkbox").checked, false);
+  assert.match(text(projects()[0]), /確認待ち 1/);
+  assert.equal(go(projects()[0].children[1]), node("user-confirmation").children[0]);
+  console.log("Duplicate names, confirmation count, selected target and focus across status change passed.");
+}
+
+if (process.argv[3] === "--goal-finish") {
+  const {refs, live, stale} = JSON.parse(fs.readFileSync(0, "utf8"));
+  const workers = Array.from({length:51}, (_, i) => ({
+    worker_label:"担当" + i, display_ref:String(i).padStart(64,"0"),
+    card_ref:refs[i] || "card" + i, current_work_items:[],
+  }));
+  const link = (i, role = "produce") => ({worker:workers[i].display_ref, role});
+  const condition = links => ({title:"条件", status:"met", inputs:[], rule:"observe", links});
+  const goal = (id, status, links) => ({
+    display_ref:id, finish_ref:"a".repeat(64), title:"目標" + id, status, influences:[], root:1, nodes:[condition(links)],
+  });
+  const target = goal("A","met",[link(0),link(1,"verify"),link(2,"use"),link(3),link(4)]);
+  target.nodes.push(condition([link(0,"verify")]));
+  const snapshot = {can_request:true,operator:{
+    ready:[...workers.slice(0,3), {...workers[3],request_status:"pending"}, {...workers[4],card_ref:null}],
+    shared_goals:[target,goal("B","unmet",[link(1)]),goal("C","unverified",[link(2)]),
+      goal("D","verify_outcome",[link(2)]),goal("E","met",[link(0)])],
+  }};
+  document.createElementNS = (_, tag) => new Element(tag);
+  sandbox.ResizeObserver = class { observe() {} disconnect() {} };
+  const dialog = node("request-dialog");
+  dialog.showModal = () => {
+    dialog.open = true;
+    document.activeElement = node("goal-candidates");
+  };
+  dialog.close = () => { dialog.open = false; dialog.onclose(); };
+  node("goal-list").querySelector = selector =>
+    find(node("goal-list"), el => ["data-map-key","data-reading-key"].some(key =>
+      selector === `[${key}="${el.getAttribute(key)}"]`));
+  const button = () => find(node("goal-list"), el => el.className === "goal-finish");
+  let triggerId;
+  const open = (body = snapshot) => {
+    api.renderSnapshot(body);
+    const stack = find(node("goal-list"), el => el.className === "goal-cleanup");
+    assert.equal(stack.children[0].textContent, "達成");
+    assert.equal(stack.children[1], button());
+    assert.equal(button().textContent, "片付け");
+    assert.equal(button().type, "button");
+    let prevented = false;
+    triggerId = body.operator.shared_goals[0].display_ref;
+    button().isConnected = true;
+    button().onclick({preventDefault(){ prevented = true; }, stopPropagation(){}});
+    assert.ok(prevented && dialog.open && node("request-choice").disabled);
+    assert.equal(send.textContent, "関連ワーカーをクローズ");
+    assert.equal(send.className, "");
+    assert.match(node("request-help").textContent,/未完了/);
+    const inputs = node("goal-candidates").children.map(label => label.children[0]);
+    assert.equal(document.activeElement, inputs.find(input => !input.disabled) || node("request-cancel"));
+    return inputs;
+  };
+  const send = node("request-send");
+  const submit = () => node("request-form").onsubmit({preventDefault(){}});
+  const cancel = () => {
+    node("request-cancel").onclick();
+    const list = node("goal-list");
+    const trigger = list.querySelector(`[data-map-key="finish-goal:${triggerId}"]`);
+    const panel = list.querySelector(`[data-reading-key="goal:${triggerId}"]`);
+    assert.equal(document.activeElement,trigger || panel?.children[0] || node("current-workers-title"));
+  };
+  const start = requests.length;
+  const css = fs.readFileSync(process.argv[2].replace(/js$/, "css"), "utf8");
+  assert.match(css, /#goal-list summary \{[^}]*flex-wrap: wrap/);
+  assert.match(css, /#goal-list summary > \* \{[^}]*max-width: 100%/);
+  assert.match(css, /#goal-candidates \{[^}]*overflow: auto/);
+  assert.match(css, /#request-dialog \{[^}]*calc\(100% - 2rem\)/);
+  Element.prototype.focus = function () { document.activeElement = this; };
+  const missingGuard = structuredClone(snapshot);
+  delete missingGuard.operator.shared_goals[0].finish_ref;
+  api.renderSnapshot(missingGuard);
+  assert.ok(!find(node("goal-list").children[0], el => el.className === "goal-finish"));
+  const checks = open();
+  assert.ok(checks.every(check => check.type === "checkbox"));
+  assert.equal(node("request-choice").value, "finish");
+  assert.equal(node("request-send").disabled, false);
+  api.state.snapshotRevision = ++api.state.pendingRevision;
+  checks[0].onchange();
+  await submit();
+  assert.ok(send.disabled);
+  api.state.completedRevision++;
+  api.renderSnapshot(snapshot);
+  assert.equal(send.disabled, false);
+  assert.deepEqual(checks.map(c => [c.checked, c.disabled]),
+    [[true,false],[false,false],[false,false],[false,true],[false,true]]);
+  assert.deepEqual(node("goal-list").children.map(panel => Boolean(find(panel, el => el.className === "goal-finish"))),
+    [true,false,false,false,true]);
+  assert.match(text(node("goal-candidates")), /担当0.*条件1 実施.*条件2 検証.*担当1.*条件1 検証.*目標B（未達）.*担当2.*条件1 利用.*目標C（未確認）.*利用結果の確認待ち.*依頼中.*依頼不可/s);
+  console.log("Roles, multi-condition dedup, overlap and disabled rows:", text(node("goal-candidates")).trim());
+  checks[0].checked = false;
+  checks[0].onchange();
+  assert.ok(send.disabled);
+  await submit();
+  cancel();
+  await submit();
+  for (const change of [
+    s => s.operator.ready[0].card_ref = "changed",
+    s => s.operator.ready[0].request_status = "pending",
+    s => s.operator.shared_goals[0].status = "unmet",
+    s => s.operator.shared_goals[1].nodes[0].links.push(link(0)),
+    s => s.operator.shared_goals = [],
+    s => s.can_request = false,
+  ]) {
+    open();
+    const next = structuredClone(snapshot);
+    change(next);
+    api.renderSnapshot(next);
+    assert.ok(send.disabled);
+    await submit();
+    cancel();
+  }
+  assert.ok(!button());
+  for (const n of [0,51]) {
+    const list = open({can_request:true,operator:{ready:workers,
+      shared_goals:[goal("F","met",workers.slice(0,n).map((_,i) => link(i)))]}});
+    assert.equal(list.length,n);
+    assert.ok(send.disabled);
+    console.log(node("goal-count").textContent);
+    await submit();
+    if (n) {
+      list[0].checked = false;
+      list[0].onchange();
+      assert.equal(send.disabled,false);
+    }
+    cancel();
+  }
+  const leadingDisabled = structuredClone(snapshot);
+  leadingDisabled.operator.ready[0].request_status = "pending";
+  const remaining = open(leadingDisabled);
+  assert.equal(document.activeElement, remaining[1]);
+  assert.equal(remaining[1].checked, false);
+  cancel();
+  const unavailable = structuredClone(snapshot);
+  unavailable.operator.shared_goals[0].nodes = [condition([link(3),link(4)])];
+  assert.ok(open(unavailable).every(check => check.disabled));
+  assert.match(node("goal-count").textContent, /依頼できる担当はいません/);
+  await submit();
+  cancel();
+  console.log("Mock initial focus: first eligible, skip pending, cancel when empty or unavailable.");
+  console.log("CSS wrapping, bounded dialog, native checkboxes, mock focus return, all unavailable passed.");
+  assert.equal(requests.length,start);
+  api.renderSnapshot(snapshot);
+  const normal = find(node("ready"), el => el.type === "checkbox");
+  normal.checked = true;
+  normal.onchange();
+  const chosen = open(live);
+  assert.equal(chosen.length,3);
+  chosen[0].checked = false;
+  chosen[0].onchange();
+  api.renderSnapshot(live);
+  assert.equal(send.disabled,false);
+  assert.match(node("goal-count").textContent,/選択 2件/);
+  const sent = submit();
+  await submit();
+  assert.equal(requests.length,start+1);
+  const request = requests[start];
+  assert.equal(request.url,"/dashboard/api/requests");
+  assert.equal(request.method,"POST");
+  const payload = JSON.parse(request.body);
+  assert.deepEqual(payload,{action:"finish", cards:refs.slice(1), comment:"",
+    goal_finish_ref:live.operator.shared_goals[0].finish_ref});
+  request.resolve({status:stale ? 409 : 202});
+  await sent;
+  if (stale) {
+    assert.match(node("request-result").textContent,/記録されませんでした.*再確認/);
+    assert.equal(requests.filter(r => r.url === request.url).length, 1);
+    assert.equal(requests.at(-1).url, "/dashboard/api/snapshot");
+    console.log("Mock 409 prompts reconfirmation and requests a snapshot without replay.");
+  }
+  assert.match(node("request-batch").textContent,/1件/);
+  node("request-batch").onclick();
+  assert.equal(node("request-choice").disabled,false);
+  assert.equal(node("request-names").textContent,live.operator.ready.find(w => w.card_ref === refs[0]).worker_label);
+  assert.ok(node("goal-candidates").hidden);
+  console.log("No POST on cancel, empty, overflow or six stale cases. Double submit: one finish POST.");
+  console.log(JSON.stringify(payload));
+}

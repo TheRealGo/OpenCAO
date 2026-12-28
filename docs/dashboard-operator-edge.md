@@ -215,9 +215,56 @@ four read-response shapes before a browser sees them. Snapshot updates retain
 reading state and the separate history reader cannot delay SSE convergence.
 Retained Work history projects only the selected Work or index page in one
 fresh read transaction. The separate 30-second browser and upstream budget is
-a failure ceiling, not a target latency. The ordinary live update deadlines
-remain unchanged. History loading is visible, and a timed-out read leaves an
-explicit retry action without blocking live snapshot rendering.
+a failure ceiling, not a target latency. History loading is visible, and a
+timed-out read leaves an explicit retry action without blocking live snapshots.
+
+### Live updates and recovery
+
+The browser batches durable changes at `dashboard-synced`. It keeps one
+snapshot read in flight and one pending revision, without an idle poll.
+A matching cursor reasserts the rendered identity on the same queue. A
+disconnect or resync closes that source and requests a fresh snapshot.
+Callbacks from retired sources are ignored. Initial event history loads
+separately, even if the result is empty.
+
+The snapshot budget covers response headers and body. Its 21 seconds allow
+for the default edge connect (5 seconds), read (15 seconds) and a delivery
+margin. This is a client ceiling. The upstream read timeout is an inactivity
+limit, so neither limit guarantees the other will fire first. Session,
+request and display acknowledgments retain their 10-second budget.
+The SSE relay has its own read timeout. A canceled browser request alone
+does not identify a relay failure.
+
+Rows follow display references across groups. Card references identify
+specific request targets and can change independently. Unchanged rows
+are reused. Within a changed row the browser matches reading blocks,
+Work references and controls and changes text as text. A read-only row
+without references can only be reused for identical content. Drag from
+the heading to move a card. The body remains selectable. Removed text or
+revoked controls cannot keep their selection. Dialog submission checks
+the current targets again and consumes the form once. Server authority
+and conflict checks remain mandatory.
+
+The client checks the response envelope and builds changed cards and maps
+before editing live rows. It publishes the cursor and digest only after
+rendering. Read and builder failures retry the snapshot. An observation
+failure retries the displayed identity unless newer work needs a snapshot.
+Failures show the affected phase and use a 250 ms to 5 s backoff. Session
+denial stops the loop and requires renewed access.
+
+Run `pytest tests/test_dashboard_frontend_contract.py tests/test_dashboard_reading.py
+tests/test_dashboard_projects.py tests/test_dashboard_edge.py` for the
+isolated regressions. The Node transport test uses a DOM double and virtual
+time. For native selection, set `PW` to an installed Playwright index.mjs
+and `CHROME` to a local Chromium executable, then run
+`node tests/dashboard_delta.mjs` from the root of a disposable checkout.
+With the same environment, run `node tests/dashboard_goal_finish.mjs` to check
+goal closure at widths of 320 and 1100 pixels, including keyboard handling,
+focus return, selection and stale requests. Both
+`dashboard_delta.mjs` and `dashboard_sync.mjs` accept a baseline JS file
+as the first argument. They print observations before asserting the fixed
+behavior. The browser uses offline content, synthetic events and stubbed
+requests. It does not verify a deployed relay or a real operator session.
 
 The latest report is a durable Worker handoff: either a structured `cao_report`
 or a metadata-only notification backed by automatically captured provider output.

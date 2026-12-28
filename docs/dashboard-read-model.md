@@ -26,6 +26,79 @@ Worker lifecycle or close contract.
 | Connection and models | Collapsed details with effective model/effort once. Show requested values only when different. |
 | Missing, zero and obsolete fields | Do not fill the main view with unavailable rows, zero unresolved counts, completed Work's old status requests, or recovery fields without a current recovery action. |
 
+### Project index and Futura diagrams
+
+「プロジェクト」で担当を選ぶと、その担当のカードに移動します。
+「全体ゴール」の先頭には、全条件の担当に付いた公開プロジェクト名を重複なく表示します。
+所属が分からない担当や担当のいないゴールは「未分類」です。
+「関係図を開く」で上から下へ実線の矢印をたどると、入力と利用先、太枠の最終条件を確認できます。
+横に収まらない図は左右にスクロールできます。破線の矢印は判定に使わない参考の影響です。
+条件を選ぶと詳細に移動し、実施・検証・利用の担当を選ぶと担当カードに移動します。
+
+The browser builds a collapsible index over the six visible Worker categories.
+Each entry targets the original card, including its report and history controls.
+Only the existing request reference permits card selection for requests.
+A display reference is a domain-separated digest used for navigation and focus.
+
+For active production threads the operator snapshot calls the optional
+`worker_projects.project_labels_tx(connection, worker_thread_ids)` once.
+An explicit label missing from the registry can come from a private
+`dashboard-projects.json` object in the state directory, keyed by exact
+Worker thread ID with a public label as the value. Missing or unsafe labels
+appear under 未分類. The index never infers membership from a folder or name.
+The lookup and notes affect presentation only.
+
+The same read transaction uses `goal_graph.current_tx` once per distinct
+owner and project scope represented by production specs, including former
+Workers. This preserves goals after the last assignment ends. Scopes with no
+production spec and goals linked to a currently invisible Worker are omitted.
+The optional `shared_goals` list carries the recorded outcome and condition
+titles, separate goal and node verdicts, recheck flags, rules, totals and
+thresholds, one-based root and input positions, advisory influences and
+live roles. A use link alone leaves production and verification unassigned.
+Both DTO boundaries validate references, endpoints and nested fields.
+No decision, evidence body, private identifier or note file is exported by
+the diagram. The views refresh with existing snapshots and add no event or
+polling mechanism.
+
+For a goal with status `met`, a requester with `can_request` can open
+「片付け」 directly below 「達成」. The button shares the compact sizing of
+「未確認」. Only 「関連ワーカーをクローズ」 in the dialog submits the selected
+finish requests. Both controls use the regular accent palette. The dialog groups all
+produce, verify and use links by Worker `display_ref` across conditions.
+It lists the roles, unavailable and pending cards, and other non-met goals
+(including `verify_outcome`). Those shared Workers require explicit opt-in.
+Other eligible cards start checked. Empty selections and selections above
+50 block submission without truncation. Cancel or Escape discards this
+selection independently of the ordinary batch and diagram.
+
+A pending snapshot read suspends goal submission. Reused panels resolve
+candidates from the latest committed snapshot. An unrelated update
+preserves the open dialog, its checkboxes and the comment. A display
+acknowledgment alone does not suspend submission. A changed goal,
+candidate, overlap or lost permission invalidates the open confirmation.
+Confirming sends only the
+checked card references in one existing `finish` request. This asks CAO
+to close the selected Workers, including unfinished Work. It does not
+change assignments or verdicts. The [request receiver](dashboard-operator-edge.md)
+checks the cards atomically.
+
+For a met goal the server derives an opaque `finish_ref` from the public
+goal diagram and the other non-met goals shown for its members. The
+dialog sends this value as `goal_finish_ref` alongside the selected cards.
+Without a valid reference the goal button is unavailable. The reference
+is a freshness check only. Existing owner and card checks still apply.
+
+Before recording any notices, the receiver rebuilds this reference from
+the live bindings in the same SQLite write transaction and verifies every
+selected Worker belongs to the matched goal. Loss of achievement, removal
+of a member or a new overlap rejects the whole request (409), even before
+the browser sees the change. The dashboard refreshes and asks for a new
+confirmation without replay. Unrelated goal updates do not invalidate
+the reference. Individual and ordinary batch requests omit the field
+and retain their existing card checks. Refresh previously open clients
+when deploying so they pick up the guarded request format.
+
 ### Purpose cards
 
 The Worker card shows 大目的, 到達状態, each 達成条件 with its own verdict,

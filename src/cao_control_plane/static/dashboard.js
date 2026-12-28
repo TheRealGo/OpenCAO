@@ -9,6 +9,9 @@
     lastEventId: "",
     snapshotDigest: "",
     pendingRevision: 0,
+    snapshotRevision: 0,
+    refreshQueued: false,
+    historyStarted: false,
     completedRevision: 0,
     retryTimer: null,
     retryDelayMs: 250,
@@ -25,6 +28,8 @@
     readerLoading: false,
   };
   const REQUEST_DEADLINE_MS = 10000;
+  // Default edge connect + snapshot read budgets, with one second for delivery.
+  const SNAPSHOT_DEADLINE_MS = 21000;
   const HISTORY_REQUEST_DEADLINE_MS = 30000;
   const byId = (id) => document.getElementById(id);
   const text = (value, fallback = "未取得") => (
@@ -32,17 +37,23 @@
   );
   const setConnection = (message, warning = false) => {
     const node = byId("connection");
-    node.textContent = message;
-    node.className = warning ? "warning" : (message === "接続済み" ? "connected" : "");
+    setText(node, message);
+    const style = warning ? "warning" : (message === "接続済み" ? "connected" : "");
+    if (node.className !== style) node.className = style;
   };
-  const show = (id) => { byId(id).hidden = false; };
-  const hide = (id) => { byId(id).hidden = true; };
+  const show = (id) => { if (byId(id).hidden) byId(id).hidden = false; };
+  const hide = (id) => { if (!byId(id).hidden) byId(id).hidden = true; };
+  function setText(node, value) {
+    if (node.textContent !== value) node.textContent = value;
+  }
 
-  async function fetchWithDeadline(resource, options, deadlineMs = REQUEST_DEADLINE_MS) {
+  async function fetchWithDeadline(resource, options, deadlineMs = REQUEST_DEADLINE_MS, readJson = false) {
     const controller = new AbortController();
     const deadline = window.setTimeout(() => controller.abort(), deadlineMs);
     try {
-      return await fetch(resource, { ...(options || {}), signal: controller.signal });
+      const response = await fetch(resource, { ...(options || {}), signal: controller.signal });
+      if (readJson && response.ok) return {ok: true, body: await response.json()};
+      return response;
     } finally {
       window.clearTimeout(deadline);
     }
@@ -70,6 +81,8 @@
   function appendDefinition(container, label, value) {
     const term = document.createElement("dt");
     const description = document.createElement("dd");
+    term.patchKey = label;
+    description.patchKey = label;
     term.textContent = label;
     description.textContent = text(value);
     container.append(term, description);
@@ -168,6 +181,7 @@
     body.className = "reading-text";
     body.textContent = value;
     const block = document.createElement("section");
+    block.patchKey = key;
     block.className = "reading-block";
     const compact = container.className === "worker-card" || container.className === "work-summary compact";
     if (value.length > (compact ? 130 : 500) || value.split("\n").length > (compact ? 3 : 8)) {
@@ -220,6 +234,7 @@
     const work = document.createElement("section");
     const heading = document.createElement("h5");
     const key = item.history_reference || item.display_label || item.work_title;
+    work.patchKey = key;
     work.className = container.className === "worker-card" ? "work-summary compact" : "work-summary";
     heading.textContent = text(item.work_title, text(item.display_label, "現在の作業"));
     work.append(heading);
@@ -310,6 +325,7 @@
       button.type = "button";
       button.className = "text-button";
       button.textContent = "指示・報告・レビューの履歴";
+      button.setAttribute("data-map-key", "history:" + item.history_reference);
       button.onclick = () => {
         show("recently-completed-section");
         selectHistoryWork(item.history_reference);
@@ -325,13 +341,114 @@
     high:"優先度を上げる", normal:"通常優先度", low:"優先度を下げる", comment:"コメント"};
   let dragging = null;
   let submitting = false;
+  let available = new Map();
+  const currentTarget = card => {
+    const live = available.get(card.card_ref);
+    return live && live.display_ref === card.display_ref && live.worker_label === card.worker_label;
+  };
 
-  function requestDialog(cards, action) {
-    if (!cards.length || submitting) return;
+  const goalRole = {produce:"実施", verify:"検証", use:"利用"};
+  const goalVerdict = {met:"達成", unmet:"未達", unverified:"未確認", verify_outcome:"利用結果の確認待ち"};
+  const requestLimit = 50; // CardRequest.cards
+  let goalReview = null;
+
+  function finishCandidates(goal, goals, people) {
+    const members = new Map();
+    goal.nodes.forEach((node, index) => {
+      for (const {worker, role} of node.links) {
+        if (!members.has(worker)) members.set(worker, []);
+        members.get(worker).push("条件" + (index + 1) + " " + goalRole[role]);
+      }
+    });
+    const others = new Map();
+    for (const other of goals) {
+      if (other.status === "met") continue;
+      const related = new Set(other.nodes.flatMap(n => n.links.map(link => link.worker)));
+      for (const ref of related) {
+        if (!members.has(ref)) continue;
+        if (!others.has(ref)) others.set(ref, []);
+        others.get(ref).push([other.display_ref, other.title, other.status]);
+      }
+    }
+    return [...members].map(([ref, roles]) => {
+      const item = people.get(ref)?.item;
+      return {display_ref:ref, roles, worker_label:item?.worker_label || "担当不明", card_ref:item?.card_ref,
+        project:item?.project_label, pending:item?.request_status === "pending",
+        others:others.get(ref) || []};
+    });
+  }
+
+  function prepareGoalSelection(goal, cards) {
+    const list = byId("goal-candidates");
+    const count = byId("goal-count");
+    const send = byId("request-send");
+    const checks = cards.map(card => {
+      const label = document.createElement("label");
+      const check = document.createElement("input");
+      check.type = "checkbox";
+      check.disabled = !card.card_ref || card.pending;
+      check.checked = !check.disabled && !card.others.length;
+      check.onchange = selection;
+      const name = card.worker_label + (card.project ? " · " + card.project : "");
+      const detail = purposePart("span", "", name);
+      detail.append(purposePart("small", "goal-roles", card.roles.join(" ／ ")));
+      if (check.disabled) detail.append(purposePart("small", "", card.pending ? "依頼中" : "依頼不可"));
+      for (const [, title, status] of card.others) {
+        detail.append(purposePart("small", "", "兼務 · " + title + "（" + goalVerdict[status] + "）"));
+      }
+      label.append(check, detail);
+      list.append(label);
+      return check;
+    });
+    let stale = false;
+    let restoreSendFocus = false;
+    function selection() {
+      const chosen = cards.filter((card, i) => checks[i].checked && card.card_ref && !card.pending);
+      const size = chosen.length;
+      const updating = state.snapshotRevision > state.completedRevision;
+      const reason = stale ? "対象が変わりました。閉じて再確認してください。"
+        : updating ? "更新中です。完了後に再確認してください。"
+        : !cards.length ? "関連ワーカーはいません。"
+        : checks.every(check => check.disabled) ? "依頼できる担当はいません。"
+        : !size ? "担当を選択してください。"
+        : size > requestLimit ? "一度に50件までです。選択を減らしてください。" : "";
+      setText(count, `関連 ${cards.length}件 · 選択 ${size}件　` + reason);
+      if (updating && document.activeElement === send) restoreSendFocus = true;
+      send.disabled = Boolean(reason);
+      if (!updating && restoreSendFocus) {
+        restoreSendFocus = false;
+        // A disabled button may lose focus. Never override the user's next focus.
+        if (!reason && document.activeElement === document.body && byId("request-dialog").open) {
+          send.focus({preventScroll:true});
+        }
+      }
+      return reason ? [] : chosen;
+    }
+    const snapshot = JSON.stringify([goal, cards]);
+    function revalidate(goals, people, canRequest) {
+      const current = goals.find(g => g.display_ref === goal.display_ref);
+      if (!canRequest || !current ||
+          JSON.stringify([current, finishCandidates(current, goals, people)]) !== snapshot) {
+        stale = true;
+        for (const check of checks) check.disabled = true;
+      }
+      selection();
+    }
+    selection();
+    return {selection, revalidate, firstEnabled: checks.find(check => !check.disabled)};
+  }
+
+  function requestDialog(cards, action, goal = null) {
+    if ((!cards.length && !goal) || submitting || !state.canRequest) return;
+    if (!goal && !cards.every(currentTarget)) return;
+    byId("goal-candidates").replaceChildren();
+    byId("goal-candidates").hidden = byId("goal-count").hidden = !goal;
+    byId("request-send").disabled = false;
     const dialog = byId("request-dialog");
     const choice = byId("request-choice");
     choice.replaceChildren(...Object.entries(actions).map(([key, label]) => new Option(label, key)));
     choice.value = action;
+    choice.disabled = Boolean(goal);
     const note = byId("request-note");
     note.value = "";
     byId("request-title").textContent = cards.length > 1 ? `CAOへの一括依頼（${cards.length}件）` : "CAOへの依頼";
@@ -345,8 +462,8 @@
       byId("request-required").textContent = note.required ? "必須" : "任意";
       const finish = choice.value === "finish";
       const send = byId("request-send");
-      send.className = finish ? "finish" : "";
-      send.textContent = finish ? "クローズを依頼" : "CAOへ送信";
+      send.className = finish && !goal ? "finish" : "";
+      send.textContent = goal ? "関連ワーカーをクローズ" : finish ? "クローズを依頼" : "CAOへ送信";
       note.placeholder = note.required ? "CAOに伝える内容を入力" : "補足や希望を入力";
       byId("request-help").textContent = ({
         wait:"実行は続きます。次の報告を受けたCAOが後続の指示を控えます。",
@@ -359,11 +476,39 @@
       })[choice.value] || "選択した担当についてCAOに伝えます。";
     };
     choice.onchange();
+    if (goal) {
+      byId("request-title").textContent = "関連ワーカーを一括クローズ";
+      byId("request-names").textContent = goal.title;
+    }
+    let consumed = false;
+    const review = goal ? prepareGoalSelection(goal, cards) : null;
+    goalReview = review;
+    dialog.onclose = () => {
+      if (dialog.open) return;
+      goalReview = null;
+      if (goal) {
+        const list = byId("goal-list");
+        const trigger = list.querySelector(`[data-map-key="finish-goal:${goal.display_ref}"]`);
+        const panel = list.querySelector(`[data-reading-key="goal:${goal.display_ref}"]`);
+        (trigger || panel?.children[0] || byId("current-workers-title")).focus();
+      }
+    };
     byId("request-form").onsubmit = async event => {
       event.preventDefault();
-      if (submitting || (note.required && !note.value.trim())) return;
+      if (consumed || submitting || (note.required && !note.value.trim())) return;
+      if (!dialog.open || review !== goalReview) return;
+      const targets = review ? review.selection() : cards;
+      if (!targets.length) return;
+      consumed = true;
+      if (!targets.every(currentTarget)) {
+        dialog.close();
+        byId("request-result").textContent = "対象が変わったため送信しませんでした。最新のカードを確認してください。";
+        return;
+      }
       submitting = true;
-      const payload = {cards: cards.map(c => c.card_ref), action: choice.value, comment: note.value.trim()};
+      const payload = {cards: targets.map(c => c.card_ref), action: goal ? "finish" : choice.value,
+        comment: note.value.trim()};
+      if (goal) payload.goal_finish_ref = goal.finish_ref;
       dialog.close();
       const result = byId("request-result");
       const dismiss = byId("request-dismiss");
@@ -377,12 +522,19 @@
           body:JSON.stringify(payload)
         });
         if (response.status === 202) {
-          selected.clear();
-          updateCount();
+          if (!goal) {
+            for (const card of targets) selected.delete(card.card_ref);
+            for (const input of document.querySelectorAll?.(".worker-heading input") || []) {
+              input.checked = selected.has(input.getAttribute("data-map-key").slice(7));
+            }
+            updateCount();
+          }
           result.className = "accepted";
           result.textContent = "CAOへの依頼を記録しました。カードは実際の状態に合わせて移動します。";
         } else if (response.status === 409) {
-          result.textContent = "対象が変わったため送信しませんでした。最新のカードを確認してください。";
+          result.textContent = goal
+            ? "対象が変わったため依頼は記録されませんでした。最新のゴールで担当を再確認してください。"
+            : "対象が変わったため送信しませんでした。最新のカードを確認してください。";
         } else if (response.status === 403) {
           result.textContent = "本人認証が必要です。";
         } else throw new Error();
@@ -391,17 +543,20 @@
       } finally {
         dismiss.hidden = false;
         submitting = false;
-        enqueueRefreshAttempt(++state.pendingRevision);
+        requestRefresh();
       }
     };
     byId("request-cancel").onclick = () => dialog.close();
     dialog.showModal();
     dialog.scrollTop = 0;
     byId("request-names").scrollTop = 0;
+    byId("goal-candidates").scrollTop = 0;
+    // showModal may focus the scroll container before its checkboxes.
+    if (review) (review.firstEnabled || byId("request-cancel")).focus();
   }
 
-  function cardControls(row, heading, item) {
-    if (!item.card_ref || !state.canRequest) {
+  function cardControls(row, heading, item, canRequest) {
+    if (!item.card_ref || !canRequest) {
       row.append(heading);
       return;
     }
@@ -409,11 +564,13 @@
     bar.className = "card-controls";
     const check = document.createElement("input");
     check.type = "checkbox";
+    check.setAttribute("data-map-key", "select:" + item.card_ref);
     check.disabled = item.request_status === "pending";
-    check.checked = selected.has(item.card_ref);
+    check.checked = !check.disabled && selected.has(item.card_ref);
     check.setAttribute("aria-label", item.worker_label + "を選択");
-    check.onchange = () => {
-      if (check.checked) selected.add(item.card_ref);
+    check.onchange = function () {
+      if (!currentTarget(item)) return;
+      if (this.checked) selected.add(item.card_ref);
       else selected.delete(item.card_ref);
       updateCount();
     };
@@ -424,6 +581,7 @@
     for (const key of ["start","wait","comment","finish"]) {
       const button = document.createElement("button");
       button.type = "button";
+      button.setAttribute("data-map-key", key + ":" + item.card_ref);
       button.className = "request-" + key;
       button.textContent = key === "finish" ? "×" : key === "comment" ? "その他" : actions[key];
       button.title = key === "comment" ? "優先度・コメント" : actions[key];
@@ -440,8 +598,10 @@
       row.append(status);
     }
     if (check.disabled) return;
-    row.draggable = true;
+    // Drag from the heading only. Native text selection must win in the body.
+    title.draggable = true;
     row.ondragstart = e => {
+      if ((e.target && !e.target.closest?.(".worker-heading")) || !currentTarget(item)) return;
       dragging = item;
       byId("current-workers").setAttribute("data-dragging", "true");
       e.dataTransfer.setData("text/plain", "CAO");
@@ -452,8 +612,8 @@
 
   function updateCount() {
     const button = byId("request-batch");
-    button.disabled = !selected.size;
-    button.textContent = selected.size ? `選択した${selected.size}件をCAOに依頼` : "まとめて依頼";
+    if (button.disabled !== !selected.size) button.disabled = !selected.size;
+    setText(button, selected.size ? `選択した${selected.size}件をCAOに依頼` : "まとめて依頼");
   }
 
   function dropZones(id) {
@@ -463,6 +623,7 @@
   function setupRequests(operator) {
     const cards = ["working","ready","user_confirmation","cao_processing","stopped_or_failed","inactive_workers"]
       .flatMap(k => operator[k] || []).filter(c => c.card_ref);
+    available = new Map(cards.filter(c => c.request_status !== "pending").map(c => [c.card_ref, c]));
     if (!cards.length) {
       selected.clear();
       if (dragging) clearDrag();
@@ -470,8 +631,8 @@
       return;
     }
     show("request-tools");
-    if (dragging && !cards.some(c => c.card_ref === dragging.card_ref && c.request_status !== "pending")) clearDrag();
-    for (const ref of selected) if (!cards.some(c => c.card_ref === ref)) selected.delete(ref);
+    if (dragging && !currentTarget(dragging)) clearDrag();
+    for (const ref of selected) if (!available.has(ref)) selected.delete(ref);
     updateCount();
     byId("request-batch").onclick = () => requestDialog(cards.filter(c => selected.has(c.card_ref)), "start");
     for (const [id, key] of [["working", "start"], ["ready", "wait"]]) {
@@ -511,7 +672,7 @@
   }
 
   function appendPurpose(row, item, next) {
-    const key = "purpose:" + (item.card_ref || item.worker_label);
+    const key = "purpose:" + workerKey(item);
     const card = item.purpose_card;
     if (!card?.conditions?.length) {
       appendReadable(row, "業務の目的", item.purpose_text || (item.purpose_status === "invalid"
@@ -561,12 +722,16 @@
     }
   }
 
-  function workerCard(item) {
+  function workerCard(item, canRequest = state.canRequest) {
     const row = document.createElement("li");
     const heading = document.createElement("h4");
     row.className = "worker-card";
+
+    row.tabIndex = -1;
+    row.setAttribute("data-map-key", "card:" + workerKey(item));
     heading.textContent = text(item.worker_label, "Worker");
-    cardControls(row, heading, item);
+    cardControls(row, heading, item, canRequest);
+    if (item.project_label) row.append(purposePart("p", "reading-meta", item.project_label));
     const purposeNext = {
       pending: "次の作業をCAOが判断する必要があります。",
       waiting: "目的の継続は、記録された観測時刻を待っています。",
@@ -578,7 +743,7 @@
     appendPurpose(row, item, purposeNext);
     if (item.purpose_supervision_state === "waiting" && item.purpose_resume_at) {
       appendReadable(row, "次の観測時刻", localTimestamp(item.purpose_resume_at),
-        `worker:${item.worker_label}:purpose-resume`);
+        `worker:${workerKey(item)}:purpose-resume`);
     }
     const attentionText = attentionReasonLabel(item.attention_reason);
     if (attentionText) {
@@ -589,7 +754,7 @@
     }
     const workItems = Array.isArray(item.current_work_items) ? item.current_work_items : [];
     workItems.forEach((work) => appendWork(row, work));
-    const technical = disclosure(`worker:${item.worker_label}`, "接続・モデル詳細", "worker-technical");
+    const technical = disclosure(`worker:${workerKey(item)}`, "接続・モデル詳細", "worker-technical");
     const facts = document.createElement("dl");
     [
       ["接続状態", item.runner_connection_state], ["Runner", item.runner_adapter],
@@ -607,15 +772,377 @@
     return row;
   }
 
+  const categories = [
+    ["user_confirmation", "確認待ち"], ["stopped_or_failed", "停止・異常"],
+    ["cao_processing", "CAOが処理中"], ["working", "作業中"],
+    ["ready", "待機・再開可能"], ["inactive_workers", "停止済み・移行"],
+  ];
+  let previousRows = new Map();
+  const workerKey = item => item.display_ref || item.card_ref || item.worker_label;
+
+  function jump(label, target, key, inactive = false) {
+    const button = purposePart("button", "map-link", label);
+    button.type = "button";
+    button.setAttribute("data-map-key", key);
+    button.onclick = () => {
+      if (inactive) byId("inactive-section").open = true;
+      target.focus({preventScroll: true});
+      target.scrollIntoView({block: "start"});
+    };
+    return button;
+  }
+
+  // Reused panels must resolve card versions and overlaps from the committed snapshot.
+  let goalContext = null;
+  function prepareMaps(operator, workerRows, canRequest) {
+    const groups = new Map();
+    const people = new Map();
+    for (const [category, status] of categories) {
+      for (const item of operator[category] || []) {
+        const name = item.project_label || "未分類";
+        if (!groups.has(name)) groups.set(name, []);
+        const person = {item, category, status, row: workerRows.get(item)};
+        groups.get(name).push(person);
+        if (item.display_ref) people.set(item.display_ref, person);
+      }
+    }
+    const panels = [];
+    for (const [name, members] of groups) {
+      const count = members.filter(m => m.category === "user_confirmation").length;
+      const panel = disclosure("project:" + name,
+        name + " · " + members.length + "人" + (count ? "　確認待ち " + count : ""), "map-panel");
+      for (const {item, category, status, row} of members) {
+        const link = jump(item.worker_label, row, "member:" + workerKey(item), category === "inactive_workers");
+        link.append(purposePart("span", "map-status " + category, status));
+        panel.append(link);
+      }
+      panels.push(panel);
+    }
+    const next = new Map();
+    const created = [];
+    try {
+      for (const goal of operator.shared_goals || []) {
+        const old = goalViews.get(goal.display_ref);
+        const members = goal.nodes.flatMap(n => n.links.map(l => people.get(l.worker)));
+        const signature = JSON.stringify([canRequest, goal, members.map(p =>
+          p && [p.item.worker_label, p.item.project_label, p.category])]);
+        if (old?.signature === signature && members.every((p, i) => p?.row === old.rows[i])) {
+          next.set(goal.display_ref, old);
+          continue;
+        }
+        const panel = goalPanel(goal, people, created, canRequest);
+        next.set(goal.display_ref, {signature, panel, rows: members.map(p => p?.row),
+          diagram: created.at(-1), left: old?.diagram.viewport.scrollLeft || 0});
+      }
+    } catch (error) {
+      for (const {observer} of created) observer.disconnect();
+      throw error;
+    }
+    return () => {
+      patchList(byId("project-list"), panels);
+      if (panels.length) show("projects"); else hide("projects");
+      for (const [id, view] of goalViews) {
+        if (next.get(id) !== view) view.diagram.observer.disconnect();
+      }
+      place(byId("goal-list"), Array.from(next.values(), v => v.panel));
+      if (next.size) show("shared-goals"); else hide("shared-goals");
+      for (const [id, view] of next) {
+        if (goalViews.get(id) !== view) view.diagram.viewport.scrollLeft = view.left;
+      }
+      goalViews = next;
+      goalContext = {goals: operator.shared_goals || [], people};
+      goalReview?.revalidate(goalContext.goals, people, canRequest);
+    };
+  }
+
+  // Only the geometry depends on inputs. Outcomes come from the snapshot.
+  let goalViews = new Map();
+  function goalDiagram(goal, buttons, key, diagrams) {
+    const viewport = purposePart("div", "goal-viewport", "");
+    viewport.tabIndex = 0;
+    viewport.setAttribute("role", "region");
+    viewport.setAttribute("aria-label", "条件の関係図 · 左右にスクロールできます");
+    viewport.setAttribute("data-map-key", key + ":diagram");
+    const canvas = purposePart("div", "goal-canvas", "");
+    viewport.append(canvas);
+    const ranks = new Map();
+    function rank(n) {
+      if (!ranks.has(n)) {
+        ranks.set(n, 0);
+        const inputs = goal.nodes[n - 1].inputs;
+        ranks.set(n, inputs.length ? 1 + Math.max(...inputs.map(rank)) : 0);
+      }
+      return ranks.get(n);
+    }
+    const depth = Math.max(...buttons.map((_, i) => rank(i + 1)));
+    const rows = Array.from({length: depth + 1}, () => purposePart("div", "goal-level", ""));
+    buttons.forEach((button, i) => rows[rank(i + 1)].append(button));
+    const edges = [];
+    const ports = goal.nodes.map((node, i) => {
+      const incoming = [];
+      node.inputs.forEach(source => {
+        // A dedicated empty slot keeps long paths clear of intervening nodes.
+        const stops = [buttons[source - 1]];
+        for (let r = rank(source) + 1; r < rank(i + 1); r++) {
+          const via = purposePart("span", "goal-via", "");
+          rows[r].append(via);
+          stops.push(via);
+        }
+        stops.push(buttons[i]);
+        const edge = {source, target:i + 1, stops};
+        incoming.push(edge);
+        edges.push(edge);
+      });
+      return incoming;
+    });
+    const svg = tag => document.createElementNS("http://www.w3.org/2000/svg", tag);
+    const lines = svg("svg");
+    lines.setAttribute("aria-hidden", "true");
+    canvas.append(...rows, lines);
+    function draw() {
+      const origin = canvas.getBoundingClientRect();
+      if (!origin.width) return;
+      // Keep arrowheads in the same left-to-right order as their approach.
+      for (const group of ports) {
+        const approach = edge => edge.stops.at(-2).getBoundingClientRect().left;
+        group.sort((a, b) => approach(a) - approach(b));
+        group.forEach((edge, i) => { edge.fraction = (i + 1) / (group.length + 1); });
+      }
+      const paths = edges.map(({source, target, stops, fraction}) => {
+        let x, y, d;
+        stops.forEach((stop, i) => {
+          const rect = stop.getBoundingClientRect();
+          const end = i === stops.length - 1;
+          const cx = rect.left - origin.left + rect.width * (end ? fraction : .5);
+          const top = rect.top - origin.top;
+          if (i) {
+            const mid = (y + top) / 2;
+            d += ` C ${x} ${mid} ${cx} ${mid} ${cx} ${end ? top - 3 : top}`;
+          }
+          x = cx;
+          y = rect.bottom - origin.top;
+          if (!i) d = "M " + x + " " + y;
+          else if (!end) d += " V " + y;
+          else d += " m -4 -5 l 4 6 4 -6";
+        });
+        const path = svg("path");
+        path.setAttribute("d", d);
+        path.setAttribute("data-input", source + "-" + target);
+        return path;
+      });
+      lines.replaceChildren(...paths);
+    }
+    const observer = new ResizeObserver(draw);
+    for (const el of [canvas, ...rows, ...buttons]) observer.observe(el);
+    diagrams.push({observer, viewport, key});
+    return viewport;
+  }
+
+  function goalPanel(goal, people, diagrams, canRequest) {
+    const verdict = goalVerdict;
+    const role = goalRole;
+    const effect = {enables:"可能にする", improves:"改善", conflicts:"競合", degrades:"悪化"};
+    const key = "goal:" + goal.display_ref;
+    const links = goal.nodes.flatMap(node => node.links);
+    const projects = new Set(links.map(link => people.get(link.worker)?.item.project_label || "未分類"));
+    if (!links.length) projects.add("未分類");
+    const panel = disclosure(key, "", "map-panel");
+    const summary = panel.children[0];
+    summary.append(purposePart("span", "goal-projects", [...projects].join(" ／ ")),
+      purposePart("span", "goal-name", goal.title));
+    const status = purposePart("span", "purpose-verdict " + goal.status, verdict[goal.status]);
+    if (goal.status === "met" && canRequest && /^[a-f0-9]{64}$/.test(goal.finish_ref)) {
+      const cleanup = purposePart("span", "goal-cleanup", "");
+      const button = purposePart("button", "goal-finish", "片付け");
+      button.type = "button";
+      button.setAttribute("data-map-key", "finish-goal:" + goal.display_ref);
+      button.onclick = event => {
+        event.preventDefault();
+        event.stopPropagation();
+        if (!button.isConnected) return;
+        const {goals, people: latest} = goalContext;
+        const current = goals.find(g => g.display_ref === goal.display_ref);
+        if (current?.finish_ref === goal.finish_ref) {
+          requestDialog(finishCandidates(current, goals, latest), "finish", current);
+        }
+      };
+      cleanup.append(status, button);
+      summary.append(cleanup);
+    } else {
+      summary.append(status);
+    }
+    summary.append(
+      purposePart("span", "goal-action", (links.length ? "" : "担当なし · ") + "関係図を開く"),
+      purposePart("span", "goal-action close-map", "関係図を閉じる"));
+    const ruleLabel = node => ({observe:"観測", all:"すべて", any:"いずれか",
+      sum:"合計 " + node.total + " / 基準 " + node.threshold})[node.rule];
+    const boxes = goal.nodes.map((node, index) => {
+      const box = document.createElement("section");
+      box.className = "map-node";
+      box.tabIndex = -1;
+      box.setAttribute("data-map-key", key + ":node:" + index);
+      const title = (index + 1 === goal.root ? "最終条件 " : "") + (index + 1) + "　" + node.title;
+      box.append(purposePart("h5", "", title),
+        purposePart("span", "purpose-verdict " + node.status,
+          verdict[node.status] + (node.recheck ? " · 再確認が必要" : "")));
+      return box;
+    });
+    const root = jump("最終条件 " + goal.root + " へ", boxes[goal.root - 1], key + ":root");
+    const buttons = boxes.map((box, i) => {
+      const node = goal.nodes[i];
+      const button = jump("", box, key + ":condition:" + i);
+      if (i + 1 === goal.root) button.className += " goal-root";
+      button.append(purposePart("span", "goal-rule", ruleLabel(node)),
+        purposePart("strong", "", box.children[0].textContent),
+        purposePart("span", box.children[1].className, box.children[1].textContent));
+      return button;
+    });
+    panel.append(root, purposePart("p", "goal-guide",
+      "実線 ↓ 入力から利用先へ · 左右にスクロールし、条件を選ぶと詳細と担当へ移動" +
+      (goal.influences.length ? " ／ 破線 ⇢ 参考の影響（判定外）" : "")),
+      goalDiagram(goal, buttons, key, diagrams));
+    goal.nodes.forEach((node, index) => {
+      const box = boxes[index];
+      const prefix = key + ":" + index;
+      const inputs = purposePart("div", "map-inputs", ruleLabel(node) + (node.inputs.length ? " ← 入力" : ""));
+      for (const source of node.inputs) {
+        inputs.append(jump("条件 " + source + " · " + verdict[goal.nodes[source - 1].status], boxes[source - 1], prefix + ":input:" + source));
+      }
+      box.append(inputs);
+      if (!node.links.some(link => link.role !== "use")) {
+        box.append(purposePart("p", "reading-meta", "実施・検証は未割当"));
+      }
+      for (const link of node.links) {
+        const person = people.get(link.worker);
+        if (!person) continue;
+        const {item, row, category} = person;
+        box.append(jump(role[link.role] + " → " + item.worker_label + (item.project_label ? " · " + item.project_label : ""), row,
+          prefix + ":" + link.role + ":" + link.worker, category === "inactive_workers"));
+      }
+    });
+
+    if (goal.influences.length) {
+      const notes = purposePart("div", "map-notes", "参考 · 判定に使わない影響");
+      goal.influences.forEach((edge, index) => {
+        const line = document.createElement("div");
+        for (const end of ["source", "target"]) {
+          line.append(jump(boxes[edge[end] - 1].children[0].textContent, boxes[edge[end] - 1], key + ":note:" + index + end));
+          if (end === "source") line.append(purposePart("span", "goal-effect", effect[edge.effect]));
+        }
+        notes.append(line);
+      });
+      panel.append(notes);
+    }
+    boxes.forEach((box, i) => box.append(jump("関係図に戻る", buttons[i], key + ":back:" + i)));
+    panel.append(...boxes);
+    return panel;
+  }
+
+  // The detached builders produce plain text and trusted attributes only.
+  // Match within the parent, including optional siblings and repeated labels.
+  function identity(node) {
+    return JSON.stringify([node.nodeName, node.patchKey ?? node.getAttribute?.("data-reading-key")
+      ?? node.getAttribute?.("data-map-key") ?? node.classList?.[0]]);
+  }
+
+  function place(parent, nodes) {
+    if (!parent.insertBefore) return parent.replaceChildren(...nodes);
+    const wanted = new Set(nodes);
+    for (const child of Array.from(parent.childNodes)) if (!wanted.has(child)) child.remove();
+    let at = parent.firstChild;
+    for (const node of nodes) {
+      if (node !== at) {
+        if (parent.moveBefore && node.isConnected && parent.isConnected) parent.moveBefore(node, at);
+        else parent.insertBefore(node, at);
+      }
+      at = node.nextSibling;
+    }
+  }
+
+  function patchList(parent, nodes) {
+    if (!parent.childNodes) return parent.replaceChildren(...nodes);
+    const pool = new Map();
+    for (const child of parent.childNodes) {
+      const key = identity(child);
+      if (!pool.has(key)) pool.set(key, []);
+      pool.get(key).push(child);
+    }
+    place(parent, nodes.map(node => {
+      const current = pool.get(identity(node))?.shift();
+      if (!current) return node;
+      patchNode(current, node);
+      return current;
+    }));
+  }
+
+  function patchNode(current, node) {
+    if (current.nodeType === 3) {
+      if (current.data !== node.data) current.data = node.data;
+      return;
+    }
+    for (const name of current.getAttributeNames()) {
+      if (name !== "open" && !node.hasAttribute(name)) current.removeAttribute(name);
+    }
+    for (const {name, value} of node.attributes) {
+      if (name !== "open" && current.getAttribute(name) !== value) current.setAttribute(name, value);
+    }
+    if (node.type === "checkbox" && current.checked !== node.checked) current.checked = node.checked;
+    for (const name of ["onclick", "onchange", "ondragstart", "ondragend"]) {
+      if (node[name] || current[name]) current[name] = node[name];
+    }
+    patchList(current, Array.from(node.childNodes));
+  }
+
+  function prepareRows(operator, canRequest) {
+    const rows = new Map();
+    const next = new Map();
+    const edits = [];
+    const groups = new Map();
+    const anonymous = new Map();
+    for (const [key] of categories) {
+      const items = operator[key] || [];
+      groups.set(key, items.map(item => {
+        const signature = JSON.stringify([canRequest, item]);
+        // Legacy read-only entries may lack both references. Never bind actions by name.
+        let id = item.display_ref || item.card_ref;
+        if (!id) {
+          const occurrence = anonymous.get(signature) || 0;
+          anonymous.set(signature, occurrence + 1);
+          id = occurrence + ":" + signature;
+        }
+        const old = previousRows.get(id);
+        let row = old?.row;
+        if (old?.signature !== signature) {
+          const fresh = workerCard(item, canRequest);
+          if (row?.childNodes) edits.push(() => patchNode(row, fresh));
+          else row = fresh;
+        }
+        if (next.has(id)) throw new Error("duplicate worker reference");
+        next.set(id, {signature, row});
+        rows.set(item, row);
+        return row;
+      }));
+    }
+    const maps = prepareMaps(operator, rows, canRequest);
+    return () => {
+      edits.forEach(apply => apply());
+      for (const [key, group] of groups) place(byId(key.replaceAll("_", "-")), group);
+      maps();
+      previousRows = next;
+    };
+  }
+
   function renderWorkerGroup(operator, key, sectionId, listId) {
     const workers = Array.isArray(operator[key]) ? operator[key] : [];
-    const list = byId(listId);
-    list.replaceChildren(...workers.map(workerCard));
-    byId(listId + "-count").textContent = String(workers.length);
+    setText(byId(listId + "-count"), String(workers.length));
     const link = byId(listId + "-link");
-    if (workers.length) link.setAttribute("href", "#" + sectionId);
-    else link.removeAttribute("href");
-    byId(sectionId).hidden = !workers.length;
+    if (workers.length) {
+      if (link.getAttribute?.("href") !== "#" + sectionId) link.setAttribute("href", "#" + sectionId);
+      show(sectionId);
+    } else {
+      link.removeAttribute("href");
+      hide(sectionId);
+    }
     return workers.length;
   }
 
@@ -638,6 +1165,12 @@
   }
 
   function renderSnapshot(body) {
+    const selection = window.getSelection?.();
+    const range = selection?.anchorNode && selection.focusNode && !selection.isCollapsed && [selection.anchorNode, selection.anchorOffset,
+      selection.focusNode, selection.focusOffset];
+    const active = document.activeElement;
+    const targetKey = document.activeElement?.getAttribute?.("data-map-key");
+    const top = active?.getBoundingClientRect?.().top;
     const focused = document.activeElement && document.activeElement.closest
       ? document.activeElement.closest("details[data-reading-key]") : null;
     const focusedKey = focused ? focused.getAttribute("data-reading-key") : null;
@@ -651,9 +1184,9 @@
     const authority = body && body.authority || {};
     const operator = body && body.operator || {};
     const delivery = operator.runtime_delivery || {};
-    state.cursor = text(body && body.cursor, "");
-    state.snapshotDigest = text(body && body.snapshot_digest, "");
-
+    const cursor = text(body && body.cursor, "");
+    const applyRows = prepareRows(operator, body.can_request === true);
+    applyRows();
     state.canRequest = body.can_request === true;
     const caoProcessing = renderWorkerGroup(
       operator, "cao_processing", "cao-processing-section", "cao-processing"
@@ -669,26 +1202,25 @@
     setupRequests(state.canRequest ? operator : {});
     show("current-workers");
     const total = caoProcessing + userConfirmation + stoppedOrFailed + working + ready;
-    byId("worker-count").textContent = String(total);
+    setText(byId("worker-count"), String(total));
     if (!total) {
       show("empty-current");
     }
     else hide("empty-current");
 
     show("recently-completed-section");
-    if (!state.readerLoaded) {
+    if (!state.readerLoaded && !state.readerLoading) {
       state.readerItems = Array.isArray(operator.recently_completed) ? operator.recently_completed : [];
       renderWorkIndex();
     }
-    if (state.readerLoaded && state.readerCursor !== state.cursor) show("history-refresh");
+    if (state.readerLoaded && state.readerCursor !== cursor) show("history-refresh");
 
     const inactive = Array.isArray(operator.inactive_workers) ? operator.inactive_workers : [];
-    byId("inactive-workers").replaceChildren(...inactive.map(workerCard));
+
     if (inactive.length) show("inactive-section");
     else hide("inactive-section");
 
-    const runtime = byId("runtime-summary");
-    runtime.replaceChildren();
+    const runtime = document.createElement("dl");
     appendDefinition(runtime, "Authority", authority.mode);
     appendDefinition(runtime, "Generation", authority.generation);
     appendDefinition(runtime, "Runtime sessions", delivery.runtime_count || 0);
@@ -702,15 +1234,39 @@
         .map(([key, value]) => `${key}: ${value}`)
         .join(", ") || "none"
     );
+    patchList(byId("runtime-summary"), Array.from(runtime.children));
     show("runtime-section");
-    if (focusedKey && document.querySelectorAll) {
+    if (active?.isConnected) {
+      if (document.activeElement !== active) active.focus({ preventScroll: true });
+      if (targetKey && top != null && top >= 0 && top < window.innerHeight) {
+        const delta = active.getBoundingClientRect().top - top;
+        if (delta) window.scrollBy(0, delta);
+      }
+    } else if (!active?.isConnected && targetKey && document.querySelectorAll) {
+      for (const target of document.querySelectorAll("[data-map-key]")) {
+        if (target.getAttribute("data-map-key") === targetKey) {
+          target.focus({ preventScroll: true });
+          if (top != null) window.scrollBy(0, target.getBoundingClientRect().top - top);
+          break;
+        }
+      }
+    } else if (!active?.isConnected && focusedKey && document.querySelectorAll) {
       for (const details of document.querySelectorAll("details[data-reading-key]")) {
         if (details.getAttribute("data-reading-key") === focusedKey) {
           details.children[0].focus({ preventScroll: true });
+          if (top != null) window.scrollBy(0, details.children[0].getBoundingClientRect().top - top);
           break;
         }
       }
     }
+    if (range && range[0].isConnected && range[2].isConnected &&
+        range[0].length >= range[1] && range[2].length >= range[3] &&
+        (selection.anchorNode !== range[0] || selection.focusNode !== range[2] ||
+         selection.anchorOffset !== range[1] || selection.focusOffset !== range[3])) {
+      selection.setBaseAndExtent(...range);
+    }
+    state.cursor = cursor;
+    state.snapshotDigest = text(body.snapshot_digest, "");
   }
 
   const exchangeLabel = (kind) => ({
@@ -732,10 +1288,11 @@
     const query = (byId("history-search").value || "").trim().toLocaleLowerCase();
     const items = state.readerItems.filter((item) =>
       `${item.work_title || ""} ${item.worker_label || ""}`.toLocaleLowerCase().includes(query));
-    byId("recently-completed").replaceChildren(...items.map((item) => {
+    patchList(byId("recently-completed"), items.map((item) => {
       const row = document.createElement("li");
       const button = document.createElement("button");
       button.type = "button";
+      row.patchKey = item.history_reference;
       button.className = "history-choice";
       button.setAttribute("aria-pressed", String(item.history_reference === state.readerSelection));
       button.setAttribute("data-history-reference", item.history_reference || "");
@@ -897,12 +1454,13 @@
 
   function renderHistory() {
     const list = byId("history");
-    list.replaceChildren();
-    state.history.slice(-20).reverse().forEach((event) => {
+    const rows = state.history.slice(-20).reverse().map((event) => {
       const row = document.createElement("li");
       row.textContent = `${text(event.type)} · ${text(localTimestamp(event.occurred_at))}`;
-      list.append(row);
+      row.patchKey = row.textContent;
+      return row;
     });
+    patchList(list, rows);
     if (state.history.length) show("history-section");
     else hide("history-section");
   }
@@ -910,9 +1468,10 @@
   async function loadHistory() {
     const response = await fetchWithDeadline("/dashboard/api/history?limit=20", {
       credentials: "same-origin",
-    });
-    if (!response.ok) return;
-    const body = await response.json();
+    }, REQUEST_DEADLINE_MS, true);
+    if (!response.ok) throw new Error("history unavailable");
+    const body = response.body;
+    if (state.history.length) return;
     state.history = Array.isArray(body.items)
       ? body.items
         .map((item) => item.event || {})
@@ -929,29 +1488,44 @@
       credentials: "same-origin",
       body: JSON.stringify({ cursor: state.cursor, snapshot_digest: state.snapshotDigest }),
     });
-    if (response.status === 401) return false;
+    if (response.status === 401 || response.status === 403) return false;
     if (!response.ok) throw new Error("render observation unavailable");
     return true;
   }
 
   async function refresh(resync = false) {
-    const response = await fetchWithDeadline(
-      "/dashboard/api/snapshot",
-      { credentials: "same-origin" },
-    );
-    if (response.status === 401) {
-      show("bootstrap");
-      setConnection("ダッシュボードへのアクセスが必要です。", true);
-      byId("dashboard").setAttribute("aria-busy", "false");
-      return false;
+    const revision = state.snapshotRevision;
+    if (revision > state.completedRevision) {
+      state.phase = "取得";
+      const response = await fetchWithDeadline("/dashboard/api/snapshot",
+        { credentials: "same-origin" }, SNAPSHOT_DEADLINE_MS, true);
+      if (response.status === 401 || response.status === 403) return false;
+      if (!response.ok) throw new Error("snapshot unavailable");
+      const body = response.body;
+      if (body?.format !== "cao-dashboard-read-model/v1" || typeof body.cursor !== "string" || !body.cursor ||
+          typeof body.snapshot_digest !== "string" ||
+          !/^[0-9a-f]{64}$/.test(body.snapshot_digest) || !body.operator ||
+          !categories.every(([key]) => Array.isArray(body.operator[key])) ||
+          !Array.isArray(body.operator.recently_completed)) {
+        throw new Error("invalid snapshot");
+      }
+      state.phase = "描画";
+      renderSnapshot(body);
+      // Only observation remains for this revision. A newer barrier still needs a read.
+      if (state.snapshotRevision === revision) {
+        state.snapshotRevision = 0;
+        goalReview?.selection();
+      }
+      if (!state.historyStarted) {
+        state.historyStarted = true;
+        void loadHistory().catch(() => { state.historyStarted = false; });
+      }
+      if (!state.readerLoaded && !state.readerLoading) {
+        setupReader();
+        void loadWorkIndex();
+      }
     }
-    if (!response.ok) throw new Error("snapshot unavailable");
-    renderSnapshot(await response.json());
-    if (!state.history.length) await loadHistory();
-    if (!state.readerLoaded && !state.readerLoading) {
-      setupReader();
-      void loadWorkIndex();
-    }
+    state.phase = "表示確認";
     if (!await reportRendered()) return false;
     setConnection(resync ? "再同期しました。接続中…" : "接続済み");
     byId("dashboard").setAttribute("aria-busy", "false");
@@ -975,35 +1549,49 @@
   }
 
   function enqueueRefreshAttempt(revision) {
+    if (state.refreshQueued || state.retryTimer !== null || revision <= state.completedRevision) return;
+    state.refreshQueued = true;
     state.updateQueue = state.updateQueue
       .then(async () => {
-        if (revision <= state.completedRevision) return;
         const targetRevision = state.pendingRevision;
         const shouldReconnect = state.reconnectAfterRefresh;
         if (!await refresh(shouldReconnect)) {
-          state.completedRevision = Math.max(state.completedRevision, targetRevision);
-          state.reconnectAfterRefresh = false;
-          clearRetry();
+          state.source?.close();
+          state.source = null;
+          state.canRequest = false;
+          setupRequests({});
+          goalReview?.revalidate([], new Map(), false);
+          show("bootstrap");
+          setConnection("ダッシュボードへのアクセスが必要です。", true);
+          byId("dashboard").setAttribute("aria-busy", "false");
+          state.authRequired = true;
           return;
         }
-        state.completedRevision = Math.max(state.completedRevision, targetRevision);
-        if (state.completedRevision < state.pendingRevision) {
-          return;
-        }
-        clearRetry();
-        if (state.reconnectAfterRefresh) {
-          state.reconnectAfterRefresh = false;
+        if (state.reconnectAfterRefresh && targetRevision === state.pendingRevision) {
           connect();
+          state.reconnectAfterRefresh = false;
         }
+        state.completedRevision = targetRevision;
+        clearRetry();
       })
       .catch(() => {
-        setConnection("更新を表示できませんでした。同じ更新を再取得しています。", true);
+        const retry = state.snapshotRevision ? "同じ更新を再取得しています。" : "再試行しています。";
+        setConnection("更新の" + state.phase + "に失敗しました。" + retry, true);
         scheduleRetry();
+      })
+      .finally(() => {
+        state.refreshQueued = false;
+        if (!state.authRequired) enqueueRefreshAttempt(state.pendingRevision);
       });
   }
 
-  function requestRefresh({ reconnect = false } = {}) {
+  function requestRefresh({ reconnect = false, observeOnly = false } = {}) {
+    if (state.authRequired) return;
     state.pendingRevision += 1;
+    if (!observeOnly) {
+      state.snapshotRevision = state.pendingRevision;
+      goalReview?.selection();
+    }
     state.reconnectAfterRefresh = state.reconnectAfterRefresh || reconnect;
     enqueueRefreshAttempt(state.pendingRevision);
   }
@@ -1023,7 +1611,7 @@
     }
 
     state.lastEventId = eventId;
-    state.history.push(body.event || {});
+    state.history.push(body?.event || {});
     if (state.history.length > 20) state.history.splice(0, state.history.length - 20);
     renderHistory();
   }
@@ -1040,17 +1628,13 @@
       requestRefresh();
       return;
     }
-    reportRendered()
-      .then((rendered) => {
-        if (rendered) setConnection("接続済み");
-        else requestRefresh();
-      })
-      .catch(() => requestRefresh());
+    if (state.pendingRevision === state.completedRevision) requestRefresh({observeOnly: true});
   }
 
   function enqueueResync(source) {
+    if (state.source !== source) return;
     source.close();
-    if (state.source === source) state.source = null;
+    state.source = null;
     requestRefresh({ reconnect: true });
   }
 
@@ -1059,10 +1643,15 @@
     const query = state.cursor ? `?after=${encodeURIComponent(state.cursor)}` : "";
     const source = new EventSource(`/dashboard/api/stream${query}`);
     state.source = source;
-    source.addEventListener("dashboard-update", enqueueUpdate);
-    source.addEventListener("dashboard-synced", enqueueSync);
+    state.lastEventId = state.cursor;
+    const current = handler => event => {
+      if (state.source === source) handler(event);
+    };
+    source.addEventListener("dashboard-update", current(enqueueUpdate));
+    source.addEventListener("dashboard-synced", current(enqueueSync));
     source.addEventListener("resync-required", () => enqueueResync(source));
     source.onopen = () => {
+      if (state.source !== source) return;
       setConnection("同期を確認しています…");
     };
     source.onerror = () => {

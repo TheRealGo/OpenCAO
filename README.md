@@ -77,7 +77,10 @@ truth.
 - separate exact/standing effect grants with unresolved-outcome protection
 - versioned Worker business purposes and fixed acceptance evidence across task revisions
 - queued task revision, durable notification reconciliation and bounded state reads
-- owner-local preference capture tools with private feedback receipts
+- optional owner-local preference capture tools with private feedback receipts
+- [case evidence](docs/security.md#case-procedures-and-delegated-effects) recorded by
+  an attached supervisor with `cao_record_case_evidence`. Use opaque labels.
+  Recording or withdrawing evidence leaves effect grants unchanged.
 
 ## Install on macOS with Codex Desktop
 
@@ -183,7 +186,10 @@ with its `.venv` active.
 checkout. It uses Git to locate `.venv/bin/python`. Keep the checkout and
 virtual environment together. During a delegated task it blocks checks such as
 `git status` in that Worker's directory. The supervisor can still read other
-reports and inspect Git objects pinned to immutable commit IDs.
+reports and inspect Git objects pinned to immutable commit IDs. To read the
+supervisor conversation ID in a shared directory, run exactly
+`printenv CODEX_THREAD_ID` on its own. The hook checks the whole command.
+Extra arguments, redirects and chained commands do not qualify for this exception.
 
 **Enable notification supervision.** Generate the two additional commands
 using the same virtual environment and absolute config path as the bridge.
@@ -229,7 +235,12 @@ In the supervisor conversation, ask CAO to use this sequence:
    server or working Dashboard alone cannot confirm either attachment.
 2. Use `cao_new_worker_thread` with the existing project directory you selected.
    The default runner is Codex. Private placement configuration is generated
-   locally on first use; no author's workspace registry is needed.
+   locally on first use. To group Codex Workers, supply a public `project_label`
+   with the first `working_directory` and `idempotency_key`. In the same
+   supervisor and project scope, reuse the exact label with a fresh key for
+   each additional Worker. You may then omit the directory. Specify each
+   relative work folder in its instruction. A label grants no permissions.
+   See the [Worker protocol](docs/protocols.md).
 3. Define the Worker's business purpose with `cao_set_worker_purpose`, including
    its target outcome, acceptance evidence, scope, completion condition, authority
    and action when outcomes remain unmet (`contract.unmet_action`).
@@ -313,7 +324,18 @@ It is separate from this local quickstart. The repository includes no account,
 domain, access policy, tunnel credential, or deployed Dashboard belonging to its
 author.
 
+Use **プロジェクト** to jump to a Worker card. In **全体ゴール**, choose
+**関係図を開く** to trace dependencies and see who produces, verifies or uses
+each result. Workers without public labels appear under **未分類**.
+
 ### Dashboard features that need separate setup
+
+- **Request Worker closure.** This requires a session with request permission.
+  The local read-only link cannot submit requests. For a met goal, choose
+  **片付け**, review the selection and choose **関連ワーカーをクローズ** to
+  submit up to 50 requests. Workers shared with unfinished goals require
+  explicit selection. Check the resulting Worker states separately.
+  See [project and goal controls](docs/dashboard-read-model.md#project-index-and-futura-diagrams).
 
 - **Open a Worker conversation.** On the Mac that owns the installation, run
   `cao-dashboard install-session-opener` once. For a custom installation append
@@ -447,7 +469,10 @@ checkout but have separate home, temporary and pytest cache directories.
 Both must exit successfully. Reproduce the first runner with
 `uv run python tools/run_ci_shard.py --ci-shard 0 --ci-count 8`.
 Keep collection deterministic across runners of the same version.
-Both test checks require every shard to succeed. Local `pytest` runs all tests.
+Both test checks require every shard to succeed. Local `pytest` runs the
+suite with opt-in checks skipped by default. Install Node.js on PATH to
+exercise the Dashboard runtime tests. The [offline browser checks](docs/dashboard-operator-edge.md)
+for native selection and goal closure run separately with Playwright.
 
 ```bash
 python -m compileall -q src

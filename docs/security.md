@@ -96,10 +96,26 @@ This is an application boundary, not an operating-system sandbox. Run the daemon
 Schema 55 adds case procedures, delegation conditions and case reservations.
 It imports no grants from memory or from old task text. The administrative
 supervisor records verified requester decisions and current procedures through
-separate authenticated inputs. Attached conversations can read decisions and
-set purpose but cannot maintain these records. Source labels identify evidence
-that the administrator checked. The service does not authenticate the underlying
+separate authenticated inputs. Only administrators maintain executable
+procedures, assessments, pauses and grants. Administrative source labels
+identify evidence that the administrator checked. The service does not authenticate the underlying
 business document or interpret arbitrary prose as a policy.
+
+Schema 56 adds `case_evidence` without importing any permissions. Only an
+authenticated conversation can call `cao_record_case_evidence`. The server
+checks the active conversation credential inside the write transaction and
+derives the principal and project from its attachment. Other conversations in
+that same scope can read and revise the records. Neither a Worker nor a runtime
+credential can write them. Store opaque labels only. Do not include excerpts,
+credentials, private paths, identities or document URLs.
+
+The two revision streams describe what the conversation reports. Neither
+authenticates the requester. Neither enters grant matching, validates a
+condition, consumes a use, changes a stop or modifies the registered route.
+The review input separates `conversation_evidence` from `supervisor_effect`.
+A matching step or source label does not prove approval. A withdrawal here
+does not revoke a grant. Stop acting and use the administrative controls
+below to reconcile a changed authorization. See `tests/test_case_evidence.py`.
 
 * `POST /api/v1/effects/practices` takes an active `attachment_id` and a `step`.
   Use an opaque case ID unique to this supervisor, bound to the attachment's

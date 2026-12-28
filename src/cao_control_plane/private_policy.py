@@ -311,6 +311,11 @@ class OwnerPrivatePolicyEdge:
             return False
         return self.has_registered_workspace_ref(workspace_ref)
 
+    def matches_workspace_target(self, supplied: Path, resolved: Path) -> bool:
+        """Compare an explicit Directory without registering a losing candidate."""
+        canonical, _ = self._registered_workspace_target(supplied)
+        return canonical == resolved
+
     def resolve_workspace(
         self,
         workspace_ref: str,

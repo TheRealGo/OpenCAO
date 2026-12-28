@@ -35,6 +35,7 @@ from starlette.middleware.base import RequestResponseEndpoint
 from .cloudflare_access import CloudflareAccessJWTValidator, CloudflareAccessSettings
 from .dashboard_history import HISTORY_KINDS, HISTORY_REFERENCE, full_operator_text
 from .dashboard_presentation import local_timestamp_display
+from .dashboard_projects import public_goals, public_membership
 from .dashboard_purpose import public_card
 from .dashboard_status import ATTENTION_REASONS, CAO_SUPERVISION_STATES
 from .projection import sanitize_operator_text
@@ -879,6 +880,7 @@ def _operator_view(body: Mapping[str, Any]) -> dict[str, Any]:
             key: _count(_field(value.get("counts"), key, 0)) for key in _OPERATOR_COUNT_KEYS
         },
         **categories,
+        **public_goals(value.get("shared_goals"), categories),
         # Compatibility only. Category membership remains exclusively owned by
         # the server and is never reconstructed from this flat alias.
         "work_items": _work_items(value.get("work_items")),
@@ -901,6 +903,7 @@ def _worker_items(value: object) -> list[dict[str, Any]]:
                     "request_status": _safe_enum(raw_worker.get("request_status"))}
                    if _safe_digest(raw_worker.get("card_ref")) else {}),
                 "worker_label": worker_label or f"Worker {index}",
+                **public_membership(raw_worker),
                 **public_card(raw_worker.get("purpose_card")),
                 "purpose_text": full_operator_text(raw_worker.get("purpose_text")),
                 "purpose_status": (

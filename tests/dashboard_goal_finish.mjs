@@ -1,0 +1,209 @@
+// Optional offline layout check. Run from the repository root with Node and Playwright.
+import assert from "node:assert/strict";
+import fs from "node:fs";
+const { chromium } = await import(process.env.PW || "playwright");
+const read = ext => fs.readFileSync("src/cao_control_plane/static/dashboard." + ext, "utf8");
+const workers = Array.from({length: 51}, (_, i) => ({
+  display_ref: String(i).padStart(64, "0"), card_ref: "card-" + i,
+  worker_label: ["実施担当", "検証担当", "利用担当", "依頼中担当", "参照担当"][i] || "担当" + i,
+  current_work_items: [],
+}));
+const link = (i, role = "produce") => ({worker: workers[i].display_ref, role});
+const condition = links => ({title:"条件", status:"met", inputs:[], rule:"observe", links});
+const goal = (id, status, links) => ({
+  display_ref:id, finish_ref:"a".repeat(64), title:"ゴール" + id, status, influences:[], root:1, nodes:[condition(links)],
+});
+const target = goal("A", "met", [link(0), link(1, "verify"), link(2, "use"), link(3), link(4)]);
+target.nodes.push(condition([link(0, "verify")]));
+const snapshot = {can_request:true, operator:{
+  ready:workers.slice(0, 5).map((w,i) => i === 3 ? {...w, request_status:"pending"}
+    : i === 4 ? {...w, card_ref:null} : w),
+  shared_goals:[target, goal("B","unmet",[link(1)]), goal("C","unverified",[link(2)]),
+    goal("D","verify_outcome",[link(2)]), goal("E","met",[link(0)])],
+}};
+
+async function run(browser, width) {
+  const page = await browser.newPage({viewport:{width,height:680}, offline:true});
+  const errors = [];
+  page.on("pageerror", e => errors.push(e.message));
+  await page.route("**/*", route => route.abort());
+  await page.setContent(read("html").replace(/<(link|script) .*?>/g, "").replace("</script>", ""));
+  await page.addStyleTag({content:read("css")});
+  const script = read("js");
+  await page.addScriptTag({content:script.slice(0, script.lastIndexOf("  (async () => {")) +
+    "window.draw = renderSnapshot; window.state = state; })();"});
+  await page.evaluate(() => {
+    window.posts = [];
+    window.closedDialogs = 0;
+    document.querySelector("#request-dialog").addEventListener("close", () => window.closedDialogs++);
+    window.fetch = async (url, options) => {
+      if (options.method === "POST") posts.push([url, JSON.parse(options.body)]);
+      return new Promise(resolve => { window.reply = resolve; });
+    };
+  });
+  const draw = (body = snapshot) => page.evaluate(data => window.draw(data), body);
+  const button = page.locator(".goal-finish").first();
+  const dialog = page.locator("#request-dialog");
+  const checks = page.locator("#goal-candidates input");
+  const send = page.locator("#request-send");
+  const press = key => page.keyboard.press(key);
+  const posts = () => page.evaluate(() => posts);
+  const normal = page.locator("#ready input").first();
+  let closes = 0;
+  const closeAndCheck = async (action = () => press("Escape")) => {
+    await action();
+    await page.waitForFunction(n => window.closedDialogs === n, ++closes, {timeout:3000});
+    assert.ok(await dialog.isHidden());
+    assert.ok(await page.evaluate(() => {
+      const panel = document.querySelector("#goal-list details");
+      const expected = panel?.querySelector(".goal-finish") || panel?.querySelector("summary")
+        || document.querySelector("#current-workers-title");
+      return document.activeElement === expected;
+    }), "focus must return to the original goal or the worker heading");
+  };
+  const open = async () => {
+    await button.focus();
+    await press("Enter");
+    assert.ok(await dialog.isVisible());
+    assert.ok(await dialog.evaluate(d => document.activeElement ===
+      (d.querySelector("#goal-candidates input:enabled") || d.querySelector("#request-cancel"))));
+    assert.equal(await page.locator("#goal-list details").first().getAttribute("open"), null);
+  };
+  await draw();
+  assert.equal(await page.locator(".goal-finish").count(), 2);
+  assert.equal(await button.innerText(), "片付け");
+  const layout = await button.evaluate(el => {
+    const met = el.previousElementSibling;
+    const unverified = document.querySelector("#goal-list summary .purpose-verdict.unverified");
+    const measure = n => {
+      const {top, bottom, x, width, height} = n.getBoundingClientRect();
+      return {top, bottom, center:x + width / 2, width, height, font:getComputedStyle(n).fontSize};
+    };
+    return {met:measure(met), button:measure(el), badge:measure(unverified),
+      label:met.textContent, ink:getComputedStyle(el).color, accent:getComputedStyle(met).color};
+  });
+  assert.equal(layout.label, "達成");
+  assert.ok(layout.button.top >= layout.met.bottom);
+  assert.ok(Math.abs(layout.button.center - layout.met.center) < 1);
+  assert.equal(layout.button.font, layout.badge.font);
+  assert.ok(Math.abs(layout.button.height - layout.badge.height) <= 3);
+  assert.ok(Math.abs(layout.button.width - layout.badge.width) <= 12);
+  assert.equal(layout.ink, layout.accent);
+  await open();
+  assert.equal(await send.innerText(), "関連ワーカーをクローズ");
+  const palette = await send.evaluate(el => {
+    const style = getComputedStyle(el);
+    const probe = document.createElement("span");
+    probe.style.color = "var(--on-accent)";
+    el.append(probe);
+    const expected = getComputedStyle(probe).color;
+    probe.remove();
+    return {ink:style.color, fill:style.backgroundColor, expected};
+  });
+  assert.equal(palette.ink, palette.expected);
+  assert.equal(palette.fill, layout.accent);
+  console.log(width, "片付け", layout, "関連ワーカーをクローズ", palette);
+  assert.deepEqual(await checks.evaluateAll(nodes => nodes.map(n => [n.checked,n.disabled])),
+    [[true,false],[false,false],[false,false],[false,true],[false,true]]);
+  const labels = await page.locator("#goal-candidates label").allInnerTexts();
+  assert.match(labels[1], /ゴールB（未達）/);
+  assert.match(labels[2], /ゴールC（未確認）.*ゴールD（利用結果の確認待ち）/s);
+  assert.match(await page.locator("#request-help").innerText(), /未完了/);
+  const sizes = await page.locator(".goal-finish, #request-dialog, #goal-candidates").evaluateAll(
+    nodes => nodes.map(n => [n.clientWidth,n.scrollWidth,n.getBoundingClientRect().right]));
+  assert.ok(sizes.every(([w,scroll,right]) => w && scroll <= w && right <= width));
+  console.log(width, sizes, labels, await page.locator("#goal-count").innerText());
+  assert.ok(await checks.first().evaluate(n => n === document.activeElement));
+  await press("Space");
+  assert.equal(await checks.first().isChecked(), false);
+  assert.ok(await send.isDisabled());
+  await press("Tab");
+  await press("Space");
+  await draw();
+  assert.ok(await checks.nth(1).isChecked());
+  await closeAndCheck();
+  await open();
+  await closeAndCheck(() => page.click("#request-cancel"));
+  const leadingDisabled = structuredClone(snapshot);
+  leadingDisabled.operator.ready[0].request_status = "pending";
+  await draw(leadingDisabled);
+  await open();
+  assert.ok(await checks.nth(1).evaluate(n => n === document.activeElement && !n.checked));
+  await closeAndCheck();
+  const unavailable = structuredClone(snapshot);
+  unavailable.operator.shared_goals[0].nodes = [condition([link(3),link(4)])];
+  await draw(unavailable);
+  await open();
+  assert.ok(await send.isDisabled());
+  await closeAndCheck(() => press("Enter"));
+  assert.deepEqual(await posts(), []);
+  for (const change of [
+    s => s.operator.ready[0].card_ref = "new",
+    s => s.operator.ready[0].request_status = "pending",
+    s => s.operator.shared_goals[0].status = "unmet",
+    s => s.operator.shared_goals[1].nodes[0].links.push(link(0)),
+    s => s.operator.shared_goals = [],
+    s => s.can_request = false,
+  ]) {
+    await draw();
+    const changed = structuredClone(snapshot);
+    change(changed);
+    const invalidatesCard = !changed.can_request || changed.operator.ready[0].card_ref !== workers[0].card_ref;
+    if (invalidatesCard) await normal.check();
+    await open();
+    await draw(changed);
+    assert.ok(await send.isDisabled());
+    await page.evaluate(() => document.querySelector("form").requestSubmit());
+    await closeAndCheck();
+    if (!changed.can_request) assert.equal(await button.count(), 0);
+    if (invalidatesCard) {
+      await draw();
+      assert.equal(await normal.isChecked(), false);
+    }
+  }
+  for (const n of [0,51]) {
+    await draw({can_request:true, operator:{ready:workers,
+      shared_goals:[goal("F","met",workers.slice(0,n).map((_,i) => link(i)))]}});
+    await open();
+    assert.equal(await checks.count(), n);
+    assert.ok(await send.isDisabled());
+    console.log(width, await page.locator("#goal-count").innerText());
+    if (n) {
+      await checks.first().uncheck();
+      assert.ok(await send.isEnabled());
+    }
+    await closeAndCheck();
+  }
+  assert.deepEqual(await posts(), []);
+  console.log(width, "cancel, stale and unavailable POST count", (await posts()).length);
+  await draw();
+  await normal.check();
+  await open();
+  await press("Space");
+  await press("Tab");
+  await press("Space");
+  await press("Tab");
+  await press("Space");
+  await send.focus();
+  await closeAndCheck(() => press("Enter"));
+  await page.evaluate(() => document.querySelector("form").requestSubmit());
+  assert.deepEqual(await posts(), [["/dashboard/api/requests",
+    {action:"finish",cards:["card-1","card-2"],comment:"",goal_finish_ref:"a".repeat(64)}]]);
+  await page.evaluate(() => reply({status:202}));
+  await page.locator("#request-result.accepted").waitFor({timeout:3000});
+  assert.ok(await normal.isChecked());
+  assert.match(await page.locator("#request-batch").innerText(), /1件/);
+  console.log(width, "first enabled, Space, fallback cancel, close and focus return", closes);
+  assert.deepEqual(errors, []);
+  console.log(width, "cancel, stale, pending, authority, keyboard, batch preserved, POST", await posts());
+  await page.close();
+}
+
+(async () => {
+  const browser = await chromium.launch({executablePath:process.env.CHROME,
+    args:["--disable-background-networking","--host-resolver-rules=MAP * ~NOTFOUND"]});
+  try {
+    console.log("Chromium", browser.version());
+    for (const width of [320, 1100]) await run(browser, width);
+  } finally { await browser.close(); }
+})().catch(error => { console.error(error); process.exitCode = 1; });

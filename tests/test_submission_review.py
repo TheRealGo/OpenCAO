@@ -2851,3 +2851,30 @@ def test_removed_comparison_member_does_not_locate_an_answer(direct):
     assert inputs["current_at_findings"][left] is None
     assert inputs["current_at_findings"][detail] == "Detail"
     assert ("claim" in inputs["current_at_findings"]) == (not direct)
+
+
+def test_new_collection_cannot_clear_an_unseen_passage(system, monkeypatch):
+    from cao_control_plane.submission_review import _BLOCK
+
+    seen = _judge(monkeypatch, "revise", "ready", gap_keys=("artifact.0.0",))
+    judge = CodexInstructionReviewer.infer
+
+    def review(self, prompt, inputs, schema):
+        result = judge(self, prompt, inputs, schema)
+        if schema is SubmissionReview and inputs["mode"] == "delta":
+            result.checks[0].across_items = True
+        return result
+
+    monkeypatch.setattr(CodexInstructionReviewer, "infer", review)
+    service, _, _, worker, work = _task(system)
+    for index, title in enumerate(("Missing", "9 of 10")):
+        text = title.ljust(_BLOCK - 1, ".") + "\nUnchanged second section."
+        result = _claim(service, worker, work, str(index), "Attached.",
+                        artifacts=[_attachment("counts.txt", text.encode())])
+
+    assert len(seen) == 2
+    assert seen[1]["order"]["artifact.0"][1] == {"key": "artifact.0.1"}
+    assert [p["key"] for p in seen[1]["text_in_order"]["artifact.0"]] == ["artifact.0.0"]
+    decision = result["report_receipt"]["submission_review"]
+    assert (decision["verdict"], decision["reason"]) == ("escalate", "incomplete_review")
+    assert len(result["open_boundaries"]) == 1

@@ -40,7 +40,7 @@ from .security import canonical_json as security_canonical_json
 from .security import contains_control_plane_secret
 from .worker_purpose import work_purpose_tx
 
-SCHEMA_VERSION = 55
+SCHEMA_VERSION = 56
 APPLICATION_ID = 0x43414F32  # "CAO2"
 
 
@@ -386,6 +386,18 @@ CREATE TABLE IF NOT EXISTS managed_worker_threads (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     archived_at TEXT
+);
+CREATE TABLE IF NOT EXISTS worker_project_roots (
+    id INTEGER PRIMARY KEY,
+    principal_id TEXT NOT NULL REFERENCES principals(id) ON DELETE CASCADE,
+    scope TEXT NOT NULL CHECK(scope <> ''),
+    label TEXT NOT NULL,
+    workspace_ref TEXT NOT NULL,
+    UNIQUE(principal_id, scope, label)
+);
+CREATE TABLE IF NOT EXISTS worker_project_members (
+    thread_id TEXT PRIMARY KEY REFERENCES managed_worker_threads(id) ON DELETE CASCADE,
+    project_id INTEGER NOT NULL REFERENCES worker_project_roots(id) ON DELETE CASCADE
 );
 CREATE INDEX IF NOT EXISTS managed_worker_threads_state_idx
     ON managed_worker_threads(state, updated_at DESC);
@@ -1498,6 +1510,17 @@ CREATE TABLE IF NOT EXISTS effect_grants (
     standing INTEGER NOT NULL DEFAULT 0,
     consumed_at TEXT,
     created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS case_evidence (
+    principal_id TEXT NOT NULL REFERENCES principals(id),
+    project_scope TEXT NOT NULL,
+    case_id TEXT NOT NULL,
+    category TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    evidence_json TEXT NOT NULL,
+    recorded_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY(principal_id, project_scope, case_id, category, revision)
 );
 
 CREATE TABLE IF NOT EXISTS case_practices (
@@ -9391,6 +9414,7 @@ class Database:
                         53: "Remove state-read admission counters",
                         54: "Link consolidated supervision memory revisions",
                         55: "Bind business case procedures and delegation conditions to effects",
+                        56: "Store scoped conversation case evidence independently of grants",
                     }
                     if existing < 31:
                         _backfill_managed_worker_threads(connection)

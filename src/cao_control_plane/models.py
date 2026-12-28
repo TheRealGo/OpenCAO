@@ -409,6 +409,26 @@ class CaseStep(APIModel):
         return self
 
 
+class CaseEvidence(APIModel):
+    """Reported by a conversation. No grants, assessments or pause controls."""
+
+    category: Literal["procedure", "requester_approval"]
+    revision: int = Field(strict=True, ge=1, le=2**63 - 1)
+    step: CaseStep
+    source: CaseLabel
+    responsible_role: CaseLabel
+    conditions: list[CaseLabel] = Field(max_length=12)
+    restrictions: list[CaseLabel] = Field(max_length=12)
+    usage: Literal["once", "standing", "withdrawn"] | None = None
+    valid_until: AwareDatetime | None = None
+
+    @model_validator(mode="after")
+    def check_usage(self) -> CaseEvidence:
+        if (self.category == "requester_approval") != (self.usage is not None):
+            raise ValueError("Specify usage only and always for requester approval evidence")
+        return self
+
+
 class CasePractice(APIModel):
     attachment_id: str = Field(min_length=1)
     step: CaseStep
@@ -715,7 +735,8 @@ class WorkAssignment(PlannedTask):
 class NewWorkerThreadInput(APIModel):
     """Create one empty managed Worker thread in an existing Directory."""
 
-    working_directory: str = Field(min_length=1, max_length=4096)
+    working_directory: str | None = Field(default=None, min_length=1, max_length=4096)
+    project_label: str | None = Field(default=None, min_length=1, max_length=80)
     runner: Literal["codex", "claude"] = "codex"
     model: ProviderModel | None = None
     reasoning_effort: ManagedWorkerReasoningEffort | None = None
@@ -724,7 +745,9 @@ class NewWorkerThreadInput(APIModel):
 
     @field_validator("working_directory")
     @classmethod
-    def validate_working_directory(cls, value: str) -> str:
+    def validate_working_directory(cls, value: str | None) -> str:
+        if value is None:
+            raise ValueError("omit working_directory instead of null")
         return _absolute_working_directory(value)
 
     @field_validator("name")
@@ -741,6 +764,12 @@ class NewWorkerThreadInput(APIModel):
 
     @model_validator(mode="after")
     def validate_optional_model(self) -> NewWorkerThreadInput:
+        if self.working_directory is None and self.project_label is None:
+            raise ValueError("provide a Directory or a registered project")
+        if "project_label" in self.model_fields_set and (
+            self.project_label is None or self.runner != "codex"
+        ):
+            raise ValueError("project_label requires a Codex project")
         if "model" in self.model_fields_set and self.model is None:
             raise ValueError("model must be omitted or contain a model identifier")
         return self

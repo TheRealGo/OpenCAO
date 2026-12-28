@@ -120,6 +120,7 @@ from .models import (
     BoundaryInput,
     BoundaryKind,
     CAOSessionAttachment,
+    CaseEvidence,
     CasePractice,
     CloseCAOConversationInput,
     CompletionContract,
@@ -227,6 +228,7 @@ from .worker_output import (
     reconcile_abandoned_captures,
     require_reviewable_output_tx,
 )
+from .worker_projects import project_root_tx
 from .worker_purpose import (
     CONTRIBUTION_KEY,
     PURPOSE_GUIDANCE,
@@ -278,6 +280,30 @@ _ManagedWorkerCommandKind = Literal[
     "resume_interrupted",
     "resume_paused",
 ]
+
+
+_DispositionRecovery = Literal["dispose_continue_or_correct", "reconcile_continue_same_thread", "system_reconciliation"] | None
+_EXECUTABLE_RECOVERIES = frozenset({"dispose_continue_or_correct", "reconcile_continue_same_thread"})
+_COMMAND_DISPOSITIONS = frozenset({BoundaryDispositionKind.CONTINUE, BoundaryDispositionKind.CORRECT})
+_HOLD_DISPOSITIONS = frozenset({
+    BoundaryDispositionKind.PAUSE, BoundaryDispositionKind.WAIT_USER, BoundaryDispositionKind.WAIT_SYSTEM,
+})
+_REVIEWABLE_BOUNDARIES = frozenset({BoundaryKind.COMPLETION.value, BoundaryKind.WORKER_OUTPUT.value})
+
+
+@dataclass(frozen=True, slots=True)
+class _BoundaryDecision:
+    """Rows fenced in the caller's transaction and the effective decision to persist."""
+
+    actor: dict[str, Any]
+    work: sqlite3.Row
+    boundary: sqlite3.Row
+    turn: sqlite3.Row
+    attempt: sqlite3.Row
+    review: sqlite3.Row | None
+    request: BoundaryDispositionInput
+    request_digest: str
+    instruction: str
 
 
 @dataclass(frozen=True)
@@ -2079,8 +2105,10 @@ class ControlPlane:
             # owner-private file before the database winner is known.
             edge = self._dynamic_worker_policy_edge()
             try:
-                directory_binding = edge.workspace_request_fingerprint(
-                    Path(request.working_directory), runner=request.runner
+                directory = Path(request.working_directory) if request.working_directory else None
+                directory_binding = (
+                    edge.workspace_request_fingerprint(directory, runner=request.runner)
+                    if directory is not None else None
                 )
             except PrivatePolicyError:
                 raise ValidationError(
@@ -2097,6 +2125,7 @@ class ControlPlane:
             request_digest = _digest(
                 {
                     "working_directory_binding": directory_binding,
+                    **({"project_label": request.project_label} if request.project_label else {}),
                     "runner": request.runner,
                     "model": request.model,
                     "reasoning_effort": request.reasoning_effort,
@@ -2120,9 +2149,14 @@ class ControlPlane:
             # or a losing idempotent caller: those fences must linearize first
             # in the same final transaction that creates the empty Worker.
             try:
-                workspace_ref = edge.register_workspace(
-                    Path(request.working_directory), runner=request.runner
-                )
+                project_id = None
+                if request.project_label is not None:
+                    project_id, workspace_ref = project_root_tx(
+                        connection, attachment_id, request.project_label, directory, edge
+                    )
+                else:
+                    assert directory is not None
+                    workspace_ref = edge.register_workspace(directory, runner=request.runner)
             except PrivatePolicyError as error:
                 reason_code = (
                     "worker_runner_not_allowed"
@@ -2156,6 +2190,12 @@ class ControlPlane:
                 "connection_state": str(managed.get("connection_state") or "pending"),
                 "can_accept_instruction": True,
             }
+            if project_id is not None:
+                connection.execute(
+                    "INSERT INTO worker_project_members(thread_id,project_id) VALUES (?,?)",
+                    (result["worker_thread_id"], project_id),
+                )
+                result["project_label"] = request.project_label
             self._idempotent_put(
                 connection,
                 str(actor["id"]),
@@ -16325,149 +16365,216 @@ class ControlPlane:
         expected_work_item_id: str | None = None,
         escalate_command_denial: bool = False,
     ) -> dict[str, Any]:
-        """Apply exactly one fenced decision to a recorded boundary."""
+        """Use the caller's transaction for both direct decisions and inline replies."""
 
         self._require_role(actor, PrincipalRole.CAO)
+        # Replay identifies the original input even when recovery changes the committed kind.
+        digests = self._disposition_digests(request)
+        boundary, work = self._owned_boundary_tx(connection, actor, boundary_id, expected_work_item_id)
+        # A digest proves replay, not authority. Check current ownership first, but
+        # do not require a fresh lease or generation for an already committed result.
+        replay = self._replay_disposition_tx(connection, boundary_id, request, digests)
+        if replay is not None:
+            return replay
+
+        turn = self._require_disposition_turn_tx(connection, actor, work, boundary, request)
+        metadata = _load(boundary["metadata_json"], {})
+        request, recovery = self._resolve_disposition(boundary, metadata, request)
+        attempt = connection.execute(
+            "SELECT * FROM attempts WHERE id = ?", (boundary["attempt_id"],)
+        ).fetchone()
+        assert attempt is not None
+        review = self._disposition_review_tx(connection, boundary, request)
+        if request.kind in _HOLD_DISPOSITIONS:
+            self._require_hold_tx(connection, work, attempt, boundary, request, recovery)
+        if (
+            escalate_command_denial and request.kind in _COMMAND_DISPOSITIONS
+            and recovery not in _EXECUTABLE_RECOVERIES
+        ):
+            try:
+                self._preflight_managed_worker_command_tx(
+                    connection, actor_id=str(actor["id"]), work=work,
+                    deciding_boundary_id=boundary_id,
+                )
+            except ConflictError as error:
+                if (error.details or {}).get("reason_code") != "worker_command_outcome_unsettled":
+                    raise
+                # The verified command could not execute. Commit a distinct,
+                # visible consultation outcome instead of leaving its lease
+                # to trigger an identical model invocation indefinitely.
+                return self._hold_system_recovery_tx(
+                    connection, boundary=boundary, work=work,
+                    reason_code="worker_command_outcome_unsettled",
+                    reason=f"An unsettled execution held the requested {request.kind} before a Worker instruction was issued.",
+                    requested_kind=request.kind,
+                    turn=turn, request_digest=digests[0],
+                )
+
+        effective_instruction = request.instruction
+        if recovery == "system_reconciliation" and request.kind in _COMMAND_DISPOSITIONS:
+            effective_instruction = (
+                "First inspect the current task and evidence already supplied or available "
+                "within its sealed authority. Do not read files, run commands or use services "
+                "unless the task authorizes those operations. "
+                "Report completion if acceptance is already met. Continue only proven unmet "
+                "conditions within existing authority; never repeat a dispatched or unknown "
+                "operation. Report unresolved evidence back to me.\n" + effective_instruction
+            )
+        decision = _BoundaryDecision(
+            actor=actor, work=work, boundary=boundary, turn=turn, attempt=attempt,
+            review=review, request=request, request_digest=digests[0], instruction=effective_instruction,
+        )
+        disposition_id = _id("bdisp")
+        now = utc_now()
+        self._insert_disposition_tx(connection, decision, disposition_id, now)
+        if request.kind in _COMMAND_DISPOSITIONS:
+            self._dispatch_disposition_tx(connection, decision, metadata, recovery, now)
+        else:
+            self._apply_work_disposition_tx(connection, decision, now)
+        return self._finish_disposition_tx(connection, decision, disposition_id, now)
+
+    @staticmethod
+    def _disposition_digests(request: BoundaryDispositionInput) -> tuple[str, ...]:
         request_fields = request.model_dump(mode="json")
         if request.requester_input_kind is None:
             request_fields.pop("requester_input_kind", None)
         request_digest = _digest(request_fields)
-        compatible_request_digests: tuple[str, ...] = ()
         if (
             request.kind != BoundaryDispositionKind.WAIT_USER
             and "resume_condition" not in request.model_fields_set
         ):
             legacy_request_fields = dict(request_fields)
             legacy_request_fields.pop("resume_condition", None)
-            compatible_request_digests = (_digest(legacy_request_fields),)
-        with nullcontext(connection) as connection:
-            if actor.get("_cao_attachment_id"):
-                self._require_current_cao_attachment_actor_tx(connection, actor)
-            _backfill_managed_worker_recovery_actions(connection, self.settings)
-            boundary = connection.execute(
-                "SELECT * FROM boundaries WHERE id = ?", (boundary_id,)
-            ).fetchone()
-            if boundary is None:
-                raise NotFoundError("boundary", boundary_id)
-            if (
-                expected_work_item_id is not None
-                and str(boundary["work_item_id"]) != expected_work_item_id
-            ):
-                raise AuthorizationError("boundary does not belong to the supplied WorkItem")
-            work = connection.execute(
-                "SELECT * FROM work_items WHERE id = ?", (boundary["work_item_id"],)
-            ).fetchone()
-            assert work is not None
-            # A matching disposition digest is replay evidence, not authority.
-            # Prove the caller still owns this exact Work/attachment before
-            # returning any previously committed result.
-            self._authorize_work_actor(actor, work)
-            existing = connection.execute(
-                "SELECT * FROM boundary_dispositions WHERE boundary_id = ?",
-                (boundary_id,),
-            ).fetchone()
-            if existing is not None:
-                legacy_match = (
-                    not existing["request_digest"]
-                    and existing["reasoner_turn_id"] == request.turn_id
-                    and int(existing["generation"]) == request.expected_generation
-                    and existing["kind"] == request.kind.value
-                    and existing["reason"] == request.reason
-                    and existing["instruction"] == request.instruction
-                )
-                if (
-                    existing["request_digest"] in {request_digest, *compatible_request_digests}
-                    or legacy_match
-                ):
-                    return dict(existing)
-                raise ConflictError(
-                    "boundary was already disposed differently",
-                    disposition_id=existing["id"],
-                )
-            self._confirm_work_purpose_tx(
-                connection,
-                str(actor["id"]),
-                work,
-                request.expected_purpose_version,
-                "boundary_disposition",
+            return request_digest, _digest(legacy_request_fields)
+        return (request_digest,)
+
+    def _owned_boundary_tx(
+        self, connection: sqlite3.Connection, actor: dict[str, Any],
+        boundary_id: str, expected_work_item_id: str | None,
+    ) -> tuple[sqlite3.Row, sqlite3.Row]:
+        if actor.get("_cao_attachment_id"):
+            self._require_current_cao_attachment_actor_tx(connection, actor)
+        _backfill_managed_worker_recovery_actions(connection, self.settings)
+        boundary = connection.execute(
+            "SELECT * FROM boundaries WHERE id = ?", (boundary_id,)
+        ).fetchone()
+        if boundary is None:
+            raise NotFoundError("boundary", boundary_id)
+        if (
+            expected_work_item_id is not None
+            and str(boundary["work_item_id"]) != expected_work_item_id
+        ):
+            raise AuthorizationError("boundary does not belong to the supplied WorkItem")
+        work = connection.execute(
+            "SELECT * FROM work_items WHERE id = ?", (boundary["work_item_id"],)
+        ).fetchone()
+        assert work is not None
+        self._authorize_work_actor(actor, work)
+        return boundary, work
+
+    @staticmethod
+    def _replay_disposition_tx(
+        connection: sqlite3.Connection, boundary_id: str,
+        request: BoundaryDispositionInput, digests: tuple[str, ...],
+    ) -> dict[str, Any] | None:
+        existing = connection.execute(
+            "SELECT * FROM boundary_dispositions WHERE boundary_id = ?",
+            (boundary_id,),
+        ).fetchone()
+        if existing is None:
+            return None
+        legacy_match = (
+            not existing["request_digest"]
+            and existing["reasoner_turn_id"] == request.turn_id
+            and int(existing["generation"]) == request.expected_generation
+            and existing["kind"] == request.kind.value
+            and existing["reason"] == request.reason
+            and existing["instruction"] == request.instruction
+        )
+        if existing["request_digest"] in digests or legacy_match:
+            return dict(existing)
+        raise ConflictError(
+            "boundary was already disposed differently",
+            disposition_id=existing["id"],
+        )
+
+    def _require_disposition_turn_tx(
+        self, connection: sqlite3.Connection, actor: dict[str, Any], work: sqlite3.Row,
+        boundary: sqlite3.Row, request: BoundaryDispositionInput,
+    ) -> sqlite3.Row:
+        boundary_id = boundary["id"]
+        self._confirm_work_purpose_tx(
+            connection,
+            str(actor["id"]),
+            work,
+            request.expected_purpose_version,
+            "boundary_disposition",
+        )
+        if request.kind == BoundaryDispositionKind.FAIL:
+            raise ConflictError(
+                "Unfinished work must continue or be escalated to the requester",
+                reason_code="unfinished_work_requires_escalation",
             )
-            if request.kind == BoundaryDispositionKind.FAIL:
-                raise ConflictError(
-                    "Unfinished work must continue or be escalated to the requester",
-                    reason_code="unfinished_work_requires_escalation",
-                )
-            supersession = connection.execute(
-                "SELECT reason, created_at FROM boundary_supersessions WHERE boundary_id = ?",
-                (boundary_id,),
-            ).fetchone()
-            if supersession is not None:
-                raise ConflictError(
-                    "boundary was superseded by later Work authority",
-                    reason=str(supersession["reason"]),
-                )
-            if int(work["generation"]) != request.expected_generation:
-                raise StaleGenerationError(request.expected_generation, int(work["generation"]))
-            if int(boundary["generation"]) != request.expected_generation:
-                raise StaleGenerationError(request.expected_generation, int(boundary["generation"]))
-            turn = connection.execute(
-                "SELECT * FROM reasoner_turns WHERE id = ?", (request.turn_id,)
-            ).fetchone()
-            if turn is None:
-                raise NotFoundError("reasoner turn", request.turn_id)
-            if (
-                turn["supervisor_id"] != actor["id"]
-                or turn["work_item_id"] != work["id"]
-                or turn["boundary_id"] != boundary_id
-                or int(turn["generation"]) != request.expected_generation
-                or str(turn["goal_packet_digest"]) != str(boundary["goal_packet_digest"])
-                or str(turn["task_packet_digest"]) != str(boundary["task_packet_digest"])
-            ):
-                raise AuthorizationError(
-                    "reasoner turn does not own this exact boundary generation"
-                )
-            if turn["state"] != ReasonerTurnState.LEASED.value:
-                raise ConflictError("reasoner turn is not active", state=turn["state"])
-            if _is_expired(turn["lease_expires_at"]):
-                connection.execute(
-                    "UPDATE reasoner_turns SET state = ?, updated_at = ? WHERE id = ?",
-                    (ReasonerTurnState.ABANDONED.value, utc_now(), turn["id"]),
-                )
-                raise ConflictError("reasoner turn lease expired")
-            if not secrets.compare_digest(turn["lease_token_digest"], _digest(request.lease_token)):
-                raise AuthorizationError("invalid reasoner turn lease token")
-            from .instruction_review import bind_review_lease
-            bind_review_lease(self, turn)
-            boundary_metadata = _load(boundary["metadata_json"], {})
-            system_recovery_owned = bool(
-                boundary["kind"] == BoundaryKind.FAILURE.value
-                and isinstance(boundary_metadata, Mapping)
-                and boundary_metadata.get("system_recovery") is True
+        supersession = connection.execute(
+            "SELECT reason, created_at FROM boundary_supersessions WHERE boundary_id = ?",
+            (boundary_id,),
+        ).fetchone()
+        if supersession is not None:
+            raise ConflictError(
+                "boundary was superseded by later Work authority",
+                reason=str(supersession["reason"]),
             )
-            runtime_recovery_owned = bool(
-                boundary["kind"] == BoundaryKind.FAILURE.value
-                and isinstance(boundary_metadata, Mapping)
-                and boundary_metadata.get("runtime_recovery") is True
+        if int(work["generation"]) != request.expected_generation:
+            raise StaleGenerationError(request.expected_generation, int(work["generation"]))
+        if int(boundary["generation"]) != request.expected_generation:
+            raise StaleGenerationError(request.expected_generation, int(boundary["generation"]))
+        turn: sqlite3.Row | None = connection.execute(
+            "SELECT * FROM reasoner_turns WHERE id = ?", (request.turn_id,)
+        ).fetchone()
+        if turn is None:
+            raise NotFoundError("reasoner turn", request.turn_id)
+        if (
+            turn["supervisor_id"] != actor["id"]
+            or turn["work_item_id"] != work["id"]
+            or turn["boundary_id"] != boundary_id
+            or int(turn["generation"]) != request.expected_generation
+            or str(turn["goal_packet_digest"]) != str(boundary["goal_packet_digest"])
+            or str(turn["task_packet_digest"]) != str(boundary["task_packet_digest"])
+        ):
+            raise AuthorizationError(
+                "reasoner turn does not own this exact boundary generation"
             )
-            recovery_action = str(boundary["recovery_action"] or "") or _boundary_recovery_action(
-                boundary_metadata
+        if turn["state"] != ReasonerTurnState.LEASED.value:
+            raise ConflictError("reasoner turn is not active", state=turn["state"])
+        if _is_expired(turn["lease_expires_at"]):
+            connection.execute(
+                "UPDATE reasoner_turns SET state = ?, updated_at = ? WHERE id = ?",
+                (ReasonerTurnState.ABANDONED.value, utc_now(), turn["id"]),
             )
-            same_thread_reconciliation_executable = bool(
-                recovery_action == "reconcile_continue_same_thread"
-                and (runtime_recovery_owned or system_recovery_owned)
-            )
-            managed_recovery_executable = bool(
-                (runtime_recovery_owned and recovery_action == "dispose_continue_or_correct")
-                or same_thread_reconciliation_executable
-            )
-            system_reconciliation_required = bool(
-                (system_recovery_owned or runtime_recovery_owned)
-                and recovery_action == "system_reconciliation"
-            )
-            if (
-                (system_recovery_owned or runtime_recovery_owned)
-                and request.kind == BoundaryDispositionKind.WAIT_USER
-                and request.requester_input_kind is None
-            ):
+            raise ConflictError("reasoner turn lease expired")
+        if not secrets.compare_digest(turn["lease_token_digest"], _digest(request.lease_token)):
+            raise AuthorizationError("invalid reasoner turn lease token")
+        from .instruction_review import bind_review_lease
+        bind_review_lease(self, turn)
+        return turn
+
+    @staticmethod
+    def _resolve_disposition(
+        boundary: sqlite3.Row, metadata: Any, request: BoundaryDispositionInput,
+    ) -> tuple[BoundaryDispositionInput, _DispositionRecovery]:
+        recovery: _DispositionRecovery = None
+        failure = boundary["kind"] == BoundaryKind.FAILURE.value and isinstance(metadata, Mapping)
+        system = failure and metadata.get("system_recovery") is True
+        runtime = failure and metadata.get("runtime_recovery") is True
+        action = str(boundary["recovery_action"] or "") or _boundary_recovery_action(metadata)
+        if system or runtime:
+            if action == "reconcile_continue_same_thread":
+                recovery = "reconcile_continue_same_thread"
+            elif runtime and action == "dispose_continue_or_correct":
+                recovery = "dispose_continue_or_correct"
+            elif action == "system_reconciliation":
+                recovery = "system_reconciliation"
+            if request.kind == BoundaryDispositionKind.WAIT_USER and request.requester_input_kind is None:
                 # Technical uncertainty is never new requester authority.
                 # Return the committed kind so older catalogs cannot silently
                 # turn an internal recovery into another approval request.
@@ -16476,497 +16583,447 @@ class ControlPlane:
                     "instruction": "CAO owns diagnosis and safe recovery; no recovery approval is required.",
                     "resume_condition": "Authoritative evidence admits a safe same-Worker continuation.",
                 })
-            if system_recovery_owned or runtime_recovery_owned:
-                allowed_recovery_dispositions = (
-                    {
-                        BoundaryDispositionKind.CONTINUE,
-                        BoundaryDispositionKind.CORRECT,
-                        BoundaryDispositionKind.PAUSE,
-                        BoundaryDispositionKind.WAIT_USER,
-                        BoundaryDispositionKind.WAIT_SYSTEM,
-                    }
-                    if managed_recovery_executable
-                    else (
-                        {
-                            BoundaryDispositionKind.CONTINUE, BoundaryDispositionKind.CORRECT,
-                            BoundaryDispositionKind.WAIT_USER, BoundaryDispositionKind.WAIT_SYSTEM,
-                        }
-                        if system_reconciliation_required
-                        else set()
-                    )
-                )
-                if request.kind not in allowed_recovery_dispositions:
-                    # Executable recovery continues the exact logical Worker.
-                    # Technical recovery remains CAO-owned. Holding it preserves
-                    # the unmet Work and the unknown-effect
-                    # fence; it grants no authority to retry an execution.
-                    raise ConflictError(
-                        "system recovery boundary requires its recovery workflow",
-                        reason_code="system_recovery_owned",
-                    )
-            if request.kind == BoundaryDispositionKind.ACCEPT and boundary["kind"] not in {
-                BoundaryKind.COMPLETION.value,
-                BoundaryKind.WORKER_OUTPUT.value,
-            }:
+            allowed = _COMMAND_DISPOSITIONS | _HOLD_DISPOSITIONS
+            if recovery == "system_reconciliation":
+                allowed = allowed - {BoundaryDispositionKind.PAUSE}
+            if recovery is None or request.kind not in allowed:
+                # Executable recovery continues the exact logical Worker.
+                # Technical recovery remains CAO-owned. Holding it preserves
+                # the unmet Work and the unknown-effect
+                # fence; it grants no authority to retry an execution.
                 raise ConflictError(
-                    "only a completion or reviewed Worker output boundary can be accepted"
+                    "system recovery boundary requires its recovery workflow",
+                    reason_code="system_recovery_owned",
                 )
-            if boundary["kind"] == BoundaryKind.DIRECTIVE.value and request.kind not in {
-                BoundaryDispositionKind.CONTINUE,
-                BoundaryDispositionKind.CORRECT,
-                BoundaryDispositionKind.PAUSE,
-            }:
+        if request.kind == BoundaryDispositionKind.ACCEPT and boundary["kind"] not in _REVIEWABLE_BOUNDARIES:
+            raise ConflictError(
+                "only a completion or reviewed Worker output boundary can be accepted"
+            )
+        if boundary["kind"] == BoundaryKind.DIRECTIVE.value and request.kind not in {
+            BoundaryDispositionKind.CONTINUE,
+            BoundaryDispositionKind.CORRECT,
+            BoundaryDispositionKind.PAUSE,
+        }:
+            raise ConflictError(
+                "a pending directive must be delivered or corrected",
+                disposition=request.kind.value,
+            )
+        return request, recovery
+
+    @staticmethod
+    def _disposition_review_tx(
+        connection: sqlite3.Connection, boundary: sqlite3.Row, request: BoundaryDispositionInput,
+    ) -> sqlite3.Row | None:
+        if boundary["kind"] not in _REVIEWABLE_BOUNDARIES:
+            return None
+        boundary_review: sqlite3.Row | None = connection.execute(
+            "SELECT * FROM reviews WHERE boundary_id = ?",
+            (boundary["id"],),
+        ).fetchone()
+        if (
+            request.kind == BoundaryDispositionKind.ACCEPT
+            and boundary_review is None
+            and (
+                boundary["kind"] == BoundaryKind.WORKER_OUTPUT.value
+                or request.next_action is not None
+            )
+        ):
+            raise ConflictError(
+                "Record an OK review for this boundary before accepting Worker output "
+                "or committing next_action. "
+                "If evidence is missing, record needs_work and correct this boundary.",
+                reason_code="checkpoint_review_required",
+            )
+        if boundary_review is not None and request.kind != BoundaryDispositionKind.CANCEL:
+            if (
+                boundary_review["verdict"] == ReviewVerdict.OK.value
+                and request.kind != BoundaryDispositionKind.ACCEPT
+            ):
                 raise ConflictError(
-                    "a pending directive must be delivered or corrected",
-                    disposition=request.kind.value,
+                    "an OK completion review must be disposed with accept",
+                    review_id=boundary_review["id"],
+                )
+            if (
+                boundary_review["verdict"] == ReviewVerdict.NEEDS_WORK.value
+                and request.kind not in _HOLD_DISPOSITIONS
+                and request.kind not in {BoundaryDispositionKind.CORRECT, BoundaryDispositionKind.RETRY}
+            ):
+                raise ConflictError(
+                    "a needs-work completion review requires a corrective disposition",
+                    review_id=boundary_review["id"],
+                )
+        return boundary_review
+
+    def _require_hold_tx(
+        self, connection: sqlite3.Connection, work: sqlite3.Row, attempt: sqlite3.Row,
+        boundary: sqlite3.Row, request: BoundaryDispositionInput, recovery: _DispositionRecovery,
+    ) -> None:
+        _require_worker_safe_task_payload(
+            {
+                "reason": request.reason,
+                "instruction": request.instruction,
+                "resume_condition": request.resume_condition,
+            }
+        )
+        if request.kind == BoundaryDispositionKind.PAUSE:
+            self._require_pause_safe_tx(connection, work, attempt, boundary)
+        if request.kind == BoundaryDispositionKind.WAIT_SYSTEM:
+            blocker = self._system_recovery_blocker_tx(connection, work)
+            managed_diagnostic_boundary = (
+                bool(work["managed_worker_thread_id"] and work["supervisor_attachment_id"])
+                and boundary["kind"] in {
+                    BoundaryKind.BLOCKER.value, BoundaryKind.WORKER_OUTPUT.value,
+                    BoundaryKind.FAILURE.value,
+                }
+            )
+            if not (recovery or blocker or managed_diagnostic_boundary):
+                raise ConflictError(
+                    "wait_system requires a technical recovery blocker",
+                    reason_code="system_recovery_blocker_required", retryable=False,
                 )
 
-            attempt = connection.execute(
-                "SELECT * FROM attempts WHERE id = ?", (boundary["attempt_id"],)
+    @staticmethod
+    def _insert_disposition_tx(
+        connection: sqlite3.Connection, decision: _BoundaryDecision, disposition_id: str, now: str,
+    ) -> None:
+        request = decision.request
+        connection.execute(
+            """
+            INSERT INTO boundary_dispositions(
+                id, boundary_id, reasoner_turn_id, decided_by, generation,
+                kind, reason, instruction, resume_condition, request_digest, created_at,
+                requester_input_kind
+            ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                disposition_id,
+                decision.boundary["id"],
+                decision.turn["id"],
+                decision.actor["id"],
+                request.expected_generation,
+                request.kind.value,
+                request.reason,
+                decision.instruction,
+                request.resume_condition,
+                decision.request_digest,
+                now,
+                request.requester_input_kind or "",
+            ),
+        )
+
+    def _dispatch_disposition_tx(
+        self, connection: sqlite3.Connection, decision: _BoundaryDecision,
+        metadata: Any, recovery: _DispositionRecovery, now: str,
+    ) -> None:
+        actor, work, attempt = decision.actor, decision.work, decision.attempt
+        boundary, request = decision.boundary, decision.request
+        boundary_id = boundary["id"]
+        if recovery in _EXECUTABLE_RECOVERIES:
+            runtime_reconciliation = recovery == "reconcile_continue_same_thread"
+            target = self._runtime_recovery_retry_target_tx(
+                connection,
+                work=work,
+                attempt=attempt,
+                boundary=boundary,
+                reconcile_unknown=runtime_reconciliation,
+            )
+            self._retire_runtime_recovery_deliveries_tx(
+                connection, actor_id=str(actor["id"]), attempt=attempt,
+                boundary=boundary, runtime_reconciliation=runtime_reconciliation,
+            )
+            self._retry_attempt_tx(
+                connection,
+                actor["id"],
+                work,
+                attempt,
+                request.reason,
+                worker_id=str(attempt["worker_id"]),
+                runtime_session_id=target.runtime_session_id,
+                admission=target,
+                command_context={
+                    "action": (
+                        "reconcile_continue"
+                        if runtime_reconciliation
+                        else request.kind.value
+                    ),
+                    "reason": request.reason,
+                    "instruction": request.instruction,
+                    "source_boundary_id": boundary_id,
+                },
+            )
+            return
+
+        directive_id = (
+            str(metadata.get("directive_id", ""))
+            if isinstance(metadata, Mapping)
+            else ""
+        )
+        instruction = decision.instruction
+        admission = self._admit_managed_worker_command_tx(
+            connection,
+            actor_id=str(actor["id"]),
+            kind=cast(_ManagedWorkerCommandKind, request.kind.value),
+            worker_id=str(attempt["worker_id"]),
+            supervisor_attachment_id=(
+                str(work["supervisor_attachment_id"])
+                if work["supervisor_attachment_id"]
+                else None
+            ),
+            work=work,
+            previous_attempt=attempt,
+        )
+        if boundary["kind"] == BoundaryKind.DIRECTIVE.value:
+            directive = connection.execute(
+                "SELECT * FROM directives WHERE id = ?", (directive_id,)
             ).fetchone()
-            assert attempt is not None
-            boundary_review = None
-            if boundary["kind"] in {
-                BoundaryKind.COMPLETION.value,
-                BoundaryKind.WORKER_OUTPUT.value,
-            }:
-                boundary_review = connection.execute(
-                    "SELECT * FROM reviews WHERE boundary_id = ?",
-                    (boundary_id,),
-                ).fetchone()
-                if (
-                    request.kind == BoundaryDispositionKind.ACCEPT
-                    and boundary_review is None
-                    and (
-                        boundary["kind"] == BoundaryKind.WORKER_OUTPUT.value
-                        or request.next_action is not None
-                    )
-                ):
-                    raise ConflictError(
-                        "Record an OK review for this boundary before accepting Worker output "
-                        "or committing next_action. "
-                        "If evidence is missing, record needs_work and correct this boundary.",
-                        reason_code="checkpoint_review_required",
-                    )
-                if boundary_review is not None and request.kind != BoundaryDispositionKind.CANCEL:
-                    if (
-                        boundary_review["verdict"] == ReviewVerdict.OK.value
-                        and request.kind != BoundaryDispositionKind.ACCEPT
-                    ):
-                        raise ConflictError(
-                            "an OK completion review must be disposed with accept",
-                            review_id=boundary_review["id"],
-                        )
-                    if boundary_review[
-                        "verdict"
-                    ] == ReviewVerdict.NEEDS_WORK.value and request.kind not in {
-                        BoundaryDispositionKind.CORRECT,
-                        BoundaryDispositionKind.RETRY,
-                        BoundaryDispositionKind.PAUSE,
-                        BoundaryDispositionKind.WAIT_USER,
-                        BoundaryDispositionKind.WAIT_SYSTEM,
-                    }:
-                        raise ConflictError(
-                            "a needs-work completion review requires a corrective disposition",
-                            review_id=boundary_review["id"],
-                        )
-            if request.kind in {
-                BoundaryDispositionKind.PAUSE, BoundaryDispositionKind.WAIT_USER,
-                BoundaryDispositionKind.WAIT_SYSTEM,
-            }:
-                _require_worker_safe_task_payload(
-                    {
-                        "reason": request.reason,
-                        "instruction": request.instruction,
-                        "resume_condition": request.resume_condition,
-                    }
-                )
-            if request.kind == BoundaryDispositionKind.PAUSE:
-                self._require_pause_safe_tx(connection, work, attempt, boundary)
-            if escalate_command_denial and request.kind in {
-                BoundaryDispositionKind.CONTINUE, BoundaryDispositionKind.CORRECT,
-            } and not managed_recovery_executable:
-                try:
-                    self._preflight_managed_worker_command_tx(
-                        connection, actor_id=str(actor["id"]), work=work,
-                        deciding_boundary_id=boundary_id,
-                    )
-                except ConflictError as error:
-                    if (error.details or {}).get("reason_code") != "worker_command_outcome_unsettled":
-                        raise
-                    # The verified command could not execute. Commit a distinct,
-                    # visible consultation outcome instead of leaving its lease
-                    # to trigger an identical model invocation indefinitely.
-                    return self._hold_system_recovery_tx(
-                        connection, boundary=boundary, work=work,
-                        reason_code="worker_command_outcome_unsettled",
-                        reason=f"An unsettled execution held the requested {request.kind} before a Worker instruction was issued.",
-                        requested_kind=request.kind,
-                        turn=turn, request_digest=request_digest,
-                    )
-            if request.kind == BoundaryDispositionKind.WAIT_SYSTEM:
-                blocker = self._system_recovery_blocker_tx(connection, work)
-                managed_diagnostic_boundary = (
-                    bool(work["managed_worker_thread_id"] and work["supervisor_attachment_id"])
-                    and boundary["kind"] in {
-                        BoundaryKind.BLOCKER.value, BoundaryKind.WORKER_OUTPUT.value,
-                        BoundaryKind.FAILURE.value,
-                    }
-                )
-                if not (system_recovery_owned or runtime_recovery_owned or blocker or managed_diagnostic_boundary):
-                    raise ConflictError(
-                        "wait_system requires a technical recovery blocker",
-                        reason_code="system_recovery_blocker_required", retryable=False,
-                    )
-                # This records diagnosis ownership and an optional recovery
-                # plan; it sends no Worker command. Review and exact-lane
-                # admission remain at the actual continuation/correction.
-            effective_instruction = request.instruction
-            if system_reconciliation_required and request.kind in {
-                BoundaryDispositionKind.CONTINUE, BoundaryDispositionKind.CORRECT,
-            }:
-                effective_instruction = (
-                    "First inspect the current task and evidence already supplied or available "
-                    "within its sealed authority. Do not read files, run commands or use services "
-                    "unless the task authorizes those operations. "
-                    "Report completion if acceptance is already met. Continue only proven unmet "
-                    "conditions within existing authority; never repeat a dispatched or unknown "
-                    "operation. Report unresolved evidence back to me.\n" + effective_instruction
-                )
-            disposition_id = _id("bdisp")
-            now = utc_now()
+            if directive is None or directive["state"] != DirectiveState.PENDING.value:
+                raise ConflictError("directive boundary no longer owns a pending directive")
+            if not instruction:
+                instruction = str(directive["content"])
             connection.execute(
                 """
-                INSERT INTO boundary_dispositions(
-                    id, boundary_id, reasoner_turn_id, decided_by, generation,
-                    kind, reason, instruction, resume_condition, request_digest, created_at,
-                    requester_input_kind
-                ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                UPDATE directives
+                SET state = ?, handled_by = ?, handled_at = ?, updated_at = ?
+                WHERE id = ?
                 """,
                 (
-                    disposition_id,
-                    boundary_id,
-                    turn["id"],
+                    DirectiveState.HANDLED.value,
                     actor["id"],
-                    request.expected_generation,
-                    request.kind.value,
-                    request.reason,
-                    effective_instruction,
-                    request.resume_condition,
-                    request_digest,
                     now,
-                    request.requester_input_kind or "",
+                    now,
+                    directive_id,
                 ),
             )
-            terminal = False
-            if request.kind in {
-                BoundaryDispositionKind.CONTINUE,
-                BoundaryDispositionKind.CORRECT,
-            }:
-                runtime_recovery = managed_recovery_executable
-                runtime_reconciliation = bool(same_thread_reconciliation_executable)
-                admission: _ManagedWorkerCommandAdmission | None = None
-                if runtime_recovery:
-                    admission = self._runtime_recovery_retry_target_tx(
-                        connection,
-                        work=work,
-                        attempt=attempt,
-                        boundary=boundary,
-                        reconcile_unknown=runtime_reconciliation,
-                    )
-                    self._retire_runtime_recovery_deliveries_tx(
-                        connection, actor_id=str(actor["id"]), attempt=attempt,
-                        boundary=boundary, runtime_reconciliation=runtime_reconciliation,
-                    )
-                    self._retry_attempt_tx(
-                        connection,
-                        actor["id"],
-                        work,
-                        attempt,
-                        request.reason,
-                        worker_id=str(attempt["worker_id"]),
-                        runtime_session_id=admission.runtime_session_id,
-                        admission=admission,
-                        command_context={
-                            "action": (
-                                "reconcile_continue"
-                                if runtime_reconciliation
-                                else request.kind.value
-                            ),
-                            "reason": request.reason,
-                            "instruction": request.instruction,
-                            "source_boundary_id": boundary_id,
-                        },
-                    )
-                    boundary_metadata = {}
-                directive_id = (
-                    str(boundary_metadata.get("directive_id", ""))
-                    if isinstance(boundary_metadata, Mapping)
-                    else ""
-                )
-                instruction = effective_instruction
-                if runtime_recovery:
-                    pass
-                else:
-                    admission = self._admit_managed_worker_command_tx(
-                        connection,
-                        actor_id=str(actor["id"]),
-                        kind=cast(_ManagedWorkerCommandKind, request.kind.value),
-                        worker_id=str(attempt["worker_id"]),
-                        supervisor_attachment_id=(
-                            str(work["supervisor_attachment_id"])
-                            if work["supervisor_attachment_id"]
-                            else None
-                        ),
-                        work=work,
-                        previous_attempt=attempt,
-                    )
-                if not runtime_recovery and boundary["kind"] == BoundaryKind.DIRECTIVE.value:
-                    directive = connection.execute(
-                        "SELECT * FROM directives WHERE id = ?", (directive_id,)
-                    ).fetchone()
-                    if directive is None or directive["state"] != DirectiveState.PENDING.value:
-                        raise ConflictError("directive boundary no longer owns a pending directive")
-                    if not instruction:
-                        instruction = str(directive["content"])
-                    connection.execute(
-                        """
-                        UPDATE directives
-                        SET state = ?, handled_by = ?, handled_at = ?, updated_at = ?
-                        WHERE id = ?
-                        """,
-                        (
-                            DirectiveState.HANDLED.value,
-                            actor["id"],
-                            now,
-                            now,
-                            directive_id,
-                        ),
-                    )
-                if (
-                    not runtime_recovery
-                    and admission is not None
-                    and admission.attempt_mode == "new_attempt"
-                ):
-                    self._retry_attempt_tx(
-                        connection,
-                        str(actor["id"]),
-                        work,
-                        attempt,
-                        request.reason,
-                        command_kind=cast(_ManagedWorkerCommandKind, request.kind.value),
-                        admission=admission,
-                        command_context={
-                            "action": request.kind.value,
-                            "reason": request.reason,
-                            "instruction": instruction,
-                            "source_boundary_id": boundary_id,
-                            **({"directive_id": directive_id} if directive_id else {}),
-                        },
-                    )
-                elif not runtime_recovery:
-                    connection.execute(
-                        "UPDATE attempts SET state = ?, updated_at = ? WHERE id = ?",
-                        (AttemptState.WORKING.value, now, attempt["id"]),
-                    )
-                    connection.execute(
-                        "UPDATE work_items SET state = ?, attention_owner = ?, updated_at = ? "
-                        "WHERE id = ?",
-                        (
-                            WorkState.ACTIVE.value,
-                            AttentionOwner.WORKER.value,
-                            now,
-                            work["id"],
-                        ),
-                    )
-                    self._message(
-                        connection,
-                        sender_id=actor["id"],
-                        recipient_id=attempt["worker_id"],
-                        kind=MessageKind.INSTRUCTION,
-                        payload={
-                            "action": request.kind.value,
-                            "reason": request.reason,
-                            "instruction": instruction,
-                            "directive_id": directive_id or None,
-                            "generation": request.expected_generation,
-                        },
-                        checkpoint_review=boundary_review,
-                        work_item_id=work["id"],
-                        attempt_id=attempt["id"],
-                        goal_version=work["goal_version"],
-                        idempotency_key=f"boundary:{boundary_id}",
-                    )
-            elif request.kind == BoundaryDispositionKind.PAUSE:
-                self._pause_work_tx(
-                    connection,
-                    actor_id=str(actor["id"]),
-                    work=work,
-                    attempt=attempt,
-                    boundary=boundary,
-                )
-            elif request.kind == BoundaryDispositionKind.WAIT_USER:
+        if admission is not None and admission.attempt_mode == "new_attempt":
+            self._retry_attempt_tx(
+                connection,
+                str(actor["id"]),
+                work,
+                attempt,
+                request.reason,
+                command_kind=cast(_ManagedWorkerCommandKind, request.kind.value),
+                admission=admission,
+                command_context={
+                    "action": request.kind.value,
+                    "reason": request.reason,
+                    "instruction": instruction,
+                    "source_boundary_id": boundary_id,
+                    **({"directive_id": directive_id} if directive_id else {}),
+                },
+            )
+            return
+
+        connection.execute(
+            "UPDATE attempts SET state = ?, updated_at = ? WHERE id = ?",
+            (AttemptState.WORKING.value, now, attempt["id"]),
+        )
+        connection.execute(
+            "UPDATE work_items SET state = ?, attention_owner = ?, updated_at = ? "
+            "WHERE id = ?",
+            (
+                WorkState.ACTIVE.value,
+                AttentionOwner.WORKER.value,
+                now,
+                work["id"],
+            ),
+        )
+        self._message(
+            connection,
+            sender_id=actor["id"],
+            recipient_id=attempt["worker_id"],
+            kind=MessageKind.INSTRUCTION,
+            payload={
+                "action": request.kind.value,
+                "reason": request.reason,
+                "instruction": instruction,
+                "directive_id": directive_id or None,
+                "generation": request.expected_generation,
+            },
+            checkpoint_review=decision.review,
+            work_item_id=work["id"],
+            attempt_id=attempt["id"],
+            goal_version=work["goal_version"],
+            idempotency_key=f"boundary:{boundary_id}",
+        )
+
+    def _apply_work_disposition_tx(
+        self, connection: sqlite3.Connection, decision: _BoundaryDecision, now: str,
+    ) -> None:
+        actor, work, attempt = decision.actor, decision.work, decision.attempt
+        boundary, request = decision.boundary, decision.request
+        boundary_id = boundary["id"]
+        if request.kind == BoundaryDispositionKind.PAUSE:
+            self._pause_work_tx(
+                connection,
+                actor_id=str(actor["id"]),
+                work=work,
+                attempt=attempt,
+                boundary=boundary,
+            )
+        elif request.kind == BoundaryDispositionKind.WAIT_USER:
+            connection.execute(
+                "UPDATE attempts SET state = ?, updated_at = ? WHERE id = ?",
+                (AttemptState.INPUT_REQUIRED.value, now, attempt["id"]),
+            )
+            connection.execute(
+                "UPDATE work_items SET state = ?, attention_owner = ?, "
+                "user_needed_boundary_id = ?, updated_at = ? "
+                "WHERE id = ?",
+                (
+                    WorkState.USER_NEEDED.value,
+                    AttentionOwner.USER.value,
+                    boundary_id,
+                    now,
+                    work["id"],
+                ),
+            )
+        elif request.kind == BoundaryDispositionKind.WAIT_SYSTEM:
+            # Diagnosis sends no command. Admission and review happen on continuation.
+            self._record_system_recovery_hold_tx(connection, work=work, boundary=boundary)
+        elif request.kind == BoundaryDispositionKind.ACCEPT:
+            boundary_review = decision.review
+            if boundary_review is not None:
+                self._require_completion_delivery_ready_tx(connection, work, attempt)
                 connection.execute(
-                    "UPDATE attempts SET state = ?, updated_at = ? WHERE id = ?",
-                    (AttemptState.INPUT_REQUIRED.value, now, attempt["id"]),
+                    "UPDATE attempts SET state = ?, evidence_confidence = ?, "
+                    "updated_at = ? WHERE id = ?",
+                    (
+                        AttemptState.COMPLETED.value,
+                        EvidenceConfidence.VERIFIED.value,
+                        now,
+                        attempt["id"],
+                    ),
                 )
                 connection.execute(
                     "UPDATE work_items SET state = ?, attention_owner = ?, "
-                    "user_needed_boundary_id = ?, updated_at = ? "
-                    "WHERE id = ?",
+                    "updated_at = ? WHERE id = ?",
                     (
-                        WorkState.USER_NEEDED.value,
+                        WorkState.WAITING_USER.value,
                         AttentionOwner.USER.value,
-                        boundary_id,
                         now,
                         work["id"],
                     ),
                 )
-            elif request.kind == BoundaryDispositionKind.WAIT_SYSTEM:
-                self._record_system_recovery_hold_tx(connection, work=work, boundary=boundary)
-            elif request.kind == BoundaryDispositionKind.ACCEPT:
-                if boundary_review is not None:
-                    self._require_completion_delivery_ready_tx(connection, work, attempt)
-                    connection.execute(
-                        "UPDATE attempts SET state = ?, evidence_confidence = ?, "
-                        "updated_at = ? WHERE id = ?",
-                        (
-                            AttemptState.COMPLETED.value,
-                            EvidenceConfidence.VERIFIED.value,
-                            now,
-                            attempt["id"],
-                        ),
-                    )
-                    connection.execute(
-                        "UPDATE work_items SET state = ?, attention_owner = ?, "
-                        "updated_at = ? WHERE id = ?",
-                        (
-                            WorkState.WAITING_USER.value,
-                            AttentionOwner.USER.value,
-                            now,
-                            work["id"],
-                        ),
-                    )
-                    self._accept_checkpoint_next_tx(
-                        connection, actor, work, review_id=str(boundary_review["id"]), next_action=request.next_action,
-                    )
-                else:
-                    connection.execute(
-                        "UPDATE attempts SET state = ?, updated_at = ? WHERE id = ?",
-                        (AttemptState.SUBMITTED.value, now, attempt["id"]),
-                    )
-                    connection.execute(
-                        "UPDATE work_items SET state = ?, attention_owner = ?, updated_at = ? "
-                        "WHERE id = ?",
-                        (
-                            WorkState.WAITING_REVIEW.value,
-                            AttentionOwner.CAO.value,
-                            now,
-                            work["id"],
-                        ),
-                    )
-            elif request.kind == BoundaryDispositionKind.CANCEL:
-                work_state = WorkState.CANCELED
-                attempt_state = AttemptState.CANCELED
-                self._fence_reasoner_turns_tx(connection, str(work["id"]))
+                self._accept_checkpoint_next_tx(
+                    connection, actor, work, review_id=str(boundary_review["id"]), next_action=request.next_action,
+                )
+            else:
                 connection.execute(
                     "UPDATE attempts SET state = ?, updated_at = ? WHERE id = ?",
-                    (attempt_state.value, now, attempt["id"]),
+                    (AttemptState.SUBMITTED.value, now, attempt["id"]),
                 )
                 connection.execute(
-                    "UPDATE work_items SET state = ?, attention_owner = ?, "
-                    "generation = generation + 1, user_needed_boundary_id = NULL, "
-                    "paused_boundary_id = NULL, "
-                    "updated_at = ? WHERE id = ?",
-                    (work_state.value, AttentionOwner.NONE.value, now, work["id"]),
+                    "UPDATE work_items SET state = ?, attention_owner = ?, updated_at = ? "
+                    "WHERE id = ?",
+                    (
+                        WorkState.WAITING_REVIEW.value,
+                        AttentionOwner.CAO.value,
+                        now,
+                        work["id"],
+                    ),
                 )
-                terminal = True
-            elif request.kind == BoundaryDispositionKind.RETRY:
-                self._retry_attempt_tx(
-                    connection,
-                    actor["id"],
-                    work,
-                    attempt,
-                    request.reason,
-                    worker_id=request.worker_id,
-                    runtime_session_id=request.runtime_session_id,
-                )
-
-            reasoner_result_digest = _digest(
-                {
-                    "boundary_id": boundary_id,
-                    "disposition_id": disposition_id,
-                    "request_digest": request_digest,
-                    "goal_packet_digest": turn["goal_packet_digest"],
-                    "task_packet_digest": turn["task_packet_digest"],
-                }
+        elif request.kind == BoundaryDispositionKind.CANCEL:
+            work_state = WorkState.CANCELED
+            attempt_state = AttemptState.CANCELED
+            self._fence_reasoner_turns_tx(connection, str(work["id"]))
+            connection.execute(
+                "UPDATE attempts SET state = ?, updated_at = ? WHERE id = ?",
+                (attempt_state.value, now, attempt["id"]),
             )
             connection.execute(
-                "UPDATE reasoner_turns SET state = ?, result_digest = ?, "
-                "completed_at = ?, updated_at = ? "
-                "WHERE id = ?",
-                (
-                    ReasonerTurnState.COMPLETED.value,
-                    reasoner_result_digest,
-                    now,
-                    now,
-                    turn["id"],
-                ),
+                "UPDATE work_items SET state = ?, attention_owner = ?, "
+                "generation = generation + 1, user_needed_boundary_id = NULL, "
+                "paused_boundary_id = NULL, "
+                "updated_at = ? WHERE id = ?",
+                (work_state.value, AttentionOwner.NONE.value, now, work["id"]),
             )
-            self._handle_boundary_deliveries_tx(
+        elif request.kind == BoundaryDispositionKind.RETRY:
+            self._retry_attempt_tx(
                 connection,
-                boundary_id=boundary_id,
-                recipient_id=actor["id"],
-                evidence=f"boundary-disposition:{disposition_id}",
-            )
-            if request.kind in {
-                BoundaryDispositionKind.WAIT_USER, BoundaryDispositionKind.PAUSE,
-                BoundaryDispositionKind.WAIT_SYSTEM,
-            }:
-                # Persist the requester-facing handoff in the same transaction
-                # as the decision. Handling the old Boundary cannot consume this
-                # independent notification or stand in for requester guidance.
-                self._message(
-                    connection,
-                    sender_id=str(actor["id"]),
-                    recipient_id=str(work["supervisor_id"]),
-                    kind=MessageKind.SYSTEM,
-                    payload={
-                        "action": "requester_escalation",
-                        "source_boundary_id": boundary_id,
-                        "disposition_id": disposition_id,
-                        "disposition": request.kind.value,
-                        "reason": request.reason,
-                        "decision": effective_instruction,
-                        "resume_condition": request.resume_condition,
-                    },
-                    work_item_id=str(work["id"]),
-                    attempt_id=str(attempt["id"]),
-                    goal_version=int(work["goal_version"]),
-                    idempotency_key=f"requester-escalation:{boundary_id}",
-                )
-            self._event(
-                connection,
-                "boundary.disposed",
-                "work_item",
-                str(work["id"]),
                 actor["id"],
-                {
-                    "boundary_id": boundary_id,
-                    "disposition_id": disposition_id,
-                    "kind": request.kind.value,
-                    "generation": request.expected_generation,
-                },
+                work,
+                attempt,
+                request.reason,
+                worker_id=request.worker_id,
+                runtime_session_id=request.runtime_session_id,
             )
-            if terminal:
-                supersede_terminal_work_boundaries(connection, work_item_id=str(work["id"]))
-                self._resume_interrupted_target_tx(connection, str(work["id"]), actor["id"])
-            row = connection.execute(
-                "SELECT * FROM boundary_dispositions WHERE id = ?",
-                (disposition_id,),
-            ).fetchone()
-            assert row is not None
-            return dict(row)
+    def _finish_disposition_tx(
+        self, connection: sqlite3.Connection, decision: _BoundaryDecision, disposition_id: str, now: str,
+    ) -> dict[str, Any]:
+        actor, work, turn = decision.actor, decision.work, decision.turn
+        boundary_id, request = decision.boundary["id"], decision.request
+        reasoner_result_digest = _digest(
+            {
+                "boundary_id": boundary_id,
+                "disposition_id": disposition_id,
+                "request_digest": decision.request_digest,
+                "goal_packet_digest": turn["goal_packet_digest"],
+                "task_packet_digest": turn["task_packet_digest"],
+            }
+        )
+        connection.execute(
+            "UPDATE reasoner_turns SET state = ?, result_digest = ?, "
+            "completed_at = ?, updated_at = ? "
+            "WHERE id = ?",
+            (
+                ReasonerTurnState.COMPLETED.value,
+                reasoner_result_digest,
+                now,
+                now,
+                turn["id"],
+            ),
+        )
+        self._handle_boundary_deliveries_tx(
+            connection,
+            boundary_id=boundary_id,
+            recipient_id=actor["id"],
+            evidence=f"boundary-disposition:{disposition_id}",
+        )
+        if request.kind in _HOLD_DISPOSITIONS:
+            # Persist the requester-facing handoff in the same transaction
+            # as the decision. Handling the old Boundary cannot consume this
+            # independent notification or stand in for requester guidance.
+            self._message(
+                connection,
+                sender_id=str(actor["id"]),
+                recipient_id=str(work["supervisor_id"]),
+                kind=MessageKind.SYSTEM,
+                payload={
+                    "action": "requester_escalation",
+                    "source_boundary_id": boundary_id,
+                    "disposition_id": disposition_id,
+                    "disposition": request.kind.value,
+                    "reason": request.reason,
+                    "decision": decision.instruction,
+                    "resume_condition": request.resume_condition,
+                },
+                work_item_id=str(work["id"]),
+                attempt_id=str(decision.attempt["id"]),
+                goal_version=int(work["goal_version"]),
+                idempotency_key=f"requester-escalation:{boundary_id}",
+            )
+        self._event(
+            connection,
+            "boundary.disposed",
+            "work_item",
+            str(work["id"]),
+            actor["id"],
+            {
+                "boundary_id": boundary_id,
+                "disposition_id": disposition_id,
+                "kind": request.kind.value,
+                "generation": request.expected_generation,
+            },
+        )
+        if request.kind == BoundaryDispositionKind.CANCEL:
+            supersede_terminal_work_boundaries(connection, work_item_id=str(work["id"]))
+            self._resume_interrupted_target_tx(connection, str(work["id"]), actor["id"])
+        row = connection.execute(
+            "SELECT * FROM boundary_dispositions WHERE id = ?",
+            (disposition_id,),
+        ).fetchone()
+        assert row is not None
+        return dict(row)
 
     # ------------------------------------------------------------------
     # Work and attempts
@@ -22558,6 +22615,22 @@ class ControlPlane:
     # ------------------------------------------------------------------
     # Effect authority
     # ------------------------------------------------------------------
+    def record_case_evidence(
+        self, actor: dict[str, Any], evidence: CaseEvidence,
+    ) -> dict[str, Any]:
+        self._require_role(actor, PrincipalRole.CAO)
+        _require_worker_safe_task_payload(evidence.model_dump(mode="json"))
+        with self.db.transaction() as connection:
+            self._require_current_cao_attachment_actor_tx(connection, actor, allow_runtime_credential=False)
+            identity = actor["_cao_attachment_id"]
+            replay = case_policy.record_evidence(connection, identity, evidence)
+            return {
+                "replay": replay,
+                "recorded_revision": evidence.revision,
+                "category": evidence.category,
+                "case_decision": self._case_decision_tx(connection, identity, evidence.step.case_id),
+            }
+
     def record_case_practice(self, actor: dict[str, Any], practice: CasePractice) -> dict[str, Any]:
         self._require_role(actor, PrincipalRole.CAO)
         if actor.get("_cao_attachment_id"):
@@ -22581,9 +22654,10 @@ class ControlPlane:
         owner = scope["principal_id"]
         practice = case_policy.current(connection, owner, case_id, scope["project_scope_digest"])
         if not practice:
-            return {"decision": "practice_mismatch", "reason": "unknown_case"}
+            return case_policy.unregistered_decision(connection, scope, case_id)
         decision = self._effect_decision_tx(connection, case_policy.request_for(owner, practice.step))
         return {"case_step": practice.step.model_dump(mode="json"),
+                **case_policy.evidence_context(connection, scope, case_id, practice),
                 **{k: v for k, v in decision.items() if k not in {"grant_id", "operation_id"}}}
 
     def grant_effect(self, actor: dict[str, Any], request: EffectGrantInput) -> dict[str, Any]:

@@ -1839,7 +1839,28 @@ def render_message_details(message: Mapping[str, Any], *, preserve_legacy_frame:
                     "queued wake.",
                 )
             )
+        # Preserve the transport frame used to match already queued notifications.
+        maintenance: tuple[str, ...] = ()
+        decision_recovery = action in {"recover_incomplete_reasoner_turn", "recover_expired_reasoner_turn"}
+        if not preserve_legacy_frame and (
+            kind == "completion_claim"
+            or decision_recovery
+            or (action == "recover_terminal_worker_attempt" and recovery_action == "system_reconciliation")
+        ):
+            maintenance = (
+                "Explicit planned maintenance only: ACK alone risks recovery. Before yielding, "
+                "check cao_get_work. Keep a live lease or use cao_acquire_reasoner_turn for this "
+                "Work, Boundary and generation with lease_seconds covering review (15-86400), "
+                f"idempotency_key=maintenance:{message.get('id', '')}. "
+                "Confirm expiry. Leave unhandled. Reconnect here before expiry, reread with "
+                "include_acknowledged=true, verify the packet and repeat the same acquisition.",
+            )
         if recovery_action == "system_reconciliation":
+            if maintenance:
+                maintenance += (
+                    "For that planned deferral, apply the recovery decision below on return "
+                    "with a valid lease. If expired, check the current recovery state first.",
+                )
             next_decision = (
                 "Read the exact Work, acquire its generation-fenced reasoner turn, and record wait_system "
                 "while capacity evidence is unchanged. Use an independent model result in the same provider "
@@ -1862,6 +1883,7 @@ def render_message_details(message: Mapping[str, Any], *, preserve_legacy_frame:
             return "\n".join(
                 (
                     "A system recovery Boundary requires CAO-owned reconciliation.",
+                    *maintenance,
                     *boundary_lines,
                     "Do not wait, sleep, or poll cao_start, the MCP catalog, or unchanged "
                     "runtime state, and do not emit periodic no-change updates.",
@@ -1889,10 +1911,7 @@ def render_message_details(message: Mapping[str, Any], *, preserve_legacy_frame:
                 )
             )
         recovery_instruction: tuple[str, ...] = ()
-        if action in {
-            "recover_expired_reasoner_turn",
-            "recover_incomplete_reasoner_turn",
-        }:
+        if decision_recovery:
             recovery_instruction = (
                 "The prior CAO turn ended before disposition. Acquire a fresh reasoner "
                 f"turn using this recovery delivery ID in its idempotency key: {message.get('id', '')}.",
@@ -1914,6 +1933,7 @@ def render_message_details(message: Mapping[str, Any], *, preserve_legacy_frame:
         return "\n".join(
             (
                 "Supervisor boundary ready for disposition.",
+                *maintenance,
                 *disposition_guidance,
                 *boundary_lines,
                 *recovery_instruction,
@@ -1928,7 +1948,11 @@ def render_message_details(message: Mapping[str, Any], *, preserve_legacy_frame:
                 "This CAO turn owns only the "
                 "Delivery message ID above. Do not drain, acknowledge, or handle later inbox "
                 "messages: the Control Plane serializes each durable Delivery into its own "
-                "queued wake. End this turn after the exact disposition and handling commit.",
+                "queued wake. "
+                + ("For planned maintenance, defer judgment until resumed with a valid lease. "
+                   "Check for recovery or wait_system if expired. Never replay unknown effects. "
+                   "Otherwise end" if maintenance else "End")
+                + " this turn after the exact disposition and handling commit.",
                 *requester_guidance,
             )
         )

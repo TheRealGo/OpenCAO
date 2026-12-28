@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import sqlite3
 from collections.abc import Collection, Iterable, Mapping
 from graphlib import CycleError, TopologicalSorter
@@ -257,6 +258,35 @@ def _condition_states(nodes: Index, previous: Record, judgments: Index, revision
     return states
 
 
+_COMMA = r"、\uff0c,"
+_NOT_PERFORMED = re.compile(
+    r"(?:未(?:実行|実施|着手)(?:です|でした|のまま)?|実(?:行|施)してい(?:ない|ません)|"
+    rf"\b(?:not|never) (?:run|executed|performed|attempted|tested))\s*(?:[{_COMMA}]|[。.!\uff01]?\s*$)",
+    re.IGNORECASE,
+)
+_NEW_TOPIC = re.compile(rf"(?<![はを])[{_COMMA}]\s*[^{_COMMA}\s]+[はもが]\s*$")
+
+
+def _use_passages(observed: str) -> list[str]:
+    """Keep contiguous source spans on either side of explicit non-execution."""
+    from . import futura
+
+    passages = []
+    start = cursor = 0
+    boundaries = (m.span() for m in futura._STATEMENT_BREAK.finditer(observed))
+    for end, following in [*boundaries, (len(observed), len(observed))]:
+        # A comma after a negative predicate ends the excluded clause. A comma
+        # before it only starts a new clause if it introduces a distinct topic.
+        for denied in _NOT_PERFORMED.finditer(observed, cursor, end):
+            topic = _NEW_TOPIC.search(observed, cursor, denied.start())
+            stop = topic.start() + 1 if topic else cursor
+            if stop > start:
+                passages.append(observed[start:stop])
+            start = cursor = denied.end()
+        cursor = following
+    return [*passages, observed[start:]]
+
+
 def _verify_use(definition: Record, states: Index, observed: str) -> None:
     from . import futura
 
@@ -309,6 +339,14 @@ def _verify_use(definition: Record, states: Index, observed: str) -> None:
     )
     assert isinstance(comparison, futura.Comparison)
     covered, problem = comparison.check_observations(observed, "", evidence)
+    # Provenance and coverage above apply to the original source. Only restrict
+    # the endpoints further when that source actually contains an excluded span.
+    if (
+        not problem
+        and (passages := _use_passages(observed)) != [observed]
+        and not all(futura._literal(q, *passages) for q in (comparison.entry_quote, comparison.quote))
+    ):
+        problem = "A cited shared-use statement reports non-execution."
     # Reapply the same threshold/alternative rules using only supported observations.
     judgments = {k: states[k]["observation"] for k in evidence if k in covered}
     verified = _condition_states(nodes, {}, judgments, 1)

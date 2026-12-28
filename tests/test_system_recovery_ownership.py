@@ -18,7 +18,7 @@ from test_worker_thread_lifecycle_core import (
 )
 
 from cao_control_plane.database import SCHEMA_VERSION, Database
-from cao_control_plane.errors import ConflictError
+from cao_control_plane.errors import AuthorizationError, ConflictError, StaleGenerationError
 from cao_control_plane.mcp import MCPServer
 from cao_control_plane.models import (
     BoundaryDispositionInput,
@@ -1073,6 +1073,16 @@ def test_managed_diagnostic_hold_needs_no_worker_instruction_or_review(system, m
     assert service.reconcile_cao_supervision_obligations() == 0
     assert verify_projection(service.db).violations == baseline_violations
 
+    foreign = _attached(system, suffix="b")
+    with pytest.raises(AuthorizationError):
+        service.dispose_boundary(foreign, boundary["id"], request)
+    with pytest.raises(AuthorizationError):
+        service.reply(
+            foreign, work["id"], "Continue the held report.",
+            expected_purpose_version=1, idempotency_key="foreign-hold-correction",
+        )
+    assert service.get_work(work["id"])["generation"] == held["generation"]
+
     reviewed = []
 
     def review_correction(proposal):
@@ -1086,6 +1096,14 @@ def test_managed_diagnostic_hold_needs_no_worker_instruction_or_review(system, m
     )
     assert resumed["state"] == "active"
     assert resumed["system_recovery"] is None
+    assert resumed["generation"] == held["generation"] + 1
+    # The original decision remains replayable, but its generation cannot grant a new turn.
+    assert service.dispose_boundary(actor, boundary["id"], request) == decision
+    with pytest.raises(StaleGenerationError):
+        service.acquire_reasoner_turn(
+            actor, work["id"], boundary_id=boundary["id"],
+            expected_generation=held["generation"], idempotency_key="stale-hold-turn",
+        )
     assert len(reviewed) == 1
     assert service.db.fetchone("SELECT COUNT(*) AS n FROM messages WHERE kind='instruction'")["n"] == before + 1
     assert verify_projection(service.db).violations == baseline_violations

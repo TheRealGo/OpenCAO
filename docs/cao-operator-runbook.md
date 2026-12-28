@@ -212,6 +212,34 @@ A project can contain several business cases. Use the requester’s case identif
 never a Directory, similarity search, thread name or a prior success. Read
 `cao_list_managed_workers(case_id=...)` before the first purpose. The normal
 Worker list also shows a fresh `case_decision` beside each case-bound purpose.
+Use exact case IDs. A spelling mismatch returns `case_spelling` or
+`ambiguous_case` with same-scope candidates only. Confirm the identifier
+before retrying, even with one candidate. Never choose by similarity.
+
+Record the requester’s information with `cao_record_case_evidence` before
+setting purpose. Use a complete snapshot for each category.
+
+* For `procedure`, supply the intended `step` (the [CaseStep fields](security.md#case-procedures-and-delegated-effects)),
+  an opaque `source` label for this report, `responsible_role`, and lists of
+  `conditions` and `restrictions` such as `["after-review"]` and `["draft-only"]`.
+* For `requester_approval`, supply those fields for the specific approved
+  operation and include `usage` of `once`, `standing` or `withdrawn`. Either
+  category can include a timezone-aware `valid_until`.
+* Begin `revision` at 1 per case and category, independently of `step.revision`.
+  Increment by one. An identical retry returns `replay=true` and the current
+  decision, including after later revisions. A conflicting or skipped revision
+  requires a fresh read.
+
+On reconnect and before each action, reread `case_decision`. Compare
+`conversation_evidence` (always `authority=none`) with the administrative
+step, `administrative_practice.paused`, and the independent decision, source,
+scope and remaining permission. Check `matches_current_step`, `expired`,
+role, usage and limits. Do not act on inconsistent or withdrawn reports.
+If `administrative_practice_required` is returned, only reports exist. Use
+the [administrative path](security.md#case-procedures-and-delegated-effects)
+to verify and register a procedure or grant. Never copy a reported step
+directly into a purpose or treat a report as permission.
+
 Compare the current `case_step` with the intended stage, action, recipient,
 payload and cost. Correct a wrong assumption before defining the purpose.
 Copy the returned step into `contract.case_step` on `cao_set_worker_purpose`.
@@ -257,7 +285,10 @@ even if both destinations match.
 For a local action without a recipient, both the initial review and the
 independent check compare the resource being prepared for and the proposed
 operation target with the registered target. A person who needs the result
-or performs the action is not thereby a recipient. No explicit no-send
+or performs the action, or receives an internal report through the task
+channel, is not thereby the operation target. The work location may also
+differ from the resource. Keep the delegated role separate from the
+operator's name even when the operator receives the report. No explicit no-send
 clause is needed. At purpose creation, read the future use separately from
 the Worker's assigned duties. Enabling a check reserved to the supervisor
 does not assign it to the Worker. Resolve an implicit resource to the
@@ -293,7 +324,20 @@ Check the verbatim preparation excerpt, preparation-only role, audience
 and preserved stage. For any mismatched fields, require the recorded
 submission actor and destination to be confirmed. Every conflicting value
 must be explained by that actor or an independently identified internal
-recipient named in the current text. A draft actually meant for a different
+recipient named in the current text. For local preparation without a
+recipient, the same independent reading may also identify the supervisor
+by name or the exact contract beneficiary in the proposal. Require
+`prepare_only` for these additional names and confirm both resource
+targets, actor and stage as above. A mention alone is insufficient.
+For a local resource assignment, the proposed operation destination may
+also be the supervisor ID in the assignment envelope. Use that ID only
+when it matches the active case attachment principal and the independent
+reading confirms the supervisor role, both original targets, required
+stage and preparation-only duties. This explains an actor misread even
+when the ID is absent from the prose. It cannot explain a different
+preparation target. Do not infer this binding from a requester, metadata,
+model output or a purpose without an assignment.
+For actual submissions these extra roles do not apply. A draft actually meant for a different
 audience, a redirected submission or a waived review still fails. Apply
 the same procedure check to the reconstructed plan. The receipt records
 reconciliation status and combined usage. No execution permission follows.
@@ -369,7 +413,7 @@ sealed-packet integrity remains mandatory for assignment and effect authority.
 | CAO has chosen the same exact active thread for the bounded Work, or the requester explicitly selected it, including when it is busy or reports `assignment_readiness=not_connected` | Use `cao_instruct_worker_thread`. That field is a connection signal, not instruction authority. A disconnected connection queues the durable instruction for that lifecycle generation; it is not a reason to Finish, Resume, or create a replacement Worker. Queue acceptance does not justify the allocation or establish parallel execution. |
 | The same exact Work and objective were durably handed to a successor Worker, and the predecessor has no independent remaining scope | Verify the exact Work/thread lineage, then call `cao_finish_worker_thread` once for the predecessor. Keep only the latest continuation Worker active; never infer this handoff from similar display names. |
 | The exact Worker thread is already archived | Resume it with the reread generation. Resume is lifecycle-only; record any distinct next Work afterward with `cao_instruct_worker_thread`. |
-| A fresh empty Worker is required | Use `cao_new_worker_thread` with the exact requester-selected existing Directory. Do not invent a broad Directory, Goal, title, acceptance checklist, display name, model, or effort. |
+| A fresh empty Worker is required | Use `cao_new_worker_thread` with the exact requester-selected existing Directory. For Codex, an explicitly selected [registered project label](protocols.md) can reuse that Directory within the same scope. Do not invent a broad Directory, Goal, title, acceptance checklist, display name, model, or effort. |
 | New or assignment validation returns a bounded `reason_code` | Correct that exact pre-mutation input or state once only when it is correctable. If `retryable=false`, stop. Do not fall back to another Work, or Finish/Delete an unrelated Worker to guess at capacity. If no structured reason is available, stop and treat that as a system-contract gap. |
 
 A Reply with no answerable Boundary is a non-retryable
@@ -739,8 +783,12 @@ at its configuration. [Codex hook placement and trust](https://developers.openai
 
 While an attached supervisor has delegated the next action to a managed Worker,
 the hook refuses shell launches against that Worker's active Directory. This
-includes file watchers and repeated one-shot reads of mutable Git refs. The
-supervisor can inspect a fixed Git object by its full ID, read reported
+includes file watchers and repeated one-shot reads of mutable Git refs.
+Even in a shared Directory, the supervisor can run exactly
+`printenv CODEX_THREAD_ID` to identify its own conversation before attachment.
+Extra arguments, redirections and compound commands do not qualify. The
+Directory stays protected until every active Worker there has returned attention.
+The supervisor can inspect a fixed Git object by its full ID, read reported
 artifacts and handle other Deliveries immediately. When the Worker reports back
 and attention returns to the supervisor, normal checkout inspection resumes.
 The hook uses the native shell working directory and literal path operands;
@@ -892,6 +940,41 @@ exact immutable Boundary is resolved. This is terminal semantic settlement,
 not transport reactivation or requester acceptance: prior delivery evidence,
 generation, attempts and failure history remain unchanged. A live unresolved
 Boundary, foreign binding or unknown dispatched handoff does not qualify.
+
+**Bounded maintenance while a report awaits judgment.** At the start of
+an explicit planned wait, check each already received, undecided completion
+report. Apply the same rule to each decision recovery notice received during
+the update, including one caused by an expired lease. This also applies to
+an execution failure with `recovery_action=system_reconciliation`. On return,
+inspect the original Assignment receipt and unknown effects. Use the execution
+recovery decision for that Boundary (Continue/Correct if safe, or `wait_system`
+for a verified technical blocker). Do not accept unfinished work. Follow the short
+notification's exact `cao_get_inbox(message_id=...)` lookup and read
+`processing_instructions`. Include acknowledged items when revisiting a report.
+Use the current delivery ID for each open Boundary, including the recovery
+ID when it supersedes an earlier delivery. ACK after incorporation.
+ACK alone does not reserve the decision. Before ending the native turn, use
+`cao_acquire_reasoner_turn` for that Work, open Boundary and current generation.
+Choose an explicit lease covering the expected outage and review (15–86400
+seconds), with a reproducible key such as `maintenance:<message_id>`. Confirm
+the lease and expiry. Reuse an existing live acquisition for the same
+decision with its original arguments. A live lease suppresses incomplete-turn recovery for
+this Boundary only. It does not silence new reports. Leave the item unhandled.
+Do not dispose with Work pause or wait_system to reserve this same decision.
+
+Reconnect the same conversation with a current catalog before expiry.
+Read the exact message with `include_acknowledged=true` and check the open
+Boundary, generation, Attempt, Goal and task digests, current purpose and
+unknown effects. Repeat the identical acquisition including duration and key
+to recover the original turn. A cached reply does not extend the lease or
+prove it is current. If still valid, judge the original evidence once,
+verify the saved disposition, then mark the message handled. Never replay
+an uncertain effect. If the lease expires or ownership changes, check current
+state and use the eligible recovery delivery rather than the cached token.
+A second unfinished turn on a recovery notice can already have committed
+`wait_system`. Check the saved disposition before attempting a decision.
+When no planned deferral applies, complete the ordinary judgment this turn.
+An unbounded quiet period is not provided by this procedure.
 
 An unresolved current-generation Boundary with `attention_owner=cao` is a
 durable supervision obligation. It must have either one live exact-attachment

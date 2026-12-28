@@ -39,8 +39,8 @@ def test_dashboard_has_no_periodic_or_idle_refresh_path() -> None:
     refresh = _function_body("refresh")
     connect = _function_body("connect")
     assert "connect()" not in refresh
-    assert 'addEventListener("dashboard-update", enqueueUpdate)' in connect
-    assert 'addEventListener("dashboard-synced", enqueueSync)' in connect
+    assert 'addEventListener("dashboard-update", current(enqueueUpdate))' in connect
+    assert 'addEventListener("dashboard-synced", current(enqueueSync))' in connect
     assert "source.onopen" in connect
     assert "reportRendered()" not in connect
 
@@ -121,11 +121,12 @@ def test_normal_updates_keep_one_event_source_and_resync_restarts_from_snapshot_
     assert attempt.index("await refresh(shouldReconnect)") < attempt.index("connect()")
 
 
-def test_dashboard_event_runtime_contract() -> None:
+@pytest.mark.parametrize("script", ["dashboard_frontend_runtime.mjs", "dashboard_sync.mjs"])
+def test_dashboard_event_runtime_contract(script: str) -> None:
     node = shutil.which("node")
     if node is None:
         pytest.skip("Node.js is not available for the browser contract test")
-    harness = Path(__file__).with_name("dashboard_frontend_runtime.mjs")
+    harness = Path(__file__).with_name(script)
     result = subprocess.run(
         [node, str(harness), str(Path(__file__).parents[1] / "src/cao_control_plane/static/dashboard.js")],
         check=False,
@@ -146,3 +147,12 @@ def test_dashboard_reading_interaction_contract() -> None:
         capture_output=True, text=True, timeout=10, check=False,
     )
     assert result.returncode == 0, result.stderr or result.stdout
+
+
+@pytest.mark.parametrize("script", ["dashboard_delta.mjs", "dashboard_goal_finish.mjs"])
+def test_offline_dashboard_script_syntax(script: str) -> None:
+    """Keep optional Playwright checks parseable without launching a browser."""
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js is not available for syntax checking")
+    subprocess.run([node, "--check", str(Path(__file__).with_name(script))], check=True, timeout=10)

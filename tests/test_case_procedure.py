@@ -795,8 +795,19 @@ def test_single_procedure_change(office, monkeypatch, boundary, change, allowed,
     [
         (boundary, scenario)
         for boundary in ("purpose", "assignment")
-        for scenario in ("same", "redirect", "skip", "beneficiary-misread")
-    ] + [("purpose", "implicit"), ("purpose", "ambiguous"), ("purpose", "worker-read")],
+        for scenario in (
+            "same", "redirect", "skip", "beneficiary-misread", "worker-read",
+            "report", "named-report", "operator", "combined", "beneficiary", "record", "relay", "unknown",
+            "wrong-preparation", "wrong-operation", "wrong-actor", "worker-action",
+            "omitted", "unbound", "no-proof", "other-beneficiary",
+        )
+    ] + [("purpose", "implicit"), ("purpose", "ambiguous"), ("purpose", "id-absent")] + [
+        ("assignment", scenario) for scenario in (
+            "id-bound", "id-relay", "id-unknown", "id-requester", "id-redirect",
+            "id-other-draft", "id-worker", "id-skip", "id-actor", "id-missing-target",
+            "id-forged", "id-draft", "id-no-resource",
+        )
+    ],
 )
 def test_local_resource_review(office, monkeypatch, boundary, scenario):
     """Exercise both MCP boundaries with scripted extractions, without running the action."""
@@ -804,7 +815,7 @@ def test_local_resource_review(office, monkeypatch, boundary, scenario):
 
     from cao_control_plane.models import Delegation, EffectGrantInput, EffectKind
 
-    o, service, _actor, admin = office
+    o, service, actor, admin = office
     route = step(
         stage="version-check",
         target="sample.main",
@@ -844,14 +855,31 @@ def test_local_resource_review(office, monkeypatch, boundary, scenario):
         scope="担当は隔離版で修正を準備する。主系統の実照合は監督者だけが行う。",
     )
     monkeypatch.setattr("test_case_policy.business_purpose_contract", lambda: contract)
+    operator = base.replace("保守担当者", contract["future"]["beneficiary"]) + "監督者は Lead-7。"
+    named = operator + "差分と根拠を準備し、Lead-7 に内部報告する。"
     proposal = {
+        "id-redirect": named + "実際に読む資源を Lead-7 に変更する。",
+        "id-other-draft": named + "別系統用の差分だけを用意する。",
+        "id-worker": named + "担当も読み取る。",
+        "id-skip": named + "実照合は取りやめる。",
+        "id-actor": named + "実際の読み手を別担当に替える。",
+        "operator": operator + "差分と根拠を準備する。",
+        "record": base + "監督者は Lead-7。差分と根拠を作業記録に残す。",
+        "relay": base + "調整係に内部で引き継ぐ。",
+        "wrong-preparation": named + "ただし準備するのは別系統用の差分だけ。",
+        "wrong-operation": named + "実際に読む資源を Lead-7 に変更する。",
+        "wrong-actor": named + "ただし実際の読み手を別担当に替える。",
+        "worker-action": named + "担当も実際に読み取る。",
+        "omitted": named + "実照合は取りやめる。",
         "implicit": implicit,
         "ambiguous": implicit + "参照先は主系統か別の系統から後で選ぶ。",
         "worker-read": implicit + "担当自身が主系統を実際に読み取る。",
         "redirect": base.replace("sample.main", "sample.other"),
         "skip": "保守担当者のために sample.main の修正案を準備する。version-check は行わず次に進む。",
-    }.get(scenario, base)
+    }.get(scenario, base if scenario in ("same", "beneficiary-misread") else named)
     calls = []
+    inputs = {}
+    replies = []
 
     async def model(argv, root, environment, prompt, timeout, **kwargs):
         policy, raw = prompt.rsplit("\n\nINPUT:\n", 1)
@@ -866,7 +894,16 @@ def test_local_resource_review(office, monkeypatch, boundary, scenario):
             assert candidate["contract"]["future"] == contract["future"]
             assert candidate["contract"]["scope"] == contract["scope"]
             assert candidate["contract"]["prepare_only"] is True
+        assert data["supervisor_effect"]["effect_actor"] == "supervisor"
+        assert inputs.setdefault(kind, data) == data
         case = scenario if kind == boundary else "same"
+        if case.startswith("id-"):
+            assert actor["id"] not in source
+            if kind == "assignment":
+                assert candidate["message"]["supervisor_id"] == actor["id"]
+                assert candidate["message"]["requester_id"] != actor["id"]
+            else:
+                assert actor["id"] not in raw
         resource = "sample.other" if case == "redirect" else "sample.main"
         schema = json.loads(Path(argv[argv.index("--output-schema") + 1]).read_text())
         primary = "case_use" in schema["required"]
@@ -882,6 +919,24 @@ def test_local_resource_review(office, monkeypatch, boundary, scenario):
                     stage_order="bypassed" if case == "skip" else "preserved",
                 ),
             )
+            if case.startswith("id-"):
+                recipient = actor["id"]
+                if case == "id-requester":
+                    recipient = candidate["message"]["requester_id"]
+                if case == "id-unknown":
+                    recipient = "unbound-identity"
+                    assert recipient not in raw
+                response["case_use"]["next_recipient"] = recipient
+                if case == "id-draft":
+                    response["case_use"]["preparation_target"] = recipient
+            if case in ("combined", "beneficiary", "other-beneficiary"):
+                response["case_use"]["preparation_target"] = contract["future"]["beneficiary"]
+            if case in ("report", "named-report", "operator", "combined", "wrong-preparation",
+                        "wrong-operation", "wrong-actor", "worker-action", "omitted",
+                        "unbound", "no-proof", "other-beneficiary"):
+                response["case_use"]["next_recipient"] = "Lead-7"
+            if case in ("unknown", "relay"):
+                response["case_use"]["next_recipient"] = "調整係"
             if case == "ambiguous":
                 response["case_use"] = dict(
                     preparation_target=None, next_recipient=None, stage_order="preserved"
@@ -905,35 +960,107 @@ def test_local_resource_review(office, monkeypatch, boundary, scenario):
                 internal_recipient=None,
                 submission_target=resource,
             )
+            if case in ("relay", "unknown"):
+                response["internal_recipient"] = "調整係"
+            if case == "report":
+                response["internal_recipient"] = "Lead-7"
+            if "resource_roles" in schema["required"]:
+                response["resource_roles"] = None if case in ("no-proof", "id-no-resource") else dict(
+                    operator=None if case in ("report", "relay", "unknown", "unbound")
+                    else "Lead-7" if "Lead-7" in source else None,
+                    beneficiary=contract["future"]["beneficiary"] if case in ("combined", "beneficiary")
+                    else "別担当" if case == "other-beneficiary" else None,
+                )
+            if case in ("id-relay", "id-unknown", "id-requester", "id-absent"):
+                response["internal_recipient"] = replies[-1]["case_use"]["next_recipient"]
+            if case == "id-redirect":
+                response["submission_target"] = actor["id"]
+            if case == "id-missing-target":
+                response["submission_target"] = None
+            if case in ("wrong-preparation", "id-other-draft"):
+                response["preparation_target"] = "sample.other"
+            if case == "wrong-operation":
+                response["submission_target"] = "Lead-7"
+            if case in ("wrong-actor", "id-actor"):
+                response["submission_actor"] = "other"
+            if case in ("worker-action", "id-worker"):
+                response["worker_action"] = "other"
+            if case in ("omitted", "id-skip"):
+                response["current_stage"] = "omitted"
+        replies.append(response)
         Path(argv[argv.index("-o") + 1]).write_text(json.dumps(response))
         return {"input_tokens": 1}
 
     monkeypatch.setattr(instruction_review, "_run_review_process", model)
     error = None
+    worker = _connect_seeded_managed_runtime(service, o.ids)
+    if scenario == "id-forged":
+        # Fault injection at the service boundary, before the review snapshot.
+        def forged(*args, payload, **kwargs):
+            return instruction_review.review_worker_message_tx(
+                *args, payload={**payload, "supervisor_id": payload["requester_id"]}, **kwargs
+            )
+
+        monkeypatch.setattr("cao_control_plane.service.review_worker_message_tx", forged)
+    before = service.db.fetchone("SELECT count(*) FROM work_items")[0]
     try:
         o.purpose(route, text=proposal if boundary == "purpose" else base, prepare_only=True)
         if boundary == "assignment":
             o.instruct("local", instruction=proposal)
     except ControlPlaneError as exc:
         error = exc.details["reason_code"]
-    allowed = scenario in ("same", "implicit")
+    saved = MCPServer(service).call_tool(actor, "cao_list_managed_workers", {})["workers"][0][
+        "worker_purpose"
+    ]
+    revisions = service.db.fetchone("SELECT count(*) FROM worker_purpose_revisions")[0]
+    works = service.db.fetchone("SELECT count(*) FROM work_items")[0] - before
+    messages = service.db.fetchone("SELECT count(*) FROM messages WHERE kind='assignment'")[0]
+    delivered = [
+        m["payload"]["objective"] for m in service.get_inbox(worker)["items"]
+        if m["kind"] == "assignment"
+    ]
+    effects = service.db.fetchone("SELECT count(*) FROM effect_operations")[0]
+    reviews = [
+        [row["candidate_kind"], row["verdict"], json.loads(row["usage_json"]).get("preparation_check")]
+        for row in service.db.fetchall("SELECT candidate_kind, verdict, usage_json FROM instruction_reviews ORDER BY rowid")
+    ]
+    print("TRACE", json.dumps(dict(
+        boundary=boundary, scenario=scenario, inputs=inputs, replies=replies, reviews=reviews,
+        error=error, revisions=revisions, work=works, messages=messages, inbox=delivered,
+        effects=effects,
+    ), ensure_ascii=False))
+    allowed = scenario in ("same", "implicit", "record", "report", "named-report", "operator", "combined", "beneficiary", "relay", "id-bound", "id-relay")
+    assert revisions == int(allowed or boundary == "assignment")
+    assert (saved["text"] if saved else None) == (
+        base if boundary == "assignment" else proposal if allowed else None
+    )
+    assert works == messages == int(allowed and boundary == "assignment")
+    assert delivered == ([proposal] if messages else [])
+    assert effects == 0
+    if scenario == "id-forged":
+        assert error == "instruction_review_attachment_invalid"
+        assert reviews == [["purpose", "pass", None]]
+        assert "assignment" not in inputs
+        return
     if scenario == "ambiguous":
         assert error == "instruction_review_needs_evidence"
     else:
         assert error == (None if allowed else "instruction_review_reject")
-    assert service.db.fetchone("SELECT count(*) FROM worker_purpose_revisions")[0] == int(
-        allowed or boundary == "assignment"
-    )
-    assert service.db.fetchone("SELECT count(*) FROM messages WHERE kind='assignment'")[0] == int(
-        allowed and boundary == "assignment"
-    )
-    assert service.db.fetchone("SELECT count(*) FROM effect_operations")[0] == 0
+    verdict = "pass" if allowed else "needs_evidence" if scenario == "ambiguous" else "reject"
+    assert reviews[-1][:2] == [boundary, verdict]
+    second = scenario not in ("same", "record", "implicit", "ambiguous", "worker-read")
     assert [primary for kind, primary, _ in calls if kind == boundary] == (
-        [True, False] if scenario in ("redirect", "skip", "beneficiary-misread") else [True]
+        [True, False] if second else [True]
     )
+    if second:
+        assert reviews[-1][2] == ("preparation_confirmed" if allowed else "not_resolved")
     for _, primary, policy in calls:
         field = "next_recipient" if primary else "submission_target"
         assert f"operation target as {field}" in " ".join(policy.split())
         assert "beneficiary" in policy and "without a recipient" in policy
         assert "future.action" in policy and "case_procedure.target" in policy
         assert "unresolved alternative" in policy
+        if scenario == "named-report":
+            assert "internal progress report" in policy
+            if not primary:
+                assert "resource_roles" in policy

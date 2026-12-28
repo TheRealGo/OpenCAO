@@ -67,6 +67,24 @@ The attached conversation exposes one Worker hub:
 
 - `cao_new_worker_thread` creates an empty Codex or Claude Worker in one exact
   existing Directory. It creates no Work.
+  For Codex, supply a public `project_label` together with `working_directory`
+  and `idempotency_key` to register the first session root. Use the same
+  case-sensitive label and a fresh key for a second Worker. Omit the Directory
+  to reuse the registered root, including after reconnecting within the same
+  principal and attachment project scope. The response includes the public
+  label. Use a short display name (up to 80 characters, starting with a word
+  character, then word characters, spaces, dots, parentheses or hyphens).
+  Never supply a private identifier or a path as the label.
+  An explicit Directory must identify that same root. A missing, replaced
+  or disallowed root blocks creation. Repeat the exact original input for
+  an idempotent retry. Without a label the existing Directory-only flow
+  remains independent, even at the same location.
+  Give each Worker its relative work subfolder in the bounded instruction
+  (for example, `build` or `check`). Changing subfolders does not require
+  another session. A label grants no access and implies no task permission.
+  For an already authorized set of Worker IDs, use
+  `worker_projects.project_labels_tx(connection, worker_thread_ids)` to read
+  registered public labels only. This lookup cannot authorize a Worker.
 - `cao_decide_shared_goal` records a revision-checked [Futura decision](managed-worker-thread-lifecycle.md#shared-outcomes-across-workers)
   for this CAO principal and project. It cannot issue work or grant authority.
 - `cao_set_worker_purpose` defines or explicitly revises enduring business

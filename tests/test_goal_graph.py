@@ -668,3 +668,78 @@ def test_shared_assignment_version_fences(system):
     with pytest.raises(ConflictError):
         server.call_tool(actor, "cao_decide_shared_goal", {**create, "expected_revision": 1})
     assert "cao_decide_shared_goal" not in {t["name"] for t in server.tools_for(system["worker"])}
+
+
+@pytest.mark.parametrize(
+    "observed, start, result, accepted",
+    [
+        ("予備試験は未実施。東口だけが開いた。", "東口だけが開いた", "予備試験", False),
+        ("予備試験は未実施、東口だけが開いた。", "東口だけが開いた", "予備試験", False),
+        ("予備試験は未実施、東口だけが開いた。", "東口だけが開いた", "東口だけが開いた", True),
+        ("予備試験は未実施\uff0c東口だけが開いた。", "予備試験", "東口だけが開いた", False),
+        ("両方で提示した、予備試験は未実施、東口だけが開いた。", "両方で提示した", "東口だけが開いた", True),
+        ("両方で提示した、予備試験は未実施、東口だけが開いた。", "両方で提示した", "予備試験", False),
+        ("予備試験は未実施、再試験は未実行、東口だけが開いた。", "東口だけが開いた", "再試験", False),
+        ("予備試験は未実施、再試験は未実行、東口だけが開いた。", "東口だけが開いた", "東口だけが開いた", True),
+        ("両方で提示した。東口だけが開いた。予備試験は未実施。", "両方で提示した", "東口だけが開いた", True),
+        ("両方で提示した。東口だけが開いたが、予備試験は未実施。", "両方で提示した", "東口だけが開いた", True),
+        ("両方で提示した。東口だけが開いたが、予備試験は未実施。", "両方で提示した", "予備試験", False),
+        ("両方で提示した。予備試験は、今回は未実施。", "両方で提示した", "予備試験", False),
+        ("両方で提示した。予備試験は、未実施。", "両方で提示した", "予備試験", False),
+        ("実地での提示は未実行。", "実地での提示は未実行。", "実地での提示は未実行。", False),
+        ("実地での提示は未実行。", "実地での提示", "提示", False),
+        ("提示は未実施。東口だけが開いた。", "提示", "東口だけが開いた。", False),
+        ("両方で提示した。再入場試験は未実行。", "両方で提示した。", "再入場試験", False),
+        ("実地試験は実施していません。", "実地試験", "実施", False),
+        ("試験は未実施です。", "試験", "未実施", False),
+        ("東口で提示した。\n再試験は未実行\n記録あり。", "東口で提示した。", "再試験", False),
+        ("予備試験は未実行。両方で提示した。東口だけが開いた。", "両方で提示した。", "両方で提示した。東口だけが開いた。", True),
+        ("The trial was not run.", "The trial", "not run", False),
+        ("提示は未実行。東口だけが開いた。", "提示は未実行。東口だけが開いた。", "東口だけが開いた。", False),
+        ("予備試験は未実施。両方で提示した。東口だけが開いた。", "両方で提示した。", "東口だけが開いた。", True),
+        ("両方で提示して東口だけが開いた。", "両方で提示して東口だけが開いた。", "両方で提示して東口だけが開いた。", True),
+    ],
+)
+def test_shared_use_checks_cited_statements_even_when_comparison_affirms(
+    system, monkeypatch, observed, start, result, accepted,
+):
+    from cao_control_plane.instruction_review import CodexInstructionReviewer
+
+    server = MCPServer(system["service"])
+    actor = _attached(system)
+    infer = CodexInstructionReviewer.infer
+    calls = []
+
+    def affirm(self, prompt, inputs, schema):
+        calls.append(inputs["observed"])
+        comparison = infer(self, prompt, inputs, schema)
+        comparison.entry_quote, comparison.quote = start, result
+        for item in comparison.coverage:
+            item.quote = f"Observed {item.criterion_id} met"
+        assert comparison.demonstrated and comparison.bypassed is None
+        return comparison
+
+    monkeypatch.setattr(CodexInstructionReviewer, "infer", affirm)
+    tool = "cao_decide_shared_goal"
+    create = dict(goal_id="doors", expected_revision=0, definition=roster(),
+                  judgments=[verdict(k) for k in ("roster", "east", "west", "atomic")])
+    request = {**create, "observed_use": observed}
+    if accepted:
+        assert server.call_tool(actor, tool, request)["status"] == "met"
+    else:
+        with pytest.raises(ValidationError) as error:
+            server.call_tool(actor, tool, request)
+        assert "non-execution" in error.value.details["missing_check"]
+        assert server.call_tool(actor, tool, create)["status"] == "verify_outcome"
+    assert calls == [observed]
+
+
+def test_shared_cancel_observation_preserves_zero_count():
+    from cao_control_plane import futura, goal_graph
+
+    observed = "送信を取り消した。監査ログでは送信件数は0件、外部送信は未実行。"
+    passages = goal_graph._use_passages(observed)
+    assert futura._literal("送信を取り消した", *passages)
+    assert futura._literal("送信件数は0件", *passages)
+    assert not futura._literal("外部送信", *passages)
+    assert not futura._literal("送信件数は1件", *passages)
