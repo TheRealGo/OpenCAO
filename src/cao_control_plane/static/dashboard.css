@@ -593,7 +593,8 @@ h1 span {
 
 #goal-list summary { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem .7rem; }
 #goal-list summary::-webkit-details-marker { display: none; }
-#goal-list summary > * { min-width: 0; max-width: 100%; }
+#goal-list summary > * { max-width: 100%; }
+#goal-list summary > :not(.purpose-verdict) { min-width: 0; }
 .goal-projects, .goal-action { color: var(--accent); font-size: .85rem; }
 .goal-projects { background: var(--accent-bg); border-radius: .35rem; padding: .18rem .5rem; }
 .goal-name { flex: 1 1 12rem; }
