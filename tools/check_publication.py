@@ -33,37 +33,37 @@ SOURCE_EXTENSIONS = frozenset(
 )
 RUNTIME_HOOKS = frozenset(
     {
-        'src/cao_control_plane/runtime_hooks/bin/gh',
-        'src/cao_control_plane/runtime_hooks/worker-claude/claude',
-        'src/cao_control_plane/runtime_hooks/worker-codex/codex',
-        'src/cao_control_plane/runtime_hooks/git/applypatch-msg',
-        'src/cao_control_plane/runtime_hooks/git/commit-msg',
-        'src/cao_control_plane/runtime_hooks/git/fsmonitor-watchman',
-        'src/cao_control_plane/runtime_hooks/git/p4-changelist',
-        'src/cao_control_plane/runtime_hooks/git/p4-post-changelist',
-        'src/cao_control_plane/runtime_hooks/git/p4-pre-submit',
-        'src/cao_control_plane/runtime_hooks/git/p4-prepare-changelist',
-        'src/cao_control_plane/runtime_hooks/git/post-applypatch',
-        'src/cao_control_plane/runtime_hooks/git/post-checkout',
-        'src/cao_control_plane/runtime_hooks/git/post-commit',
-        'src/cao_control_plane/runtime_hooks/git/post-index-change',
-        'src/cao_control_plane/runtime_hooks/git/post-merge',
-        'src/cao_control_plane/runtime_hooks/git/post-receive',
-        'src/cao_control_plane/runtime_hooks/git/post-rewrite',
-        'src/cao_control_plane/runtime_hooks/git/post-update',
-        'src/cao_control_plane/runtime_hooks/git/pre-applypatch',
-        'src/cao_control_plane/runtime_hooks/git/pre-auto-gc',
-        'src/cao_control_plane/runtime_hooks/git/pre-commit',
-        'src/cao_control_plane/runtime_hooks/git/pre-merge-commit',
-        'src/cao_control_plane/runtime_hooks/git/pre-push',
-        'src/cao_control_plane/runtime_hooks/git/pre-rebase',
-        'src/cao_control_plane/runtime_hooks/git/pre-receive',
-        'src/cao_control_plane/runtime_hooks/git/prepare-commit-msg',
-        'src/cao_control_plane/runtime_hooks/git/proc-receive',
-        'src/cao_control_plane/runtime_hooks/git/push-to-checkout',
-        'src/cao_control_plane/runtime_hooks/git/reference-transaction',
-        'src/cao_control_plane/runtime_hooks/git/sendemail-validate',
-        'src/cao_control_plane/runtime_hooks/git/update',
+        "src/cao_control_plane/runtime_hooks/bin/gh",
+        "src/cao_control_plane/runtime_hooks/worker-claude/claude",
+        "src/cao_control_plane/runtime_hooks/worker-codex/codex",
+        "src/cao_control_plane/runtime_hooks/git/applypatch-msg",
+        "src/cao_control_plane/runtime_hooks/git/commit-msg",
+        "src/cao_control_plane/runtime_hooks/git/fsmonitor-watchman",
+        "src/cao_control_plane/runtime_hooks/git/p4-changelist",
+        "src/cao_control_plane/runtime_hooks/git/p4-post-changelist",
+        "src/cao_control_plane/runtime_hooks/git/p4-pre-submit",
+        "src/cao_control_plane/runtime_hooks/git/p4-prepare-changelist",
+        "src/cao_control_plane/runtime_hooks/git/post-applypatch",
+        "src/cao_control_plane/runtime_hooks/git/post-checkout",
+        "src/cao_control_plane/runtime_hooks/git/post-commit",
+        "src/cao_control_plane/runtime_hooks/git/post-index-change",
+        "src/cao_control_plane/runtime_hooks/git/post-merge",
+        "src/cao_control_plane/runtime_hooks/git/post-receive",
+        "src/cao_control_plane/runtime_hooks/git/post-rewrite",
+        "src/cao_control_plane/runtime_hooks/git/post-update",
+        "src/cao_control_plane/runtime_hooks/git/pre-applypatch",
+        "src/cao_control_plane/runtime_hooks/git/pre-auto-gc",
+        "src/cao_control_plane/runtime_hooks/git/pre-commit",
+        "src/cao_control_plane/runtime_hooks/git/pre-merge-commit",
+        "src/cao_control_plane/runtime_hooks/git/pre-push",
+        "src/cao_control_plane/runtime_hooks/git/pre-rebase",
+        "src/cao_control_plane/runtime_hooks/git/pre-receive",
+        "src/cao_control_plane/runtime_hooks/git/prepare-commit-msg",
+        "src/cao_control_plane/runtime_hooks/git/proc-receive",
+        "src/cao_control_plane/runtime_hooks/git/push-to-checkout",
+        "src/cao_control_plane/runtime_hooks/git/reference-transaction",
+        "src/cao_control_plane/runtime_hooks/git/sendemail-validate",
+        "src/cao_control_plane/runtime_hooks/git/update",
     }
 )
 FORBIDDEN_NAME = re.compile(
@@ -72,6 +72,25 @@ FORBIDDEN_NAME = re.compile(
     r"managed-worker-(?:workspaces|dynamic-policy))"
 )
 PATTERNS = {
+    "service credential": re.compile(
+        r"(?i)\b(?:https?|postgres(?:ql)?|mysql)://[^/\s:@]+:[^/\s@]{6,}@(?!example\.(?:test|com|invalid)(?:/|$))"
+    ),
+    "personal Windows path": re.compile(
+        r"(?i)[a-z]:[\\/]+Users[\\/]+(?!example\b|owner\b|alice\b)[^\s\\/]+"
+    ),
+    "authorization": re.compile(
+        r"(?i)\bbearer\s+(?!example\b|placeholder\b|redacted\b)[\w.~+/=-]{12,}"
+    ),
+    "literal credential": re.compile(
+        r"""(?ix)(?:^|[\s{,])["']?(?:[\w-]+[_-])?(?:api[_-]?key|password|client[_-]?secret|access[_-]?token|auth[_-]?token|secret|token)["']?\s*[:=]\s*["']?"""
+        r"""(?!example\b|placeholder\b|redacted\b|change[-_]?me\b|os\.|self\.)[\w+/.-]{12,}(?=["'\s,}]|$)""",
+        re.M,
+    ),
+    "record identifier": re.compile(r"(?i)\b(?:wrk|att|msg|apr|eff|dlv)_[0-9a-f]{32}\b"),
+    "case record": re.compile(
+        r"""(?im)(?:^|[\s{,])["']?(?:case[_-]?(?:id|record|approval|policy|operation)|approval[_-]?(?:id|record)|approved[_-]by|operations?[_-](?:record|log|policy)|approval|case[_-]name|案件(?:名|番号|ID)|承認者|承認記録|運用記録|案件記録)["']?\s*[:=\uff1a]\s*["']?"""
+        r"""(?!example\b|sample\b|placeholder\b|redacted\b)[\w.-]+"""
+    ),
     "private key": re.compile(
         r"-----BEGIN (?:RSA |EC |OPENSSH |DSA |ENCRYPTED )?PRIVATE KEY-----"
         r"[\s\S]{40,}?-----END (?:RSA |EC |OPENSSH |DSA |ENCRYPTED )?PRIVATE KEY-----"
@@ -95,6 +114,57 @@ PATTERNS = {
 }
 
 
+RECORD_PATH = re.compile(
+    r"(?i)(?:^|/)(?:(?:cases?|operations?|private)/|(?:approvals?|ops[-_]log|cases?[-_]data|"
+    r"(?:case|approval|operation|operational)[-_](?:records?|logs?|approvals?|ledger|history|policy))"
+    r"(?:/|[.-]|_|$))"
+)
+
+
+def display(name: str) -> str:
+    if (
+        record_path(name)
+        or any(p.search(name) for p in PATTERNS.values())
+        or (FORBIDDEN_NAME.search(Path(name).name) and Path(name).suffix != ".log")
+        or not name.isprintable()
+        or len(name) > 160
+    ):
+        return "path-id=" + hashlib.sha256(name.encode()).hexdigest()[:16]
+    return name
+
+
+def record_path(name: str) -> bool:
+    return bool(RECORD_PATH.search(name)) and name != "src/cao_control_plane/case_policy.py"
+
+
+def code_literal(name: str, label: str, match: re.Match[str]) -> bool:
+    # Code often refers to variables. Apply extra fixture heuristics only in tests.
+    literal = match.group().strip()
+    fixture = "tests" in Path(name).parts
+    if label == "record identifier":
+        return not fixture
+    if label == "authorization":
+        return not fixture or (
+            bool(re.search(r"[A-Za-z0-9_]{12,}", literal.split()[-1]))
+            and not re.fullmatch(r"cao\.c(?:ab|sc)_[a-z-]+(?:-\d+)?", literal.split()[-1])
+        )
+    if label in {"case record", "literal credential"}:
+        if not re.search(r"""[:=\uff1a]\s*["']""", literal):
+            return False
+        if not fixture:
+            return True
+        if label == "case record":
+            return bool(re.search(r"[A-Z0-9.-]|[^\x00-\x7f]", re.split("[:=]", literal)[-1]))
+        return bool(
+            re.search(
+                r"(?i)api[_-]?key|password|client[_-]?secret|access[_-]?token|auth[_-]?token",
+                literal,
+            )
+            or re.search(r"[A-Za-z0-9_]{16,}", re.split("[:=]", literal)[-1])
+        )
+    return True
+
+
 def source_files(root: Path) -> list[str]:
     result = subprocess.run(
         ["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z"],
@@ -115,6 +185,8 @@ def allowed_path(name: str) -> bool:
         or ".." in relative.parts
         or any(part.startswith(".") for part in relative.parts[1:])
         or FORBIDDEN_NAME.search(relative.name)
+        or record_path(name)
+        or display(name) != name
         or (
             name not in ROOT_FILES
             and (
@@ -129,12 +201,14 @@ def content_errors(name: str, data: bytes) -> list[str]:
     try:
         text = data.decode("utf-8")
     except UnicodeDecodeError:
-        return [f"{name}: unexpected binary content"]
+        return [f"{display(name)}: unexpected binary content"]
     errors = []
     for label, pattern in PATTERNS.items():
         for match in pattern.finditer(text):
+            if name.endswith((".py", ".js", ".mjs")) and not code_literal(name, label, match):
+                continue
             line = text.count("\n", 0, match.start()) + 1
-            errors.append(f"{name}:{line}: possible {label}; inspect locally")
+            errors.append(f"{display(name)}:{line}: possible {label}; inspect locally")
     return errors
 
 
@@ -156,7 +230,7 @@ def committed_source(root: Path) -> tuple[dict[str, tuple[int, bytes]], list[str
         mode, kind, oid = metadata.decode("ascii").split()
         name = raw_name.decode("utf-8")
         if kind != "blob" or mode not in {"100644", "100755"} or not allowed_path(name):
-            errors.append(f"{name}: not a distributable source file")
+            errors.append(f"{display(name)}: not a distributable source file")
             continue
         if name in RUNTIME_HOOKS and mode != "100755":
             errors.append(f"{name}: runtime hook must be executable in Git")
@@ -180,7 +254,7 @@ def checked_source(root: Path) -> tuple[dict[str, bytes], list[str]]:
             or not path.is_file()
             or not allowed_path(name)
         ):
-            errors.append(f"{name}: not a distributable source file")
+            errors.append(f"{display(name)}: not a distributable source file")
             continue
         data = path.read_bytes()
         errors.extend(content_errors(name, data))
@@ -192,7 +266,9 @@ def checked_source(root: Path) -> tuple[dict[str, bytes], list[str]]:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--archive", type=Path, help="check the working tree and archive only committed HEAD files")
+    parser.add_argument(
+        "--archive", type=Path, help="check the working tree and archive only committed HEAD files"
+    )
     args = parser.parse_args(argv)
     try:
         if git_bytes(ROOT, "rev-parse", "--show-prefix").strip():
@@ -216,11 +292,11 @@ def main(argv: list[str] | None = None) -> int:
                 entry.compress_type = zipfile.ZIP_DEFLATED
                 entry.external_attr = mode << 16
                 archive.writestr(entry, data)
-            archive.writestr("OpenCAO/PUBLICATION-MANIFEST.json", json.dumps(manifest, indent=2) + "\n")
+            archive.writestr(
+                "OpenCAO/PUBLICATION-MANIFEST.json", json.dumps(manifest, indent=2) + "\n"
+            )
         print(f"Archived {len(files)} committed files from HEAD.")
-    print(
-        f"Publication source check passed: {len(payloads)} working tree files."
-    )
+    print(f"Publication source check passed: {len(payloads)} working tree files.")
     return 0
 
 

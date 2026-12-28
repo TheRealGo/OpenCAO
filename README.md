@@ -513,3 +513,21 @@ also needs upstream Memora and OmegaConf. Python, Codex Desktop and any
 other external tools are not bundled. Before shipping an environment,
 check the exact packages and native libraries for notices and source
 requirements, including any MPL-covered files.
+
+### Verify release packages
+
+Use a clean checkout at the reviewed commit, a fresh empty dist directory,
+and the development build dependencies. Run the following on the same HEAD.
+
+```bash
+python -m build
+python tools/check_publication.py --archive dist/source.zip
+python tests/check_distribution.py dist
+```
+
+The checks reject unexpected members, changed package sources, executable
+mode drift and suspected sensitive metadata. A path-id is the first 16 hex
+digits of SHA-256 of the UTF-8 relative path without the outer archive
+directory. Identify it locally, remove private records or correct packaging,
+then rebuild in a clean directory. Inspect generated metadata and free text
+manually for sensitive information before release.
