@@ -5,6 +5,7 @@ from datetime import UTC, datetime, timedelta
 from unittest.mock import patch
 
 import pytest
+from test_managed_worker_command_admission import _new_thread
 from test_purpose_continuation import _checkpoint
 
 from cao_control_plane.api import _dispatcher_readiness
@@ -29,14 +30,33 @@ def test_checkpoint_cannot_commit_without_a_next_state(system, tmp_path):
 
 def test_checkpoint_accepts_and_assigns_next_work_once_without_an_intermediate_notification(system, tmp_path):
     service, actor, thread, work, boundary, request = _checkpoint(system, tmp_path, accept=False)
+    other = _new_thread(service, actor, tmp_path, suffix="independent")
+    pending = service.instruct_worker_thread(actor, InstructWorkerThreadInput(
+        worker_thread_id=other, expected_purpose_version=1,
+        instruction="Verify a separate feature with its own user workflow.",
+        prediction="The separate workflow passes its checks.",
+        completion_contract="no_artifact_expected", idempotency_key="parallel",
+    ))["task"]["work_item_id"]
+    assert service.get_work(pending)['state'] == 'active'
     action = CheckpointNextInput(criterion_assessments=[{"criterion_id": "reliability", "verdict": "unverified", "evidence": "Only one checkpoint tested."}], kind='continue', reason='One unmet outcome remains.',
         evidence='The first verified checkpoint supplies the next outcome.',
         next_instruction=InstructWorkerThreadInput(prediction="The assigned result will be reproducible under the stated conditions.", worker_thread_id=thread, expected_purpose_version=1,
             instruction='Implement the next distinct unmet outcome using the verified checkpoint.',
             completion_contract='no_artifact_expected', idempotency_key='atomic-next'))
     request = request.model_copy(update={'next_action': action})
-    accepted = service.dispose_boundary(actor, boundary['id'], request)
-    assert service.dispose_boundary(actor, boundary['id'], request) == accepted
+    server = MCPServer(service)
+    args = dict(boundary_id=boundary['id'], work_item_id=work['id'],
+                **request.model_dump(mode='json', exclude_unset=True))
+    successor = args["next_action"]["next_instruction"]
+    successor["instruction"] = successor.pop("objective")
+    accepted = server.call_tool(actor, 'cao_dispose_boundary', args)
+    assert server.call_tool(actor, 'cao_dispose_boundary', args) == accepted
+    assert service.get_work(pending)['state'] == 'active'
+    guidance = accepted['processing_instructions']
+    assert 'each independently usable feature' in guidance
+    assert 'without waiting for unrelated work' in guidance
+    assert 'verify actual use' in guidance
+    assert 'only verified deliveries' in guidance
     current = service.get_work(work['id'])
     continuation = current['purpose_continuations'][0]
     assert continuation['state'] == 'assigned'
@@ -45,22 +65,32 @@ def test_checkpoint_accepts_and_assigns_next_work_once_without_an_intermediate_n
     assert service.db.fetchone("SELECT count(*) FROM messages WHERE json_extract(payload_json,'$.purpose_continuation_id')=?", (continuation['id'],))[0] == 0
 
 
-def test_accepted_checkpoint_wait_for_input_has_no_separate_question_turn(system, tmp_path):
+@pytest.mark.parametrize("input_kind", ["business_direction", "new_authority"])
+def test_accepted_checkpoint_wait_for_input_has_no_separate_question_turn(system, tmp_path, input_kind):
     service, actor, _, work, boundary, request = _checkpoint(system, tmp_path, accept=False)
     server = MCPServer(service)
     [report] = service.get_inbox(actor)['items']
     [notice] = server.call_tool(actor, 'cao_get_inbox', {'message_id': report['id']})['items']
     action = CheckpointNextInput(
         criterion_assessments=[{"criterion_id": "reliability", "verdict": "unverified", "evidence": "Only one checkpoint tested."}],
-        kind='wait_user', reason='The requester selects the remaining scope.',
-        evidence='The first checkpoint is complete.', requester_input_kind='business_direction',
-        resume_condition='The requester selects the next scope.',
+        kind='wait_user', reason=('A component requires its companion and permission to deploy both.'
+                                  if input_kind == 'new_authority' else 'The requester selects the remaining scope.'),
+        evidence='The first checkpoint is complete.', requester_input_kind=input_kind,
+        resume_condition=('The companion is ready and deployment is authorized.'
+                          if input_kind == 'new_authority' else 'The requester selects the next scope.'),
     )
     decision = server.call_tool(actor, 'cao_dispose_boundary', {
         'boundary_id': boundary['id'], 'work_item_id': work['id'],
         **request.model_copy(update={'next_action': action}).model_dump(mode='json', exclude_unset=True),
     })
     assert decision['kind'] == 'accept'
+    guidance = decision['processing_instructions']
+    assert 'existing authority' in guidance
+    assert 'inseparable dependencies, stops, missing approval or unknown effects' in guidance
+    assert 'unapplied changes and unverified use pending' in guidance
+    assert 'Never replay uncertain actions' in guidance
+    assert not service.db.fetchone('SELECT 1 FROM effect_operations')
+    assert 'only verified deliveries' in guidance
     current = service.get_work(work['id'])
     assert current['purpose_continuations'][0]['state'] == 'user_needed'
     assert current['requester_escalation'] is None

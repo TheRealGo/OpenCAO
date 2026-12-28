@@ -23,7 +23,7 @@ from jsonschema.validators import validator_for
 from pydantic import Field
 from pydantic import ValidationError as PydanticValidationError
 
-from . import goal_graph, purpose_continuation
+from . import goal_graph, models, purpose_continuation
 from .attachment_issuer import (
     AttachmentIssuerRemoteError,
     receive_attachment_bootstrap,
@@ -118,6 +118,24 @@ OUTCOME_REVIEW = (
     "recommendation. Wait for the requester's choice before expanding scope. Respect a decline. "
     "Do not invent busywork or turn optional improvements into acceptance conditions."
 )
+
+
+def _accepted_checkpoint_guidance(next_action: models.CheckpointNextInput | None) -> str:
+    guidance = (
+        "Distinguish Worker claims, CAO acceptance and delivery. "
+        "For requested delivery, isolate each independently usable feature that passed its original criteria. "
+        "Within existing authority, have the responsible owner apply each change separately "
+        "without waiting for unrelated work, "
+        "verify actual use in the intended environment and report the result briefly. "
+        "Mark only verified deliveries complete. Keep unapplied changes and unverified use pending. "
+        "Hold only units affected by inseparable dependencies, stops, missing approval or unknown effects. "
+        "Never replay uncertain actions or repeat verified effects. "
+        "Settle this notice promptly and leave queued reports to their own turns."
+    )
+    if next_action and next_action.kind == "achieved":
+        return guidance + " " + OUTCOME_REVIEW
+    return guidance
+
 
 REQUESTER_REVIEW_GUIDANCE = (
     "For requester-led verification, CAO retains acceptance and effect authority. "
@@ -4860,8 +4878,12 @@ class MCPServer:
                         "Finish handling the source report."
                     ),
                 }
-            elif task_scoped_cao and tool_request.next_action and tool_request.next_action.kind == "achieved":
-                result = {**result, "processing_instructions": OUTCOME_REVIEW}
+            elif task_scoped_cao and result["kind"] == "accept":
+                # Project untrusted data first so the text limit cannot cut off the fixed safeguards.
+                return {
+                    **_conversation_task_projection(result),
+                    "processing_instructions": _accepted_checkpoint_guidance(tool_request.next_action),
+                }
             return _conversation_task_projection(result) if task_scoped_cao else result
         if name == "cao_resolve_delivery":
             message_id = str(values.pop("message_id"))
@@ -4892,8 +4914,11 @@ class MCPServer:
         if name == "cao_review":
             review = ReviewInput.model_validate(values)
             result = self.service.review(actor, review)
-            if task_scoped_cao and review.next_action and review.next_action.kind == "achieved":
-                result = {**result, "processing_instructions": OUTCOME_REVIEW}
+            if task_scoped_cao and review.verdict == ReviewVerdict.OK and not result.get("open_boundaries"):
+                return {
+                    **_futura_projection(result),
+                    "processing_instructions": _accepted_checkpoint_guidance(review.next_action),
+                }
             return _futura_projection(result) if task_scoped_cao else result
         if name == "cao_record_requester_decision":
             result = self.service.record_requester_decision(

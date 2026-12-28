@@ -705,6 +705,18 @@ requester decision. When only execution remains, yield without polling or
 opening queued notifications. Resume from the result notice, match it to the
 original Work and criteria, and make the acceptance decision as CAO.
 
+At each accepted checkpoint, separate Worker completion, CAO acceptance and
+verified availability to the requester. If delivery is in scope, split out each
+independently usable feature that meets its frozen criteria. Have the authorized
+owner apply it within existing permissions without waiting for unrelated tasks
+or the final assignment review. Check the promised workflow in the intended
+environment and briefly report what worked and what remains pending. Mark
+delivery complete only for units verified there. Keep inseparable changes
+together. A stop, missing permission or uncertain effect holds only affected
+units. Preserve the original decision and reconcile unknown effects before any
+retry. Settle the current notice promptly, using existing continuation paths
+for outstanding work.
+
 On a notification-only turn, read the named report, take the required action
 and settle that Delivery. Yield to queued reports so the next report can be processed while other Workers continue executing. After the
 last report, `cao_mark_handled` returns `assignment_review` when there are
