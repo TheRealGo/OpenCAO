@@ -237,6 +237,79 @@ async function run(browser, width) {
   assert.deepEqual(errors, []);
   console.log(width, "cancel, stale, pending, authority, keyboard, batch preserved, POST", await posts());
   await page.close();
+  await sequence(browser, width);
+}
+
+async function sequence(browser, width) {
+  const page = await browser.newPage({viewport:{width,height:680}, offline:true, serviceWorkers:"block"});
+  page.setDefaultTimeout(5000);
+  const errors = [];
+  page.on("pageerror", error => errors.push(error.message));
+  await page.route("**/*", route => route.abort());
+  await page.setContent(read("html").replace(/<(link|script).*$/gm, ""));
+  await page.addStyleTag({content:read("css")});
+  await page.evaluate(operator => {
+    let rev = 1;
+    window.posts = [];
+    window.EventSource = class extends EventTarget {
+      constructor() { super(); window.stream = this; }
+      close() {}
+    };
+    window.fetch = async (url, options) => {
+      if (url === "/dashboard/api/requests") {
+        const data = JSON.parse(options.body);
+        posts.push(data);
+        const item = operator.ready.find(w => w.card_ref === data.cards[0]);
+        item.card_ref += "-new";
+        item.request_status = "pending";
+        item.card_action = "finish";
+        rev++;
+        return new Response(null,{status:202});
+      }
+      if (url === "/dashboard/api/snapshot") {
+        if (rev > 1) await new Promise(resolve => {window.resumeRead = resolve;});
+        return Response.json({operator, can_request:true, format:"cao-dashboard-read-model/v1",
+          cursor:String(rev), snapshot_digest:String(rev).repeat(64)});
+      }
+      if (url === "/dashboard/session/rendered") {
+        window.rendered = rev;
+        return new Response(null,{status:204});
+      }
+      if (url.includes("history")) return Response.json({items:[]});
+      throw Error("Unexpected request");
+    };
+  }, {ready:workers.slice(0,4),working:[],user_confirmation:[],cao_processing:[],
+    stopped_or_failed:[],inactive_workers:[],recently_completed:[],
+    shared_goals:[goal("A","met",[link(0),link(3)]),
+      {...goal("B","met",[link(0),link(1),link(2)]),finish_ref:"b".repeat(64)}]});
+  await page.addScriptTag({content:read("js")});
+  await page.waitForFunction(() => window.stream && window.rendered === 1);
+  const boxes = page.locator("#goal-candidates input");
+  const send = page.locator("#request-send");
+  for (const i of [0,1,2]) {
+    await page.locator(".goal-finish").nth(i ? 1 : 0).press("Enter");
+    await page.locator("#goal-clear").click();
+    await boxes.nth(i).check();
+    if (i) {
+      assert.ok(await send.isDisabled());
+      assert.match(await page.locator("#goal-count").innerText(), /更新中/);
+      await page.evaluate(() => {window.resumeRead(); window.resumeRead = null;});
+      await page.waitForFunction(n => window.rendered === n, i+1);
+      console.log(width, "step", i+1, await page.locator("#goal-count").innerText(),
+        "disabled", await send.isDisabled());
+      assert.deepEqual(await boxes.evaluateAll(ns=>ns.map(n=>n.disabled)),[0,1,2].map(j=>j<i));
+    }
+    assert.ok(await send.isEnabled());
+    await send.press("Enter");
+    await page.waitForFunction(() => !!window.resumeRead);
+  }
+  assert.deepEqual(await page.evaluate(()=>posts),[0,1,2].map(i=>({
+    action:"finish",cards:["card-"+i],comment:"",goal_finish_ref:(i?"b":"a").repeat(64)})));
+  await page.evaluate(()=>window.resumeRead());
+  await page.waitForFunction(()=>window.rendered===4);
+  assert.deepEqual(errors,[]);
+  console.log(width, "A to B to B without reload, pending 3, one mock POST per target");
+  await page.close();
 }
 
 export default run;
@@ -244,7 +317,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const { chromium } = process.env.PW
     ? await import(process.env.PW)
     : createRequire(import.meta.url)("playwright");
-  const browser = await chromium.launch({executablePath:process.env.CHROME,
+  const browser = await chromium.launch({chromiumSandbox:true, executablePath:process.env.CHROME,
     args:["--disable-background-networking","--host-resolver-rules=MAP * ~NOTFOUND"]});
   try {
     console.log("Chromium", browser.version());

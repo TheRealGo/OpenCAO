@@ -88,7 +88,17 @@ selection independently of the ordinary batch and diagram.
 A pending snapshot read suspends goal submission. Reused panels resolve
 candidates from the latest committed snapshot. An unrelated update
 preserves the open dialog, its checkboxes and the comment. A display
-acknowledgment alone does not suspend submission. A changed goal,
+acknowledgment alone does not suspend submission.
+
+After a goal request returns 202, the page immediately marks the accepted
+card references as pending in subsequent cleanup dialogs. This covers
+the interval before the refreshed snapshot arrives. When the same Worker
+appears with its new pending reference, only the comparison for that
+already disabled row adopts the new reference. Once the queued reads
+finish, another selected Worker in the same or a different goal can be
+confirmed without reopening the dialog or waiting for processing.
+An outstanding read still shows 「更新中」. No selection is sent on refresh.
+A changed goal,
 candidate, overlap or lost permission invalidates the open confirmation.
 Confirming sends only the
 checked card references in one existing `finish` request. This asks CAO

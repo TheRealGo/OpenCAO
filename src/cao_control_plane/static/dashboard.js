@@ -351,6 +351,8 @@
   const goalVerdict = {met:"達成", unmet:"未達", unverified:"未確認", verify_outcome:"利用結果の確認待ち"};
   const requestLimit = 50; // CardRequest.cards
   let goalReview = null;
+  // A 202 can precede the snapshot that rotates this card's reference.
+  const acceptedGoalRefs = new Set();
 
   // Work has no goal membership in the public snapshot. Only goal links prove overlap.
   function remainingWorkReason(person) {
@@ -400,7 +402,8 @@
       const person = people.get(ref);
       const item = person?.item;
       return {display_ref:ref, roles, worker_label:item?.worker_label || "担当不明", card_ref:item?.card_ref,
-        project:item?.project_label, pending:item?.request_status === "pending",
+        project:item?.project_label,
+        pending:item?.request_status === "pending" || acceptedGoalRefs.has(item?.card_ref),
         others:others.get(ref) || [], workReason:remainingWorkReason(person)};
     });
   }
@@ -468,11 +471,20 @@
       }
       return reason ? [] : chosen;
     }
-    const snapshot = JSON.stringify([goal, cards]);
+    const expected = JSON.parse(JSON.stringify([goal, cards]));
+    // A locally accepted row was already disabled when this dialog opened.
+    // Adopt its server-pending reference once, without relaxing any other comparison.
     function revalidate(goals, people, canRequest) {
       const current = goals.find(g => g.display_ref === goal.display_ref);
-      if (!canRequest || !current ||
-          JSON.stringify([current, finishCandidates(current, goals, people)]) !== snapshot) {
+      const latest = current && finishCandidates(current, goals, people);
+      expected[1].forEach((card, i) => {
+        const next = latest?.[i];
+        if (card.pending && acceptedGoalRefs.has(card.card_ref) &&
+            next?.pending && next.card_ref && next.display_ref === card.display_ref) {
+          card.card_ref = next.card_ref;
+        }
+      });
+      if (!canRequest || !current || JSON.stringify([current, latest]) !== JSON.stringify(expected)) {
         stale = true;
         for (const check of checks) check.disabled = true;
       }
@@ -567,7 +579,9 @@
           body:JSON.stringify(payload)
         });
         if (response.status === 202) {
-          if (!goal) {
+          if (goal) {
+            for (const card of targets) acceptedGoalRefs.add(card.card_ref);
+          } else {
             for (const card of targets) selected.delete(card.card_ref);
             for (const input of document.querySelectorAll?.(".worker-heading input") || []) {
               input.checked = selected.has(input.getAttribute("data-map-key").slice(7));
@@ -669,6 +683,7 @@
     const cards = ["working","ready","user_confirmation","cao_processing","stopped_or_failed","inactive_workers"]
       .flatMap(k => operator[k] || []).filter(c => c.card_ref);
     available = new Map(cards.filter(c => c.request_status !== "pending").map(c => [c.card_ref, c]));
+    for (const ref of acceptedGoalRefs) if (!available.has(ref)) acceptedGoalRefs.delete(ref);
     if (!cards.length) {
       selected.clear();
       if (dragging) clearDrag();

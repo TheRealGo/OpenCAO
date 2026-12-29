@@ -76,7 +76,8 @@ def test_owner_request(system):
 
 @pytest.mark.parametrize(
     "case",
-    ["start", "finish", "unmet", "removed", "overlap", "unverified", "verify_outcome", "unrelated", "work_change"],
+    ["start", "finish", "unmet", "removed", "overlap", "unverified", "verify_outcome", "unrelated", "work_change",
+     "sequence", "sequence_unique"],
 )
 def test_owner_web_path(system, monkeypatch, case):
     from dataclasses import replace
@@ -116,6 +117,18 @@ def test_owner_web_path(system, monkeypatch, case):
                 judgments=[verdict("entry")],
                 bindings=bindings,
                 observed_use="The attendee presented a pass twice. Only the first entry succeeded.",
+            ),
+        )
+    sequence = case in {"sequence", "sequence_unique"}
+    if sequence:
+        unique = {**bindings[1], "worker_thread_id": workers[3]["thread_id"], "role": "produce"}
+        overlap = bindings[0] if case == "sequence" else {**bindings[1], "role": "produce"}
+        system["service"].decide_shared_goal(
+            actor,
+            GoalUpdate(
+                goal_id="second", expected_revision=0, definition=definition,
+                judgments=[verdict("entry")], bindings=[overlap, unique, bindings[2]],
+                observed_use="An anonymous sequence reached the second goal.",
             ),
         )
     if preset:
@@ -187,6 +200,9 @@ def test_owner_web_path(system, monkeypatch, case):
         def read():
             return client.get("/dashboard/api/snapshot", headers=headers).json()
 
+        if sequence:
+            _sequence(client, url, headers, read, actor, app.state.service)
+            return
         live = read()
         snapshot = live["operator"]
         refs = [
@@ -355,3 +371,47 @@ def test_finish_status_tracks_candidate_work_without_report_noise():
     assert reference([other, dict(task, latest_report_text="new", updated_at="later")]) == initial
     assert reference([dict(task, pending_supervisor_boundary=True), other]) != initial
     assert reference([dict(task, state="waiting_review"), other]) != initial
+
+
+def _sequence(client, url, headers, read, actor, service):
+    tests = Path(__file__).parent
+    initial = read()["operator"]
+    first, second = sorted(initial["shared_goals"], key=lambda g: not any(
+        link["role"] == "verify" for link in g["nodes"][0]["links"]
+    ))
+    cards = {w["display_ref"]: w["card_ref"] for w in initial["ready"]}
+    expected = [(first, 0), (second, 1), (second, 2)]
+    sent = []
+    print("sequence", "shared" if first["nodes"][0]["links"][0]["worker"] ==
+          second["nodes"][0]["links"][0]["worker"] else "unique")
+    with subprocess.Popen(
+        ["node", str(tests / "dashboard_sync.mjs"),
+         str(tests.parent / "src/cao_control_plane/static/dashboard.js"), "--sequence"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+    ) as proc:
+        try:
+            for line in proc.stdout:
+                message = json.loads(line)
+                if "request" in message:
+                    data = message["request"]
+                    goal, index = expected[len(sent)]
+                    ref = cards[goal["nodes"][0]["links"][index]["worker"]]
+                    assert data == dict(cards=[ref], action="finish", comment="",
+                                        goal_finish_ref=goal["finish_ref"])
+                    assert ref not in sent
+                    assert client.post(url, json=data, headers=headers).status_code == 202
+                    sent.append(ref)
+                    assert client.post(url, json=data, headers=headers).status_code == 409
+                    inbox = [m["payload"] for m in service.get_inbox(actor)["items"]
+                             if m["payload"].get("action") == "dashboard_request"]
+                    assert sorted(m["card_ref"] for m in inbox) == sorted(sent)
+                    assert all(m["request"] == "finish" for m in inbox)
+                body = read()
+                pending = sum(w.get("request_status") == "pending" for w in body["operator"]["ready"])
+                assert pending == len(sent)
+                print("ASGI accepted, pending, notices",len(sent),pending,len(sent),flush=True)
+                print(json.dumps(body), file=proc.stdin, flush=True)
+            assert proc.wait(timeout=10) == 0
+            assert len(sent) == 3
+        finally:
+            proc.stdin.close()

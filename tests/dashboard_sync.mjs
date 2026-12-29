@@ -2,6 +2,16 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import vm from "node:vm";
+import { createInterface } from "node:readline";
+const sequence = process.argv[3] === "--sequence";
+const replies = sequence && createInterface({input:process.stdin})[Symbol.asyncIterator]();
+async function exchange(payload) {
+  console.log(JSON.stringify(payload));
+  const {value,done} = await replies.next();
+  assert.ok(!done);
+  return JSON.parse(value);
+}
+let live = sequence && await exchange({read:true});
 const script = fs.readFileSync(process.argv[2] || "src/cao_control_plane/static/dashboard.js","utf8");
 const elements = new Map(), streams = [], snapshots = [], reports = [], posts = [], warnings = [];
 let selection = {isCollapsed:true};
@@ -84,7 +94,7 @@ async function fetch(url,options){
     const kind=mode;
     if(mode!=="report") mode="";
     snapshots.push([cursor,kind]);
-    const data=structuredClone({format:"cao-dashboard-read-model/v1",cursor:String(cursor),snapshot_digest:digest(cursor),operator:op,can_request});
+    const data=structuredClone(live || {format:"cao-dashboard-read-model/v1",cursor:String(cursor),snapshot_digest:digest(cursor),operator:op,can_request});
     const block=()=>new Promise((resolve,reject)=>{
       release=resolve;
       options.signal.addEventListener("abort",()=>{aborts++;reject(Error("aborted"));});
@@ -98,10 +108,14 @@ async function fetch(url,options){
   if(url.endsWith("/rendered")){
     const body=JSON.parse(options.body);
     reports.push([body.cursor,body.snapshot_digest===digest(body.cursor),get("working").textContent.includes(b.worker_label),mode]);
-    const ok=mode!=="report";mode="";
+    const ok=mode!=="report";if(!ok)mode="";
     return {ok,status:ok?204:503};
   }
-  if(url.endsWith("/requests")){posts.push(JSON.parse(options.body));return {status:202};}
+  if(url.endsWith("/requests")){
+    posts.push(JSON.parse(options.body));
+    if(sequence) live = await exchange({request:posts.at(-1)});
+    return {status:202};
+  }
   if(url.includes("/history?"))history++;
   return {ok:true,json:async()=>({items:[]})};
 }
@@ -110,6 +124,75 @@ await tick();
 const sync=(id=++cursor)=>streams.at(-1)["dashboard-synced"]({lastEventId:String(id)});
 const step=async()=>{sync();await tick();};
 const find=(el,match)=>match(el)?el:el.children.map(n=>find(n,match)).find(Boolean);
+if (sequence) {
+  let recovered = 0;
+  const goals=live.operator.shared_goals;
+  const second=goals.findIndex(g=>g.nodes[0].links.some(l=>l.role==="verify")===false);
+  assert.ok(second>=0);
+  const shared=goals[second].nodes[0].links[0].worker===goals[1-second].nodes[0].links[0].worker;
+  console.error("receipt member in B",shared);
+  const dialog=get("request-dialog"), submit=get("request-send");
+  const checks=()=>get("goal-candidates").children.map(row=>row.children[0]);
+  const send=()=>get("request-form").onsubmit({preventDefault(){}});
+  const openGoal=(index,target)=>{
+    const panel=get("goal-list").children[index];
+    find(panel,n=>n.className==="goal-finish").onclick({preventDefault(){},stopPropagation(){}});
+    assert.ok(dialog.open);
+    get("goal-clear").onclick();
+    assert.ok(!checks()[target].disabled);
+    checks()[target].checked=true;
+    checks()[target].onchange();
+  };
+  get("goal-list").querySelector=()=>null;
+  const observe=stage=>console.error(stage, get("goal-count").textContent,
+    "disabled",submit.disabled,"locked rows",checks().map(c=>Number(c.disabled)).join(""),"posts",posts.length);
+  openGoal(1-second,0);
+  mode="delay";
+  await Promise.all([send(),send()]);await tick();
+  assert.equal(posts.length,1);
+  openGoal(second,1);
+  observe("B before receipt redraw");
+  assert.ok(submit.disabled);
+  await send();
+  assert.equal(posts.length,1);
+  for(let i=0;i<30;i++)sync();
+  mode="delay";
+  release();await tick();
+  observe("B during burst");
+  release();await tick();
+  observe("B after burst");
+  if (submit.disabled) {
+    get("request-cancel").onclick();
+    openGoal(second,1);
+    observe("B reopened");
+    recovered++;
+  }
+  assert.ok(!submit.disabled && checks()[0].disabled===shared && !checks()[0].checked && checks()[1].checked);
+  mode="body";
+  await Promise.all([send(),send()]);await tick();
+  openGoal(second,2);
+  observe("B next before body");
+  assert.ok(submit.disabled && checks()[0].disabled===shared);
+  release();await tick();
+  observe("B next after body");
+  if (submit.disabled) {
+    get("request-cancel").onclick();
+    openGoal(second,2);
+    observe("B next reopened");
+    recovered++;
+  }
+  assert.ok(!submit.disabled && checks()[1].disabled && checks()[2].checked);
+  get("request-cancel").onclick();
+  await send();
+  assert.equal(posts.length,2);
+  openGoal(second,2);
+  await Promise.all([send(),send()]);await tick();
+  assert.equal(posts.length,3);
+  assert.equal(streams.length,1);
+  console.error("single page, three accepted, snapshots", snapshots.length);
+  console.error("required reopen count", recovered);
+  process.exit(recovered ? 1 : 0);
+}
 const [row,other]=get("working").children;
 const box=find(row,n=>n.type==="checkbox");
 box.checked=true;box.onchange();box.focus();
@@ -239,14 +322,15 @@ assert.deepEqual(posts.slice(1),[{action:"finish",cards:["fresh"],comment:"keep"
 assert.equal(get("request-batch").disabled,false);
 assert.ok(normal.checked);
 startGoal();
-a.request_status="pending";
+assert.ok(inputs()[0].disabled && !inputs()[0].checked);
+b.request_status="pending"; // A different, unanticipated pending card still invalidates.
 await step();await send();
 assert.ok(submit.disabled && inputs().every(n=>n.disabled));
 cancel();
 startGoal();
 assert.ok(inputs()[0].disabled && !inputs()[0].checked);
 cancel();
-a.request_status="";
+b.request_status="";a.card_ref="handled";
 await step();
 startGoal();
 op.shared_goals.push({...goal,display_ref:"other",status:"unmet",title:"Other"});
