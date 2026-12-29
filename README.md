@@ -147,7 +147,7 @@ cat "$HOME/.local/state/cao-a2a/codex-mcp.toml"
 
 Open the cloned OpenCAO repository as your supervisor project in Codex. Review
 the project before trusting it. Start the supervisor conversation here so Codex
-can load [AGENTS.md](AGENTS.md) and the [project hook](.codex/hooks.json).
+can load [AGENTS.md](AGENTS.md) and the [project hooks](.codex/hooks.json).
 A conversation in an unrelated project can reach the same server without
 receiving these instructions or the polling protection.
 
@@ -191,6 +191,13 @@ supervisor conversation ID in a shared directory, run exactly
 `printenv CODEX_THREAD_ID` on its own. The hook checks the whole command.
 Extra arguments, redirects and chained commands do not qualify for this exception.
 
+**Check case procedures.** Trust the two project `cao_control_plane.case_intake`
+commands in the same checkout. They use the project MCP configuration and
+an active supervisor connection. When a requester agrees on a continuing
+procedure or temporary restriction, follow the case checks in the operator runbook below
+even if they did not ask to save it. Clarify ambiguous changes. The hook
+does not write the agreement or grant approval.
+
 **Enable notification supervision.** Generate the two additional commands
 using the same virtual environment and absolute config path as the bridge.
 
@@ -198,32 +205,40 @@ using the same virtual environment and absolute config path as the bridge.
 cao-adaptation --control-plane-config "$HOME/.config/cao-a2a/config.toml" hooks-config
 ```
 
-This prints JSON and changes no registration. Review the paths. Merge the
-two groups under `hooks` in your user hooks file (`~/.codex/hooks.json` by
-default). If it does not exist, use the generated JSON as the whole file.
-If already registered in project scope, update those handlers there instead.
-Leave the shipped Bash group in the project. Never commit local commands, trust or state.
+This prints JSON without installing it. Review the paths. For a fresh
+installation, put this JSON in `~/.codex/hooks.json` or append each generated
+group to the matching array under `hooks` if the file exists. Keep the
+project file intact. Codex combines both scopes. Never commit local paths,
+trust decisions or state.
 In [Codex `/hooks`](https://learn.chatgpt.com/docs/hooks), inspect both scopes
 and trust each intended command once. Reload the project and check the list.
 
 | Event | What it prevents |
 | --- | --- |
 | Project `PreToolUse` matching Bash | Stops the supervisor polling an active Worker's directory while the Worker owns the task. It reads the project's MCP config and is independent of the generated hooks. |
+| Project `UserPromptSubmit` | Prompts the supervisor to assess a recognized case change, including discussion that needs no edit. |
+| Project `Stop` | Requests correction when the same turn lacks the required check or current readback. A repeated failure reports the unresolved check. |
 | Generated `UserPromptSubmit` | Matches the exact delivered notification and active attachment before binding a supervision turn. Pasting a similar label cannot claim a delivery. A prior unresolved failure can surface on a later input. |
 | Generated `Stop` | Checks the bound turn against outstanding decisions and can request continuation so actionable gaps are not silently dropped. It never dispatches Work itself. |
 
 **Upgrade from four events.** Check project and user files before merging.
-Remove only old OpenCAO handlers for `SessionStart` and `PostCompact` (now
-no-ops). Replace old OpenCAO commands for `UserPromptSubmit` and `Stop` in
-place, including any stale paths. Keep one of each across both scopes, even
-after repeated generation. Preserve unrelated handlers in the same arrays.
+Identify commands, not just event names. Remove only obsolete
+`cao_control_plane.adaptation` handlers for `SessionStart` and `PostCompact`.
+For `UserPromptSubmit` and `Stop`, replace stale `cao_control_plane.adaptation`
+commands with the newly generated ones. Keep one notification command per
+event across both scopes. Remove duplicate copies, including old project
+registrations if moving them to user scope. Keep one shipped project
+`cao_control_plane.case_intake` command **alongside** each notification
+command. Restore missing project groups from the updated checkout. Keep
+the Bash hook and unrelated handlers, even in shared groups. Regenerating
+JSON does not merge or deduplicate registrations.
 Recheck trust after changes. Leave existing private receipts in place.
 
 No personal skill is required. Ordinary prompts are not saved as preferences
 by these hooks. The operator runbook linked below covers optional
 explicit preference management and project memory.
 For a local regression without provider turns, install the development
-dependencies below and run `python -m pytest tests/test_local_setup.py tests/test_supervisor_shell.py tests/test_personal_adaptation.py`.
+dependencies below and run `python -m pytest tests/test_local_setup.py tests/test_case_intake.py tests/test_supervisor_shell.py tests/test_personal_adaptation.py`.
 
 ### Check the supervisor connection
 

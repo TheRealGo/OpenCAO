@@ -11,6 +11,28 @@
           }
         ]
       }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "root=$(git rev-parse --show-toplevel) && exec \"$root/.venv/bin/python\" -I -m cao_control_plane.case_intake \"$root\"",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "root=$(git rev-parse --show-toplevel) && exec \"$root/.venv/bin/python\" -I -m cao_control_plane.case_intake \"$root\"",
+            "timeout": 10
+          }
+        ]
+      }
     ]
   }
 }

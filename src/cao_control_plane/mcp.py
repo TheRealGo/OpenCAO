@@ -23,7 +23,7 @@ from jsonschema.validators import validator_for
 from pydantic import Field
 from pydantic import ValidationError as PydanticValidationError
 
-from . import goal_graph, models, purpose_continuation
+from . import case_intake, goal_graph, models, purpose_continuation
 from .attachment_issuer import (
     AttachmentIssuerRemoteError,
     receive_attachment_bootstrap,
@@ -843,7 +843,10 @@ CONVERSATION_WORKER_LIST_TOOL = _tool(
     "launch-profile labels; deleted threads are omitted, and runtime, provider session, "
     "enrollment, and workspace identities remain private. Supply case_id before case-bound "
     "purpose or instruction to read the current case_step and independent delegation decision.",
-    _object_schema({"case_id": _string()}),
+    _object_schema({
+        "case_id": _string(),
+        "case_check": _string(pattern="^[a-f0-9]{64}$", description="Echo the pending turn check only on the final exact procedure reread."),
+    }),
     annotations=_local_tool_annotations(read_only=True, idempotent=True),
 )
 
@@ -3550,6 +3553,15 @@ def conversation_server_tools() -> list[dict[str, Any]]:
     tools = {name: tool for name, tool in tools.items() if name in CONVERSATION_TOOL_NAMES}
     tools["cao_new_worker_thread"] = CONVERSATION_NEW_WORKER_THREAD_TOOL
     tools["cao_instruct_worker_thread"] = CONVERSATION_INSTRUCT_WORKER_THREAD_TOOL
+    tools["cao_assess_case_turn"] = _tool(
+        "cao_assess_case_turn",
+        "Interpret a pending case turn after reading its exact case. Use the current procedure "
+        "revision (0 if absent). Describe changes including release conditions with safe labels. "
+        "Provide responsible_role on first use. Repeat intended labels for unchanged agreements. "
+        "No prose or grants. Follow returned steps before claiming success.",
+        _memory_request_schema(case_intake.CaseAssessment),
+        annotations=_local_tool_annotations(read_only=False, idempotent=False),
+    )
     tools["cao_record_case_evidence"] = _tool(
         "cao_record_case_evidence",
         "Record a procedure or requester_approval in this project. Use exact step.case_id, "
@@ -3970,6 +3982,8 @@ class MCPServer:
                 "pending approvals. The successor opens and verifies the referenced versions "
                 "before presenting those decisions."
             )
+            if actor.get("_cao_conversation_credential_id"):
+                instructions += " " + case_intake.CASE_GUIDANCE
         elif role == PrincipalRole.DASHBOARD.value:
             instructions = (
                 "This is a read-only Dashboard principal. It exposes exactly one "
@@ -4757,6 +4771,10 @@ class MCPServer:
                     safe_details or None,
                 ) from None
             return _conversation_new_worker_thread_result(result)
+        if name == "cao_assess_case_turn":
+            assessment = case_intake.CaseAssessment.model_validate(values)
+            current_case = self.service.case_decision(actor, assessment.case_id)
+            return case_intake.assess(self.service.settings, actor, assessment, current_case)
         if name == "cao_record_case_evidence":
             return self.service.record_case_evidence(actor, CaseEvidence.model_validate(values))
         if name == "cao_decide_shared_goal":
@@ -5018,10 +5036,13 @@ class MCPServer:
             )
         if name == "cao_list_managed_workers":
             if attached_conversation:
+                check = values.pop("case_check", None)
                 case = self.service.case_decision(actor, values.pop("case_id")) if "case_id" in values else None
                 if values:
                     raise ValidationError("Unexpected managed Worker list arguments")
                 workers = self.service.list_managed_workers(actor)
+                if check and case:
+                    case_intake.observe(self.service.settings, actor, check, case)
                 return {
                     **_assignment_review(workers),
                     **({"case_decision": case} if case else {}),

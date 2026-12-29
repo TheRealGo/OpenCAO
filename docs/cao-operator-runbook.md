@@ -216,6 +216,59 @@ Use exact case IDs. A spelling mismatch returns `case_spelling` or
 `ambiguous_case` with same-scope candidates only. Confirm the identifier
 before retrying, even with one candidate. Never choose by similarity.
 
+On every requester turn, decide whether the user settled a continuing procedure,
+changed a condition or imposed a temporary restriction. Do this even without
+a request to remember it. Distinguish a final decision from discussion, a quote,
+a personal preference, a single delivery or a Worker notification. Confirm the
+exact scope and current step first. Preserve unrelated conditions, restrictions,
+roles and the separate approval record. Do not append an unchanged procedure.
+Keep an indefinite temporary hold until explicitly lifted. If a real end date
+applies to only one condition, do not expire the whole procedure to encode it.
+
+The shared project `.codex/hooks.json` uses the project MCP configuration and
+the existing native event classifier. The project hooks require a trusted
+checkout with the installed project interpreter and an active attachment.
+They run independently of optional personal hooks. They do not install settings,
+read personal rules or save prompts. The supervisor owns interpretation in any
+language, including when no hook suggestion appears.
+
+* On `UserPromptSubmit`, a case subject can follow introductory context.
+  The hook looks for a single unquoted subject across the turn. If case
+  references conflict, clarify the scope before saving anything. A match
+  inside a longer message only invites assessment. It does not establish agreement.
+  Read the exact case first. Distinguish a proposal from a decision using the
+  whole conversation, including conditions for reverting a temporary rule.
+  Confirm uncertain scope or spelling. Never execute a suggestion blindly.
+* For a pending interpretation, use `cao_assess_case_turn` with the supplied
+  `case_check`, exact `case_id` and current procedure `expected_revision` (0
+  if absent). For discussion, a single task, uncertainty or unrelated input,
+  classify the turn without edits. This closes only that check and saves no
+  procedure. For an agreed procedure, describe the intended conditions and
+  restrictions as label additions and explicit removals. Include the role on
+  first use. Reuse existing labels when the meaning is unchanged. Capture
+  both the temporary limit and its release condition. Do not lift it merely
+  because the requester described the future release.
+* The server preserves unrelated terms and compares the resulting scope
+  before choosing a revision. For equal content, reread the existing version
+  and source. Otherwise save the proposed next version and reread it.
+  An old lookup cannot satisfy a change. For recognized draft prerequisites
+  and holds the hook can propose the same sequence directly. If the base
+  changed, reconcile the latest state instead of overwriting it.
+* Use the normal attached tools, then echo the supplied `case_check` on the
+  final `cao_list_managed_workers(case_id=...)` call. Compare the latest
+  procedure revision, source, step, role, conditions and restrictions with
+  the intended snapshot. Only report success after this read. A write response
+  alone or an old approval cannot satisfy the check.
+* A pending check under the private state directory holds only a turn-scoped
+  verification receipt (case ID and digests).
+  `Stop` checks the observed read against the latest database row and current
+  administrative step. Missing writes, a stale read or a failed check request
+  a correction on that turn. A repeated failed Stop ends with an unresolved
+  notice. A completed check or terminal failure removes the receipt. A receipt
+  can never grant authority or supply a procedure. Neither the classifier nor
+  an unrelated turn performs pending writes. Outside recognized turns, the
+  supervisor must apply the same checks without a mechanical Stop guard.
+
 Record the requester’s information with `cao_record_case_evidence` before
 setting purpose. Use a complete snapshot for each category.
 
@@ -1124,7 +1177,9 @@ The owner-local `cao-adaptation --control-plane-config CONFIG hooks-config`
 command prints the supervision hooks for review. It does not install them.
 Only active CAO attachments participate. Follow the [setup and migration
 steps](../README.md#finish-supervisor-setup) to keep exactly one registration
-per generated event across scopes and retain the separate project Bash hook.
+per generated notification command across scopes. Keep the project Bash
+hook and both project case checks, including when their event names match
+the notification commands.
 
 - `UserPromptSubmit` recognizes a Worker notification by the exact delivered
   message and recipient attachment. It binds the turn for supervision and can

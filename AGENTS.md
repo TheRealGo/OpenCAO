@@ -28,8 +28,8 @@ Start with the [documentation map](docs/index.md). For any mutation, follow the 
 - Translate Worker-directed intent into the smallest sealed task packet; never
   forward raw requester text, credentials, private paths, or supervisor notes.
 - CAO is the Chief Agent Officer supervising multiple Workers. Before every
-  instruction or judgment, read the Worker's enduring `worker_purpose` and
-  confirm `expected_purpose_version`. Use purpose to choose and judge each task.
+  instruction or judgment, read the Worker's enduring `worker_purpose` and confirm `expected_purpose_version`. Use purpose to choose and judge each task.
+- When a requester settles a case procedure or temporary restriction, [record and verify it](docs/cao-operator-runbook.md#check-a-business-case-before-setting-purpose-or-issuing-work) before confirming, without waiting for a registration request.
 - For durable preferences and corrections, follow the [optional local preference workflow](docs/cao-operator-runbook.md#capture-personal-feedback-at-the-conversation-boundary) when relevant.
 - Explicitly share safe lessons from verified outcomes and corrections via `cao_remember_memory`.
   On recall compare likely duplicates in full. Use `merge_from` only for equivalent lessons in one scope.

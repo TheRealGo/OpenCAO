@@ -425,7 +425,9 @@ def _notification_delivery(
     return _Delivery(text, _digest(json.dumps(identity)), row["delivered_at"] is not None)
 
 
-def cao_hook_source(event: Mapping[str, Any], config: Path | None) -> str | _PendingNotification:
+def cao_hook_source(
+    event: Mapping[str, Any], config: Path | None, *, project_only: bool = False,
+) -> str | _PendingNotification:
     """Read the canonical owner-local attachment; never inject rules into Workers.
 
     This does not authenticate a model command, resume a runtime, or write the
@@ -435,7 +437,7 @@ def cao_hook_source(event: Mapping[str, Any], config: Path | None) -> str | _Pen
     from .notifications import notification_message_id
 
     session = _identity(event.get("session_id"))
-    settings = Settings.load(config)
+    settings = Settings.load(config, prepare_directories=False) if project_only else Settings.load(config)
     with closing(
         sqlite3.connect(settings.database_path.as_uri() + "?mode=ro", uri=True,
                         timeout=1 if event.get("hook_event_name") == "Stop" else 5)
@@ -774,7 +776,8 @@ def _before_notification_stop(
 
 
 def run_native_hook(
-    store: AdaptationStore, event: Mapping[str, Any], config: Path | None, command: str = ""
+    store: AdaptationStore, event: Mapping[str, Any], config: Path | None, command: str = "",
+    *, project_only: bool = False,
 ) -> dict[str, Any]:
     name = event.get("hook_event_name")
     # Older installations can still invoke the former personal hooks.
@@ -784,6 +787,18 @@ def run_native_hook(
         raise ValueError("unsupported supervision hook event")
     session = _identity(event.get("session_id"))
     turn = _identity(event.get("turn_id"))
+    from . import case_intake
+    from .config import Settings
+
+    if project_only:
+        settings = Settings.load(config, prepare_directories=False)
+        if name == "Stop":
+            return case_intake.stop(settings, session, turn, bool(event.get("stop_hook_active")))
+        if not settings.database_path.is_file():
+            return {}
+        if cao_hook_source(event, config, project_only=True) != "requester":
+            return {}
+        return case_intake.submit(settings, session, turn, str(event.get("prompt") or ""))
     try:
         source = cao_hook_source(event, config)
     except (ControlPlaneError, sqlite3.Error, ValueError, OSError):

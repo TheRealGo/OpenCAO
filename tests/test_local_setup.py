@@ -13,6 +13,7 @@ from urllib.parse import parse_qs, urlparse
 
 import httpx
 import pytest
+from test_case_policy import office as office
 
 from cao_control_plane.config import Settings
 from cao_control_plane.local_setup import (
@@ -171,7 +172,12 @@ async def test_empty_home_cli_hooks_and_dashboard_without_network(tmp_path):
     (home / ".codex/config.toml").write_text(binding)
     assert project_control_config(home) == config
     shell = json.loads((project / ".codex/hooks.json").read_text())["hooks"]
-    assert set(shell).isdisjoint({"UserPromptSubmit", "Stop", "SessionStart", "PostCompact"})
+    assert set(shell) == {"PreToolUse", "UserPromptSubmit", "Stop"}
+    for name in ("UserPromptSubmit", "Stop"):
+        (case_group,) = shell[name]
+        (case_handler,) = case_group["hooks"]
+        assert "cao_control_plane.case_intake" in case_handler["command"]
+        assert "cao_control_plane.adaptation" not in case_handler["command"]
     (bash,) = shell["PreToolUse"]
     assert bash["matcher"] == "^Bash$"
     event = dict(hook_event_name="PreToolUse", tool_name="Bash", session_id="unattached",
@@ -190,6 +196,8 @@ async def test_empty_home_cli_hooks_and_dashboard_without_network(tmp_path):
         (handler,) = group["hooks"]
         command = shlex.split(handler["command"])
         assert str(config) in command
+        assert "cao_control_plane.adaptation" in command
+        assert "cao_control_plane.case_intake" not in command
         event = dict(hook_event_name=name, session_id="unattached", turn_id="first")
         assert json.loads(subprocess.check_output(
             command, env=env, input=json.dumps(event), text=True
@@ -226,8 +234,55 @@ async def test_empty_home_cli_hooks_and_dashboard_without_network(tmp_path):
         await app.state.dispatcher.stop()
 
 
+def _installed_hooks(tmp_path, state):
+    """Use the shipped project commands and generated notifications on one event."""
+    project = tmp_path / "project"
+    env = {"HOME": str(tmp_path), "PATH": os.defpath}
+    subprocess.run(["git", "init", "-q", str(project)], check=True, env=env)
+    (project / ".venv").symlink_to(sys.prefix, target_is_directory=True)
+    (project / ".codex").mkdir()
+    config = tmp_path / "local config.toml"
+    config.write_text(f"[server]\nstate_dir = {json.dumps(str(state))}\n")
+    (project / ".codex/config.toml").write_text(
+        f"[mcp_servers.cao_control_plane]\nargs = ['--config', {json.dumps(str(config))}]\n"
+    )
+    shipped = json.loads((Path(__file__).parents[1] / ".codex/hooks.json").read_text())["hooks"]
+    generated = json.loads(subprocess.check_output(
+        [sys.executable, "-m", "cao_control_plane.adaptation",
+         "--control-plane-config", str(config), "hooks-config"],
+        env=env, text=True,
+    ))["hooks"]
+
+    def invoke(name, session, turn, **fields):
+        event = dict(hook_event_name=name, session_id=session, turn_id=turn, **fields)
+        return tuple(json.loads(subprocess.check_output(
+            ["/bin/sh", "-c", groups[name][0]["hooks"][0]["command"]],
+            cwd=project, env=env, input=json.dumps(event), text=True,
+        )) for groups in (shipped, generated))
+
+    return invoke
+
+
+def test_case_check_without_registration_request(office, tmp_path):
+    from test_case_intake import FIRST, SESSION, proposed, transport
+    from test_case_policy import step
+
+    operator, service, _, _ = office
+    operator.record(step())
+    invoke = _installed_hooks(tmp_path, service.settings.state_dir)
+    case, notice = invoke("UserPromptSubmit", SESSION, "agreement", prompt=FIRST)
+    assert notice == {}
+    check, notice = invoke("Stop", SESSION, "agreement")
+    assert check["decision"] == "block" and notice == {}
+    current = transport(office, proposed(case))[-1]["conversation_evidence"]
+    assert current["procedure"]["conditions"] == ["after-review"]
+    assert current["procedure"]["restrictions"] == ["draft-only"]
+    assert current["authority"] == "none"
+    assert invoke("Stop", SESSION, "agreement") == ({}, {})
+    assert not (tmp_path / ".codex/skills/personal-adaptation/capsules").exists()
+
+
 def test_generated_commands_block_only_verified_notification_without_skill(system, tmp_path):
-    import shlex
 
     from test_purpose_continuation import _card_notice, _handle
     from test_worker_business_purpose import _purpose, _worker
@@ -241,21 +296,12 @@ def test_generated_commands_block_only_verified_notification_without_skill(syste
         "SELECT native_thread_id FROM cao_session_attachments WHERE id=?",
         (actor["_cao_attachment_id"],),
     )[0]
-    config = tmp_path / "local config.toml"
-    config.write_text(f"[server]\nstate_dir = {json.dumps(str(service.settings.state_dir))}\n")
-    env = {"HOME": str(tmp_path), "PATH": os.defpath}
-    hooks = json.loads(subprocess.check_output(
-        [sys.executable, "-m", "cao_control_plane.adaptation",
-         "--control-plane-config", str(config), "hooks-config"],
-        env=env, text=True,
-    ))["hooks"]
+    both = _installed_hooks(tmp_path, service.settings.state_dir)
 
     def invoke(name, turn, **fields):
-        command = hooks[name][0]["hooks"][0]["command"]
-        event = dict(hook_event_name=name, session_id=session, turn_id=turn, **fields)
-        return json.loads(subprocess.check_output(
-            shlex.split(command), env=env, input=json.dumps(event), text=True
-        ))
+        case, notice = both(name, session, turn, **fields)
+        assert case == {}
+        return notice
 
     message = _card_notice(system, actor, ids["thread_id"], "high")
     service.db.execute(
