@@ -358,6 +358,15 @@ def submit(settings: Settings, session: str, turn: str, prompt: str) -> dict[str
         return {}
     visible = _unquoted(text)
     key = _candidate(visible)
+    read_only = key is None
+    if read_only:
+        # A single named case can need its existing procedure even when
+        # nothing in this turn suggests a new agreement.
+        named = {
+            ref["case"] for ref in _REFERENCE.finditer(visible) if ref["before"] or ref["after"]
+        }
+        if len(named) == 1:
+            key = named.pop()
     if not key:
         return {}
     # Only an original whole-turn match may use the existing shortcut.
@@ -382,17 +391,21 @@ def submit(settings: Settings, session: str, turn: str, prompt: str) -> dict[str
                 (scope["principal_id"], scope["project_scope_digest"]) * 2,
             )
         ):
+            if read_only:
+                return {}
             return _context(CASE_GUIDANCE + " Clarify the case. Do not choose between references.")
         old = _procedure(db, scope, key)
         practice = case_policy.current(
             db, scope["principal_id"], key, scope["project_scope_digest"]
         )
+        if read_only and not old:
+            return {}
         if not old and not practice:
             return _context(
                 CASE_GUIDANCE + " Confirm the exact case and current route before proceeding."
             )
         try:
-            proposal = _plan(practice, old, match, token) if match else None
+            proposal = old if read_only else (_plan(practice, old, match, token) if match else None)
         except ValueError:
             return _context(
                 CASE_GUIDANCE + " Existing limits prevent a safe revision. Report unresolved."
@@ -421,12 +434,21 @@ def submit(settings: Settings, session: str, turn: str, prompt: str) -> dict[str
             "scope": _hash(list(scope)),
             "case": key,
             "digest": _hash(body),
+            "read_only": read_only,
             "step": practice_digest,
         }
         if not path.exists():
             _save(path, expected)
         elif json.loads(path.read_text()).get("digest") != expected["digest"]:
             return _context(CASE_GUIDANCE + " Conflicting input for this turn. Report unresolved.")
+        if read_only:
+            return _context(
+                "Before deciding, read the current procedure and case decision. "
+                "Check the step, expiry, conditions, restrictions and any stop. "
+                "Do not rely on an earlier revision, record a one-off task or infer permission. "
+                "If the scope is unclear, ask before acting.\n"
+                + json.dumps(_sequence(key, token, proposal, old))
+            )
         steps = [
             {"name": "cao_list_managed_workers", "arguments": {"case_id": key}},
             *_sequence(key, token, proposal, old),
@@ -473,8 +495,10 @@ def stop(settings: Settings, session: str, turn: str, retry: bool) -> dict[str, 
     path = settings.state_dir / "case-checks" / _hash([session, turn])
     if not path.exists():
         return {}
+    read_only = False
     try:
         receipt = json.loads(path.read_text())
+        read_only = receipt.get("read_only", False)
         with closing(read_only_sqlite_connection(settings.database_path)) as db:
             db.execute("BEGIN")
             scope = _attachment(db, session)
@@ -494,6 +518,11 @@ def stop(settings: Settings, session: str, turn: str, retry: bool) -> dict[str, 
     except (OSError, ValueError, sqlite3.Error, KeyError):
         pass
     reason = "Case procedure unverified. Do not claim success. Check the exact case, save the agreed revision and repeat the requested case_check lookup, or report the unresolved conflict."
+    if read_only:
+        reason = (
+            "Case lookup unverified. Repeat the supplied case_check lookup before deciding. "
+            "Do not write a revision or act on stale conditions. Report any unresolved conflict."
+        )
     if retry:
         path.unlink(missing_ok=True)
         return {"continue": False, "stopReason": reason, "systemMessage": reason}

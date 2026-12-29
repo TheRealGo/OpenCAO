@@ -239,6 +239,15 @@ language, including when no hook suggestion appears.
   Read the exact case first. Distinguish a proposal from a decision using the
   whole conversation, including conditions for reverting a temporary rule.
   Confirm uncertain scope or spelling. Never execute a suggestion blindly.
+* On a later request, including after reconnecting, check the latest procedure
+  before deciding. A general Worker list can omit a case with no bound purpose.
+  For a single explicit case label with a saved procedure, the hook can return
+  just a read-only `cao_list_managed_workers` call. Pass its `case_id` and
+  `case_check` together. Compare the current step, expiry, conditions and
+  restrictions with the request. Check the separate authority decision and
+  any pause. Never write a revision to satisfy a lookup. If the procedure
+  changed during the check, reconcile it before acting and report any
+  unresolved conflict. Stop verifies the read, not the supervisor's judgment.
 * For a pending interpretation, use `cao_assess_case_turn` with the supplied
   `case_check`, exact `case_id` and current procedure `expected_revision` (0
   if absent). For discussion, a single task, uncertainty or unrelated input,

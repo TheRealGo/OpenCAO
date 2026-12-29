@@ -483,3 +483,92 @@ def test_quoted_and_ambiguous_intro(native, office):
         assert assess(office, marker, intent=kind)["status"] == "not_recorded"
         assert native(turn=kind) == {}
     assert service.db.fetchone("SELECT count(*) FROM case_evidence")[0] == 0
+
+
+@pytest.mark.parametrize("paused", [False, True])
+def test_follow_up_after_reconnect(native, office, system, paused):
+    from test_worker_thread_lifecycle_core import _attached
+
+    o, service, actor, ids = office
+    o.record(step(), paused=paused)
+    o.record(step("beta"))
+    if paused:
+        o.grant(case="alpha")
+
+    def ledger():
+        with service.db.connection_scope() as db:
+            return [
+                [tuple(row) for row in db.execute(f"SELECT * FROM {table} ORDER BY rowid")]
+                for table in (
+                    "case_practices", "effect_grants", "effect_delegations",
+                    "effect_operations", "case_evidence",
+                )
+            ]
+
+    initial = ledger()
+    transport(office, proposed(native(FIRST)))
+    assert native() == {}
+    request = "ありがとうございます。alpha案件では、今日の分だけ共有先へ送ってください。"
+    if paused:
+        text = "共有先がまだ不安定なので、alpha案件では当面、更新は手元に限ろう。安定したら元に戻そう。"
+        print("controlled interpretation", text)
+        calls = assess(
+            office, pending(native, text, "update"), intent="procedure",
+            add_conditions=["restore-when-stable"], add_restrictions=["local-updates-only"],
+        )["steps"]
+    else:
+        print("product proposal", CHANGE)
+        calls = proposed(native(CHANGE, "update"))
+    *_, saved, current = transport(office, calls)
+    assert saved == current and native(turn="update") == {}
+    fixed = ledger()
+    assert fixed[:-1] == initial[:-1] and len(fixed[-1]) == 2
+    new = _attached(system)
+    assert new["_cao_connection_id"] != actor["_cao_connection_id"]
+    assert new["_cao_attachment_id"] == actor["_cao_attachment_id"]
+    reconnected = (o, service, new, ids)
+    if not paused:
+        request = "alpha案件ではレビューが終わったので、今日の草案を作ってください。"
+    print("new connection, no case selected by driver", request)
+    # Forward only what the hook actually emits. No text parsing or fallback lookup.
+    follow = proposed(native(request, "later"))
+    assert [c["name"] for c in follow] == ["cao_list_managed_workers"]
+    blocked = native(turn="later")
+    print("omitted", blocked)
+    assert blocked["decision"] == "block" and "save" not in blocked["reason"]
+    decision, = transport(reconnected, follow)
+    assert decision == saved and native(turn="later", retry=True) == {}
+    assert decision["decision"] == ("stop" if paused else "approval_required")
+    assert decision["conversation_evidence"]["authority"] == "none"
+    assert decision["conversation_evidence"]["procedure"]["revision"] == 2
+    for n, text in enumerate([
+        "alpha案件では今回だけ、今日の資料を手元で直してください。",
+        "alpha案件では下書きだけにするのはどうでしょうか?",
+    ]):
+        turn = f"read-{n}"
+        assert transport(reconnected, proposed(native(text, turn))) == [saved]
+        assert native(turn=turn) == {}
+    for n, text in enumerate([
+        "beta案件の今日の分をお願い。", "Alpha案件の資料をお願い。",
+        "alpha案件とbeta案件の違いを教えて。", "「alpha案件の資料をお願い。」を翻訳して。",
+        "今日の予定を教えてください。",
+    ]):
+        turn = f"skip-{n}"
+        assert native(text, turn) == {} and native(turn=turn) == {}
+    assert ledger() == fixed
+    with service.db.connection_scope() as db:
+        assert request not in "".join(db.iterdump())
+    print("unchanged practice/grant/delegation/operation/evidence counts", list(map(len, fixed)))
+
+
+def test_follow_up_read_superseded_before_stop(native, office):
+    o, _, _, _ = office
+    o.record(step())
+    first = transport(office, proposed(native(FIRST)))[-1]
+    assert native() == {}
+    later = native("alpha案件の今日の草案をお願いします。", "early")
+    assert transport(office, proposed(later)) == [first]
+    transport(office, proposed(native(CHANGE, "update")))
+    assert native(turn="update") == {}
+    assert native(turn="early")["decision"] == "block"
+    assert native(turn="early", retry=True)["continue"] is False
