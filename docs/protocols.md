@@ -99,6 +99,18 @@ The attached conversation exposes one Worker hub:
   runtime, credential, or private Directory identity. The attachment check
   and the entire list share one read snapshot. Worker output can commit
   during the read and becomes visible to subsequent requests.
+  A normal result has no `inventory_page`. For a large result, follow
+  `inventory_page.next_call` exactly until null, retaining the case ID. The
+  start probe verifies access with the first page only. Before deciding,
+  concatenate successive `inventory_fragment` strings through the first
+  `fragment_continues=false` and decode that JSON as one page. Append
+  `workers`, `assignment_review.candidates`, and each of the two
+  `shared_goals` arrays separately in page order. Check `worker_count` and
+  `candidate_count`, join by exact `worker_thread_id`, and retain the global
+  candidate priority order. Read the current purpose and version, progress,
+  supervision and any case decision before acting. Each call repeats the
+  authorized read. If the projected inventory or case changes, discard the
+  partial result and restart without a cursor. A cursor grants no authority.
 - `cao_finish_worker_thread` archives the exact Worker and stops future
   authority.
 - `cao_resume_worker_thread` creates a fresh connection epoch without creating

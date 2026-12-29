@@ -842,9 +842,11 @@ CONVERSATION_WORKER_LIST_TOOL = _tool(
     "has only its opaque thread identity, lifecycle state, generation, and safe "
     "launch-profile labels; deleted threads are omitted, and runtime, provider session, "
     "enrollment, and workspace identities remain private. Supply case_id before case-bound "
-    "purpose or instruction to read the current case_step and independent delegation decision.",
+    "purpose or instruction to read the current case_step and independent delegation decision. Follow inventory_page.next_call until null before deciding.",
     _object_schema({
         "case_id": _string(),
+        "cursor": _string(pattern=r"^[0-9]{1,12}\.[0-9]{1,12}\.[a-f0-9]{64}$",
+                          description="Copy the returned next_call arguments unchanged."),
         "case_check": _string(pattern="^[a-f0-9]{64}$", description="Echo the pending turn check only on the final exact procedure reread."),
     }),
     annotations=_local_tool_annotations(read_only=True, idempotent=True),
@@ -2169,6 +2171,82 @@ def _assignment_review(workers: list[dict[str, Any]]) -> dict[str, Any]:
         ),
         "candidates": candidates,
     }}
+
+
+# Leave ample space for JSON-RPC metadata and continuation instructions within
+# the 16 MiB stdio line. Measure both MCP representations, including escaping.
+_INVENTORY_BYTES = 8 * 1024 * 1024
+
+
+def _inventory_page(value: dict[str, Any], case_id: str | None, cursor: str | None) -> dict[str, Any]:
+    """Page only the authorized projection. Keep each array's independent order."""
+    review = value.get("assignment_review", {})
+    arrays = [(value, "workers"), (value, "shared_goals"),
+              (review, "candidates"), (review, "shared_goals")]
+    length = max(1, *(len(obj[key]) for obj, key in arrays if key in obj))
+    start, part = (map(int, cursor.split(".")[:2]) if cursor else (0, 0))
+    if start >= length:
+        raise ValidationError("Invalid inventory position. Restart without cursor.")
+
+    def window(end: int) -> dict[str, Any]:
+        page = dict(value)
+        if review:
+            page["assignment_review"] = dict(review)
+        for obj, key in arrays:
+            if key in obj:
+                target = page if obj is value else page["assignment_review"]
+                target[key] = obj[key][start:end]
+        return page
+
+    end = min(length, start + 512)
+    page = window(end)
+    while len(json.dumps(MCPServer._tool_result(page), ensure_ascii=False).encode()) > _INVENTORY_BYTES:
+        if end == start + 1:
+            # Even a single nested goal or Worker can outgrow the transport.
+            encoded = json.dumps(page, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+            size = 128 * 1024
+            if part >= len(encoded):
+                raise ValidationError("Invalid inventory fragment. Restart without cursor.")
+            page = {"inventory_fragment": encoded[part:part + size]}
+            if "case_decision" in value and len(json.dumps(value["case_decision"])) <= 65536:
+                page["case_decision"] = value["case_decision"]
+            part = part + size if part + size < len(encoded) else 0
+            break
+        end = (start + end) // 2
+        page = window(end)
+    else:
+        if part:
+            raise ValidationError("Unexpected inventory fragment. Restart without cursor.")
+        if not cursor and end == length:
+            return page
+
+    snapshot = hashlib.sha256(json.dumps(
+        [case_id, value], ensure_ascii=False, separators=(",", ":"), sort_keys=True
+    ).encode()).hexdigest()
+    if cursor and cursor.split(".")[2] != snapshot:
+        raise ValidationError("Inventory or case changed. Discard earlier pages and restart without cursor.")
+    next_call = None
+    if part or end < length:
+        if case_id is not None and len(case_id) > 96:
+            raise ValidationError("Use a case identifier of at most 96 characters.")
+        next_call = {
+            "name": "cao_list_managed_workers",
+            "arguments": {
+                **({"case_id": case_id} if case_id is not None else {}),
+                "cursor": f"{start if part else end}.{part}.{snapshot}",
+            },
+        }
+    return {"inventory_page": {
+        "next_call": next_call, "worker_count": len(value["workers"]),
+        "candidate_count": len(review.get("candidates", [])),
+        "fragment_continues": bool(part),
+        "instructions": (
+            "Follow next_call until null before deciding. Concatenate inventory_fragment strings "
+            "until fragment_continues is false and parse as one JSON page. Append workers, "
+            "assignment_review.candidates and both shared_goals arrays independently in page order. "
+            "Match by worker_thread_id, never position. On stale cursor discard pages and restart."
+        ),
+    }, **page}
 
 
 def _conversation_new_worker_thread_result(value: Mapping[str, Any]) -> dict[str, Any]:
@@ -5037,13 +5115,13 @@ class MCPServer:
         if name == "cao_list_managed_workers":
             if attached_conversation:
                 check = values.pop("case_check", None)
-                case = self.service.case_decision(actor, values.pop("case_id")) if "case_id" in values else None
+                cursor = values.pop("cursor", None)
+                case_id = values.pop("case_id", None)
+                case = self.service.case_decision(actor, case_id) if case_id is not None else None
                 if values:
                     raise ValidationError("Unexpected managed Worker list arguments")
                 workers = self.service.list_managed_workers(actor)
-                if check and case:
-                    case_intake.observe(self.service.settings, actor, check, case)
-                return {
+                inventory = {
                     **_assignment_review(workers),
                     **({"case_decision": case} if case else {}),
                     **({"shared_goals": workers.shared_goals} if getattr(workers, "shared_goals", None) else {}),
@@ -5052,6 +5130,10 @@ class MCPServer:
                         for item in workers
                     ],
                 }
+                page = _inventory_page(inventory, case_id, cursor)
+                if check and case and "case_decision" in page:
+                    case_intake.observe(self.service.settings, actor, check, case)
+                return page
             return {"items": self.service.list_managed_workers(actor)}
         if name == "cao_grant_effect":
             return self.service.grant_effect(actor, EffectGrantInput.model_validate(values))
