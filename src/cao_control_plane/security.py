@@ -111,7 +111,15 @@ def contains_generic_credential_text(value: str) -> bool:
         return True
     for match in _GENERIC_CREDENTIAL_HTTP_URL_PATTERN.finditer(normalized):
         candidate = match.group(0).rstrip(".,;:!?)]}")
-        parsed = urlsplit(candidate)
+        try:
+            parsed = urlsplit(candidate)
+        except ValueError:
+            # Source templates can contain brackets in the host or port.
+            # Even an invalid authority may contain userinfo.
+            authority = re.split(r"[/#?]", candidate.partition("://")[2], maxsplit=1)[0]
+            if "@" in authority:
+                return True
+            continue
         if parsed.username is not None or parsed.password is not None:
             return True
     return False

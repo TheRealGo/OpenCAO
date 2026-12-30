@@ -270,7 +270,7 @@ def _checked(
 def _read(service: ControlPlane, digest: str) -> str | None:
     try:
         return service.owner_private_artifact_preservation.read_verified_text(digest=digest)
-    except (ArtifactPreservationProviderError, OSError, UnicodeError):
+    except (ArtifactPreservationProviderError, OSError, ValueError):
         return None
 
 

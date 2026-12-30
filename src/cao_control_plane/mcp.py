@@ -23,7 +23,7 @@ from jsonschema.validators import validator_for
 from pydantic import Field
 from pydantic import ValidationError as PydanticValidationError
 
-from . import case_intake, goal_graph, models, purpose_continuation
+from . import case_intake, goal_graph, models, project_map, purpose_continuation
 from .attachment_issuer import (
     AttachmentIssuerRemoteError,
     receive_attachment_bootstrap,
@@ -500,6 +500,7 @@ def _instruct_worker_thread_schema() -> dict[str, Any]:
             "purpose_continuation_id": _string(description="Exact pending purpose continuation to satisfy atomically with this next Work."),
             "prediction": _prediction_schema(),
             "initial_future": FutureScene.model_json_schema(),
+            "map_goal_id": _string(description="Exact shared goal ID from cao_project_goal_map. Omit if uncertain. Navigation only."),
             "purpose_contribution": PurposeContribution.model_json_schema(),
             "expected_continuation_generation": _integer(minimum=1),
             "maturity": {
@@ -2047,6 +2048,8 @@ def _conversation_managed_worker_projection(value: Mapping[str, Any]) -> dict[st
         "state": state,
     }
     result["worker_thread_id"] = thread_id
+    if label := public_project_label(value.get("project_label")):
+        result["project_label"] = label
     result["worker_purpose"] = _conversation_purpose_projection(value.get("worker_purpose"))
     if value.get("case_decision"):
         result["case_decision"] = _conversation_task_projection(value["case_decision"])
@@ -2291,6 +2294,8 @@ def _conversation_worker_instruction_result(value: Mapping[str, Any]) -> dict[st
     """Expose one queued sealed instruction without its runtime route."""
 
     result = _conversation_worker_thread_result(value)
+    if "map_position" in value:
+        result["map_position"] = value["map_position"]
     if "shared_goals" in value:
         result["shared_goals"] = value["shared_goals"]
     if value.get("waiting_for_current_turn") is True:
@@ -3649,10 +3654,27 @@ def conversation_server_tools() -> list[dict[str, Any]]:
         _memory_request_schema(CaseEvidence),
         annotations=_local_tool_annotations(read_only=False, idempotent=True),
     )
+    tools["cao_project_goal_map"] = _tool(
+        "cao_project_goal_map",
+        "Read {} for registered_projects and unplaced goals. A tree always requires an exact registered project_label and visible outcome. Use expected_revision to replace its tree or classify an exact "
+        "instruction revision. Parent points to a required, supporting or alternative subgoal. "
+        "Use null goal_id to leave work unplaced. Before assignment and after review, work backwards "
+        "from the agreed root. Save plan with versioned goals, tasks and prerequisite-to-result edges. "
+        "Read plan_state, re-evaluate review_required, use plan_revision for history. "
+        "Never changes Futura or authority.",
+        _memory_request_schema(project_map.MapRequest),
+        annotations=_local_tool_annotations(read_only=False, idempotent=False),
+    )
     tools["cao_decide_shared_goal"] = _tool(
         "cao_decide_shared_goal",
         "Record a project Futura decision. Create with expected_revision=0 and definition. "
         "Replace bindings or definition in full. Patch judgments and allocations by node. "
+        "Use direction with facts and reason: proposal is tentative, method preserves observations, "
+        "agreement requires a revised definition and reasons for each retained observation. "
+        "Link one-off contributions by exact Work/version/source_node. Review pending contributions "
+        "via reassessments (continue/change with node and prediction, or unnecessary; give reasons). "
+        "Check unresolved_work. Link and reassess the actual condition. For cross-project work "
+        "explain scope in cooperation_reason on the link or review; withdraw mistaken unconfirmed links. "
         "Use observe inputs as prerequisites, all/any/sum for groups, influences for advisory effects. "
         "Record loss separately from current priority and predict cross-worker effects before dispatch. "
         "Use observed_use only for actual scene evidence. Never changes authority, waits or Worker verdicts.",
@@ -4855,6 +4877,8 @@ class MCPServer:
             return case_intake.assess(self.service.settings, actor, assessment, current_case)
         if name == "cao_record_case_evidence":
             return self.service.record_case_evidence(actor, CaseEvidence.model_validate(values))
+        if name == "cao_project_goal_map":
+            return self.service.project_goal_map(actor, project_map.MapRequest.model_validate(values))
         if name == "cao_decide_shared_goal":
             return self.service.decide_shared_goal(actor, goal_graph.GoalUpdate.model_validate(values))
         if name == "cao_set_worker_purpose":

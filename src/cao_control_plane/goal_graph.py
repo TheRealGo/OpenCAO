@@ -15,7 +15,7 @@ from pydantic import Field
 from .errors import AuthorizationError, ConflictError, ValidationError
 from .models import APIModel, FutureScene, GoalLink, GoalParticipation
 from .supervision_memory import require_memory_safe_payload
-from .worker_purpose import readable_worker_purpose_tx, worker_purpose_tx
+from .worker_purpose import CONTRIBUTION_KEY, readable_worker_purpose_tx, worker_purpose_tx
 
 if TYPE_CHECKING:
     from .service import ControlPlane
@@ -77,7 +77,42 @@ class Binding(GoalLink):
     purpose_version: int = Field(ge=1, strict=True)
 
 
+class Direction(APIModel):
+    kind: Literal["proposal", "method", "agreement"]
+    reason: Text
+    facts: list[Text] = Field(min_length=1, max_length=12)
+    proposed_future: FutureScene | None = None
+    method: Text | None = None
+    # On agreement, explicitly justify observations which still apply.
+    retain: dict[Key, Text] = Field(default_factory=dict, max_length=64)
+    # A method may affect only some assignments without invalidating evidence.
+    affected: list[Key] = Field(default_factory=list, max_length=64)
+
+
+class Contribution(APIModel):
+    work_item_id: str = Field(pattern=r"^wrk_[a-f0-9]{32}$")
+    goal_version: int = Field(ge=1, strict=True)
+    source_node: Key
+    prediction: Text
+    reason: Text
+    cooperation_reason: Text | None = None
+
+
+class Reassessment(APIModel):
+    work_item_id: str = Field(pattern=r"^wrk_[a-f0-9]{32}$")
+    goal_version: int = Field(ge=1, strict=True)
+    source_node: Key
+    decision: Literal["continue", "change", "unnecessary", "withdraw"]
+    cooperation_reason: Text | None = None
+    reason: Text
+    node: Key | None = None
+    prediction: Text | None = None
+
+
 class GoalUpdate(APIModel):
+    direction: Direction | None = None
+    contributions: list[Contribution] = Field(default_factory=list, max_length=64)
+    reassessments: list[Reassessment] = Field(default_factory=list, max_length=64)
     goal_id: Key
     expected_revision: int = Field(ge=0, strict=True)
     definition: Definition | None = None
@@ -119,7 +154,59 @@ def evaluate(previous: Record, change: GoalUpdate) -> Record:
     for edge in definition["influences"]:
         if not {edge["source"], edge["target"]} <= nodes.keys() or edge["source"] == edge["target"]:
             raise ValidationError("Invalid influence")
-    states = _condition_states(nodes, previous, judgments, revision)
+    old = previous.get("definition", definition)
+    moved = old["future"] != definition["future"] or old["root"] != root
+    direction = change.direction
+    if moved != bool(direction and direction.kind == "agreement"):
+        raise ValidationError("Changing the agreed scene or root requires an explicit agreement")
+    invalidated: set[str] = set()
+    if direction:
+        if not previous:
+            raise ValidationError("Record direction against an existing agreement")
+        if direction.kind == "agreement":
+            if direction.proposed_future or direction.affected or judgments or change.observed_use:
+                raise ValidationError("Reassess evidence after recording the new agreement")
+            unchanged = _index(old["conditions"], "id")
+            for k in direction.retain:
+                if (
+                    k not in nodes
+                    or nodes[k] != unchanged.get(k)
+                    or previous["states"][k]["status"] != "met"
+                    or nodes[k]["rule"] != "observe"
+                ):
+                    raise ValidationError("Only unchanged, passed observations may be retained")
+            invalidated = {
+                k
+                for k, node in nodes.items()
+                if node["rule"] == "observe" and k not in direction.retain
+            }
+        else:
+            if (
+                change.definition
+                or change.bindings is not None
+                or judgments
+                or allocations
+                or change.observed_use
+                or change.counterevidence
+                or direction.retain
+                or change.contributions
+                or change.reassessments
+            ):
+                raise ValidationError("Record a proposal or method separately from other judgments")
+            if direction.kind == "method":
+                if (
+                    not direction.method
+                    or direction.proposed_future
+                    or not set(direction.affected) <= nodes.keys()
+                ):
+                    raise ValidationError("Identify the new method and existing affected nodes")
+            elif direction.affected or not (direction.proposed_future or direction.method):
+                raise ValidationError(
+                    "State the proposed scene or method without changing decisions"
+                )
+    states = _condition_states(nodes, previous, judgments, revision, invalidated)
+    if direction and any(states[k]["status"] != "met" for k in direction.retain):
+        raise ValidationError("Retained evidence requires a surviving prerequisite route")
     choices = {k: v for k, v in previous.get("allocations", {}).items() if k in nodes}
     for key, choice in allocations.items():
         choices[key] = {**choice, "revision": revision, "basis": states[key]["version"]}
@@ -146,6 +233,20 @@ def evaluate(previous: Record, change: GoalUpdate) -> Record:
         allocations=choices,
         bindings=previous.get("bindings", []) if change.bindings is None else values["bindings"],
     )
+    if direction or change.contributions or change.reassessments:
+        result["decision"] = {
+            "revision": revision,
+            "direction": values["direction"],
+            "before": {"future": old["future"], "root": old["root"]},
+            "after": {"future": definition["future"], "root": root},
+            "contributions": values["contributions"],
+            "reassessments": values["reassessments"],
+        }
+        if direction and direction.kind == "agreement":
+            result["decision"]["prior_observations"] = {
+                k: v["observation"] for k, v in previous["states"].items() if "observation" in v
+            }
+            result["decision"]["prior_use"] = previous.get("observed_use")
     if any(b["node"] not in nodes for b in result["bindings"]):
         raise ValidationError("Rebind removed conditions")
     result["status"] = states[root]["status"]
@@ -169,7 +270,13 @@ def evaluate(previous: Record, change: GoalUpdate) -> Record:
     return result
 
 
-def _condition_states(nodes: Index, previous: Record, judgments: Index, revision: int) -> Index:
+def _condition_states(
+    nodes: Index,
+    previous: Record,
+    judgments: Index,
+    revision: int,
+    invalidated: Collection[str] = (),
+) -> Index:
     for key, node in nodes.items():
         deps = node["inputs"]
         if len(set(deps)) != len(deps) or not set(deps) <= nodes.keys():
@@ -196,7 +303,7 @@ def _condition_states(nodes: Index, previous: Record, judgments: Index, revision
         status = "unverified" if unknown else "unmet"
         basis = {k: d["version"] for k, d in deps.items()}
         state: Record = {}
-        changed = node != old_nodes.get(key)
+        changed = node != old_nodes.get(key) or key in invalidated
         if rule == "observe":
             if any(d["status"] == "unmet" for d in deps.values()):
                 status = "unmet"
@@ -405,6 +512,279 @@ def _binding_view(graph: Record, purposes: Mapping[str, Record | None]) -> Recor
     return {**graph, "bindings": active, "inactive_bindings": inactive}
 
 
+def _work_key(row: Record) -> tuple[str, int, str]:
+    return row["work_item_id"], row["goal_version"], row["source_node"]
+
+
+def _trace_tx(db: sqlite3.Connection, attachment: str, graphs: Index) -> None:
+    """Replay only decision deltas and frozen assignments, never copy history into snapshots."""
+    for graph in graphs.values():
+        graph.pop("decision", None)
+        graph["history"] = []
+        graph["contributions"] = []
+    for row in db.execute(
+        """SELECT correlation_id, data_json->'decision' FROM events
+           WHERE aggregate_type='futura' AND aggregate_id=? AND event_type='futura.decided'
+           AND json_type(data_json,'$.decision')='object' ORDER BY sequence""",
+        (_scope(db, attachment),),
+    ):
+        if row[0] not in graphs:
+            continue
+        graphs[row[0]]["history"].append(json.loads(row[1]))
+    # Restrict even legacy assignments by both principal and project, never by goal name alone.
+    for work, raw, metadata in db.execute(
+        """SELECT w.id,e.data_json,r.metadata_json FROM events e
+           JOIN work_items w ON w.id=e.aggregate_id
+           JOIN goal_revisions r ON r.work_item_id=w.id AND r.version=e.data_json->>'goal_version'
+           JOIN cao_session_attachments src ON src.id=w.supervisor_attachment_id
+           JOIN cao_session_attachments dst ON dst.id=? AND dst.principal_id=src.principal_id
+             AND dst.project_scope_digest=src.project_scope_digest
+           WHERE e.aggregate_type='work_item' AND e.event_type='futura.assigned'
+           ORDER BY e.sequence""",
+        (attachment,),
+    ):
+        frozen = json.loads(raw)
+        matched_graph = graphs.get(frozen["goal_id"])
+        if not matched_graph:
+            continue
+        link = json.loads(metadata).get(CONTRIBUTION_KEY, {})
+        # A single-criterion assignment can lack an individual reason. Show
+        # its frozen allocation basis without attributing that text to the task.
+        try:
+            require_memory_safe_payload(link)
+        except ValidationError:
+            link = {}
+        for allocation in frozen["allocations"]:
+            matched_graph["contributions"].append(
+                dict(
+                    work_item_id=work,
+                    goal_version=frozen["goal_version"],
+                    source_node=allocation["node"],
+                    revision=frozen["revision"],
+                    prediction=link.get("prediction") or allocation["predicted_impact"],
+                    reason=link.get("reason") or allocation["reason"],
+                    original_reason_source="task" if link.get("reason") else "allocation",
+                )
+            )
+    from .project_map import Projects
+
+    # Include links saved before cooperation was explicit. Resolve only registered
+    # memberships, never titles, condition names or the position of a card.
+    ids = {
+        c["work_item_id"] for g in graphs.values() for e in g["history"] for c in e["contributions"]
+    }
+    projects = Projects(db, attachment, graphs) if ids else None
+    origins: dict[str, int | None] = {}
+    if projects:
+        for wid, thread in db.execute(
+            "SELECT id,managed_worker_thread_id FROM work_items WHERE id IN (SELECT value FROM json_each(?))",
+            (json.dumps(sorted(ids)),),
+        ):
+            origins[wid] = projects.members.get(thread)
+    for key, graph in graphs.items():
+        owner = (
+            next((pid for pid in projects.labels if key in projects.goals[pid]), None)
+            if projects
+            else None
+        )
+        _replay(graph, origins, owner, projects.labels if projects else {})
+
+    resolved = {
+        (goal, revision, row["work_item_id"], row["goal_version"])
+        for view in graphs.values()
+        for row in view["contributions"]
+        for goal, revision in row.get("resolved_placements", {}).items()
+    }
+    for key, graph in graphs.items():
+        graph["unresolved_work"] = [
+            item
+            for item in graph["unresolved_work"]
+            if (key, item["review_revision"], item["work_item_id"], item["goal_version"])
+            not in resolved
+        ]
+
+
+def _replay(
+    graph: Record, origins: dict[str, int | None], owner: int | None, labels: dict[int, str]
+) -> None:
+    unresolved: dict[tuple[str, int], Record] = {}
+    rows = {_work_key(c): c for c in graph["contributions"]}
+    for row in rows.values():
+        row.update(
+            node=row["source_node"],
+            decision="assigned",
+            origin="assignment",
+            original_prediction=row["prediction"],
+            original_reason=row["reason"],
+        )
+    for entry in graph["history"]:
+        revision = entry["revision"]
+        direction = entry["direction"]
+        if direction and direction["kind"] != "proposal":
+            entry["previous_method"] = graph.get("method")
+            if direction["method"]:
+                graph["method"] = direction["method"]
+            entry["current_method"] = graph.get("method")
+            for item in entry.get("unresolved_work", []):
+                unresolved[item["work_item_id"], item["goal_version"]] = item
+            affected = []
+            for key, row in rows.items():
+                if row["revision"] >= revision or row["decision"] in {
+                    "unnecessary",
+                    "unconfirmed",
+                    "withdraw",
+                }:
+                    continue
+                if direction["kind"] == "agreement" or row["node"] in direction["affected"]:
+                    affected.append(
+                        dict(work_item_id=key[0], goal_version=key[1], source_node=key[2])
+                    )
+                    row.update(decision="pending", review_revision=revision)
+            entry["affected_work"] = affected
+        for link in entry["contributions"]:
+            key = _work_key(link)
+            origin = origins.get(key[0])
+            cross = origin is not None and owner is not None and origin != owner
+            rows[key] = dict(
+                link,
+                node=link["source_node"],
+                work_project=labels.get(origin) if origin is not None else None,
+                goal_project=labels.get(owner) if owner is not None else None,
+                decision="unconfirmed"
+                if cross and not link.get("cooperation_reason")
+                else "pending"
+                if key[:2] in unresolved
+                else "linked",
+                origin="one_off",
+                revision=revision,
+            )
+        for review in entry["reassessments"]:
+            key = _work_key(review)
+            if key in rows and rows[key]["revision"] < revision:
+                if (
+                    rows[key]["decision"] == "unconfirmed"
+                    and not review.get("cooperation_reason")
+                    and review["decision"] not in {"withdraw", "unnecessary"}
+                ):
+                    continue
+                # Each decision records only newly resolved placements. Accumulate
+                # exact goal revisions for this contribution without editing history.
+                delta = {k: v for k, v in review.items() if k != "cooperation_reason" or v}
+                if "resolved_placements" in delta:
+                    delta["resolved_placements"] = (
+                        rows[key].get("resolved_placements", {}) | delta["resolved_placements"]
+                    )
+                rows[key].update(delta, review_revision=revision)
+                if review["decision"] != "withdraw":
+                    unresolved.pop(key[:2], None)
+    graph["unresolved_work"] = list(unresolved.values())
+    for row in rows.values():
+        if row["decision"] != "unconfirmed" and row["node"] and row["node"] not in graph["states"]:
+            row["decision"] = "pending"
+            row["node"] = None
+    graph["contributions"] = list(rows.values())
+
+
+def _reject_reuse_tx(db: sqlite3.Connection, attachment: str, change: GoalUpdate) -> None:
+    """A later intermediate verdict must not make superseded evidence fresh again."""
+    for row in db.execute(
+        """SELECT data_json->'decision' FROM events WHERE aggregate_type='futura'
+           AND aggregate_id=? AND event_type='futura.decided' AND correlation_id=?
+           AND data_json->>'$.decision.direction.kind'='agreement'""",
+        (_scope(db, attachment), change.goal_id),
+    ):
+        decision = json.loads(row[0])
+        if (
+            change.observed_use
+            and change.observed_use.strip() == (decision["prior_use"] or "").strip()
+        ):
+            raise ValidationError("Observe the revised use again")
+        for judgment in change.judgments:
+            old = decision["prior_observations"].get(judgment.node)
+            if (
+                old
+                and judgment.verdict == "met"
+                and judgment.node not in decision["direction"]["retain"]
+                and old["evidence"].strip() == judgment.evidence.strip()
+            ):
+                raise ValidationError("Supply fresh evidence for the changed condition")
+
+
+def _check_links_tx(
+    db: sqlite3.Connection,
+    attachment: str,
+    previous: Record,
+    graph: Record,
+) -> None:
+    decision = graph.get("decision")
+    if not decision or not (decision["contributions"] or decision["reassessments"]):
+        return
+    if not previous or decision["direction"]:
+        raise ValidationError("Review work separately against an existing agreement")
+    views = current_tx(db, attachment)
+    current = views[graph["goal_id"]]
+    known = {_work_key(c): c for c in current["contributions"]}
+    seen = set()
+    for link in decision["contributions"]:
+        key = _work_key(link)
+        if (
+            key in known
+            or key in seen
+            or key[2] not in graph["states"]
+            or not db.execute(
+                """SELECT 1 FROM work_items WHERE id=? AND goal_version=?
+               AND supervisor_attachment_id=? AND managed_worker_thread_id IS NOT NULL""",
+                (key[0], key[1], attachment),
+            ).fetchone()
+        ):
+            raise ValidationError("Link an exact current local Work once to an existing condition")
+        seen.add(key)
+    for review in decision["reassessments"]:
+        key = _work_key(review)
+        prior = known.get(key)
+        if not prior or key in seen:
+            raise ValidationError("Review each existing contribution at most once")
+        seen.add(key)
+        if review["decision"] == "withdraw":
+            if (
+                prior["decision"] != "unconfirmed"
+                or review["node"]
+                or review["prediction"]
+                or review["cooperation_reason"]
+            ):
+                raise ValidationError("Withdraw only an unconfirmed link, with its reason")
+            continue
+        if prior["decision"] in {"unconfirmed", "withdraw"} and not review["cooperation_reason"]:
+            raise ValidationError("Explain the cross-project cooperation or withdraw the proposal")
+        if review["cooperation_reason"] and not (
+            prior.get("work_project")
+            and prior.get("goal_project")
+            and prior["work_project"] != prior["goal_project"]
+        ):
+            raise ValidationError("Specify cooperation only on a cross-project one-off")
+        if review["cooperation_reason"] and review["decision"] in {"continue", "change"}:
+            # A later explicit scope decision can also explain a previously
+            # unresolved placement. Never release a different or future revision.
+            review["resolved_placements"] = {
+                g: item["review_revision"]
+                for g, view in views.items()
+                for item in view["unresolved_work"]
+                if item["project_label"] == prior["work_project"]
+                and (item["work_item_id"], item["goal_version"]) == key[:2]
+            }
+        if review["decision"] == "unnecessary":
+            if review["node"] or review["prediction"]:
+                raise ValidationError("Retire a contribution without predicting a new effect")
+        elif (
+            review["node"] not in graph["states"]
+            or not review["prediction"]
+            or (review["decision"] == "continue" and review["node"] != prior["node"])
+        ):
+            raise ValidationError(
+                "Identify the current condition and predicted effect; change to retarget"
+            )
+
+
 def current_tx(
     db: sqlite3.Connection,
     attachment: str | None,
@@ -414,6 +794,7 @@ def current_tx(
     graphs = _stored_tx(db, attachment)
     if not graphs:
         return {}
+    assert attachment
     if workers is not None:
         purposes = {
             w["worker_thread_id"]: w.get("worker_purpose")
@@ -434,7 +815,51 @@ def current_tx(
             (attachment, json.dumps(sorted(linked))),
         )
         purposes = {r[0]: readable_worker_purpose_tx(db, r[0])[0] for r in rows}
-    return {key: _binding_view(g, purposes) for key, g in graphs.items()}
+    graphs = {key: _binding_view(g, purposes) for key, g in graphs.items()}
+    _trace_tx(db, attachment, graphs)
+    return graphs
+
+
+def _capture_unresolved_tx(db: sqlite3.Connection, attachment: str, graph: Record) -> None:
+    """Freeze the review cue at agreement time. Later map edits cannot clear it."""
+    from .project_map import Projects, locate
+
+    current = current_tx(db, attachment)
+    projects = Projects(db, attachment, current)
+    goal = graph["goal_id"]
+    for pid in projects.labels:
+        if goal not in projects.goals[pid]:
+            continue
+        covered = {
+            (c["work_item_id"], c["goal_version"])
+            for key, view in current.items()
+            for c in view["contributions"]
+            if c["decision"] not in {"unconfirmed", "withdraw"}
+            and (
+                key == goal
+                or (
+                    c.get("cooperation_reason")
+                    and c.get("work_project") == projects.labels[pid]
+                    and c.get("goal_project")
+                    and c["goal_project"] != c["work_project"]
+                )
+            )
+        }
+        graph["decision"]["unresolved_work"] = [
+            dict(
+                work_item_id=w["work_item_id"],
+                goal_version=w["goal_version"],
+                project_label=w["project_label"],
+                goal_id=goal,
+                review_revision=graph["revision"],
+                decision="pending",
+                reason="placement_without_confirmed_contribution",
+            )
+            for w in locate(db, attachment, projects, pid, projects.goals[pid])
+            if w["source"] == "cao"
+            and w["goal_id"] == goal
+            and (w["work_item_id"], w["goal_version"]) not in covered
+        ]
 
 
 def decide_tx(
@@ -482,6 +907,11 @@ def decide_tx(
             {**change.model_dump(), "bindings": retained + change.bindings}
         )
     graph = evaluate(previous, change)
+    if change.judgments or change.observed_use:
+        _reject_reuse_tx(db, attachment, change)
+    _check_links_tx(db, attachment, previous, graph)
+    if change.direction and change.direction.kind == "agreement":
+        _capture_unresolved_tx(db, attachment, graph)
     service._event(
         db,
         "futura.decided",
@@ -647,6 +1077,22 @@ def related(graphs: Index, purpose: Record | None) -> dict[str, list[Record]]:
     return {"shared_goals": views} if views else {}
 
 
+def require_continuation(graphs: Index, work_id: str, version: int) -> None:
+    """Check the exact source version before continuing it or sealing its successor."""
+    for goal in graphs.values():
+        if any(
+            c["work_item_id"] == work_id
+            and c["goal_version"] == version
+            and c["decision"] in {"pending", "unnecessary"}
+            for c in goal["contributions"] + goal.get("unresolved_work", [])
+        ):
+            raise ConflictError(
+                "Resolve the previous contribution before continuing this Work",
+                reason_code="shared_reassessment_required",
+                goal_id=goal["goal_id"],
+            )
+
+
 def seal_tx(
     service: ControlPlane,
     db: sqlite3.Connection,
@@ -658,7 +1104,10 @@ def seal_tx(
 ) -> None:
     if not attachment:
         return
-    for goal in current_tx(db, attachment).values():
+    graphs = current_tx(db, attachment)
+    if version > 1:
+        require_continuation(graphs, work_id, version - 1)
+    for goal in graphs.values():
         roles = [
             b
             for b in goal["bindings"]
@@ -666,6 +1115,19 @@ def seal_tx(
             and b["purpose_version"] == purpose["version"]
             and b["criterion_id"] in link["criterion_ids"]
         ]
+        if any(
+            c["work_item_id"] == work_id
+            and c["goal_version"] == version - 1
+            and c["decision"] in {"continue", "change"}
+            and c["origin"] == "assignment"
+            and c["node"] not in {b["node"] for b in roles}
+            for c in goal["contributions"]
+        ):
+            raise ConflictError(
+                "Align the binding with the reviewed condition before revising this Work",
+                reason_code="shared_binding_changed",
+                goal_id=goal["goal_id"],
+            )
         if roles:
             required = {b["node"] for b in roles}
             missing = sorted(
@@ -714,6 +1176,13 @@ def work_tx(
 ) -> dict[str, list[Record]]:
     graphs = current_tx(db, attachment)
     data = related(graphs, purpose)
+    keys = {v["goal_id"] for v in data.get("shared_goals", [])}
+    for goal in graphs.values():
+        if goal["goal_id"] not in keys and any(
+            c["work_item_id"] == work_id and c["goal_version"] == version
+            for c in goal["contributions"] + goal.get("unresolved_work", [])
+        ):
+            data.setdefault("shared_goals", []).append(project(goal))
     frozen = assigned_tx(db, work_id, version)
     if frozen:
         data["assigned_goals"] = frozen
@@ -725,6 +1194,11 @@ def work_tx(
         )
         for record in frozen:
             current = graphs.get(record["goal_id"], {}).get("states", {})
+            record["current_contributions"] = [
+                c
+                for c in graphs.get(record["goal_id"], {}).get("contributions", [])
+                if c["work_item_id"] == work_id and c["goal_version"] == version
+            ]
             record["changed_conditions"] = [
                 k
                 for k, v in record["condition_versions"].items()

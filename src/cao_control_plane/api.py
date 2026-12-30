@@ -11,6 +11,7 @@ from typing import Any, TypeVar
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
+from pydantic import TypeAdapter
 from pydantic import ValidationError as PydanticValidationError
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
@@ -1561,7 +1562,9 @@ def create_app(
         async def card_request(request: Request, current: dict[str, Any] = Depends(actor)) -> Response:
             from .card_requests import CardRequest, submit
             from .cloudflare_access import CloudflareAccessJWTValidator
+            from .dashboard_completion import DismissCompletion, dismiss
             from .dashboard_credentials import load_dashboard_credentials
+            from .dashboard_projects import GoalVisibilityRequest, change_visibility
 
             nonlocal owner_validator
             require_dashboard(current)
@@ -1575,9 +1578,17 @@ def create_app(
             if not await owner_validator.authorized(request.headers.get("cf-access-jwt-assertion", "")):
                 return Response(status_code=403)
             try:
-                data = CardRequest.model_validate_json(await request.body())
+                data: CardRequest | GoalVisibilityRequest | DismissCompletion = TypeAdapter(
+                    CardRequest | GoalVisibilityRequest | DismissCompletion
+                ).validate_json(await request.body())
             except ValueError:
                 return Response(status_code=400)
+            if isinstance(data, DismissCompletion):
+                changed = await asyncio.to_thread(dismiss, service, current["id"], data)
+                return Response(status_code=204 if changed else 409)
+            if isinstance(data, GoalVisibilityRequest):
+                changed = await asyncio.to_thread(change_visibility, service, current["id"], data)
+                return Response(status_code=204 if changed else 409)
             accepted = await asyncio.to_thread(submit, service, current["id"], data)
             return Response(status_code=202 if accepted else 409)
 

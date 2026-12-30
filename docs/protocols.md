@@ -294,6 +294,10 @@ Oversized artifacts return the total limit and `request_bounded_utf8_evidence`;
 retain raw evidence and ask for an independently verifiable bounded text artifact.
 Input errors report safe numeric limits, allowed enum values, and missing
 structured fields, never caller values or private paths.
+Both artifact reads and submission review scan the full verified text for
+credentials. URL-like source templates with indexed expressions can fail URL
+parsing. In that case the scanner still rejects userinfo in the authority
+and continues checking subsequent candidates when no userinfo is present.
 Read authority comes from exact registered artifact ownership and verified
 owner-private preservation, independently of completion-manifest membership.
 The frozen completion manifest still controls completion review and acceptance;

@@ -12,6 +12,7 @@ import base64
 import json
 import re
 import sqlite3
+import threading
 from collections.abc import AsyncIterator, Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -407,6 +408,7 @@ class DashboardReadModel:
         cursor = after
         synchronized_cursor: str | None = None
         emitted = 0
+        cancelled = threading.Event()
         commit_generation = self.service.db.commit_generation()
         timed_out = False
         while True:
@@ -446,11 +448,18 @@ class DashboardReadModel:
                 timed_out = False
                 yield {"heartbeat": True}
                 continue
-            observed = await asyncio.to_thread(
-                self.service.db.wait_for_commit,
-                commit_generation,
-                heartbeat_seconds,
-            )
+            try:
+                observed = await asyncio.to_thread(
+                    self.service.db.wait_for_commit,
+                    commit_generation,
+                    heartbeat_seconds,
+                    cancelled=cancelled,
+                )
+            except asyncio.CancelledError:
+                # Cancelling to_thread alone leaves the executor blocked until heartbeat.
+                cancelled.set()
+                self.service.db.wake_commit_waiters()
+                raise
             if observed != commit_generation:
                 commit_generation = observed
                 continue
@@ -554,6 +563,10 @@ def build_operator_view(snapshot: Mapping[str, Any]) -> dict[str, Any]:
         )
         if raw.get("card_request"):
             public.update(raw["card_request"])
+        if category == "ready" and not current and raw.get("completed_source"):
+            public["completed_source"] = history_reference("work", str(raw["completed_source"]))
+            if public.get("card_ref"):
+                public["completion_ref"] = _digest([raw["completion_revision"], public])
         grouped[category].append((raw, public))
 
     for category in ("user_confirmation", "stopped_or_failed", "cao_processing"):
@@ -590,7 +603,26 @@ def build_operator_view(snapshot: Mapping[str, Any]) -> dict[str, Any]:
         ),
         reverse=True,
     )
-    public_recently_completed = [item for _raw, item in recently_completed[:20]]
+    public_recently_completed = []
+    # Reuse the public Worker projection. The history reference identifies Work.
+    projects = {
+        raw["principal_id"]: public.get("project_label")
+        for members in grouped.values()
+        for raw, public in members
+        if raw.get("principal_id")
+    }
+    for raw, item in recently_completed[:20]:
+        if raw.get("completion_hidden"):
+            continue
+        if project := projects.get(raw["assigned_worker_id"]):
+            item["project_label"] = project
+        if token := raw.get("completion_token"):
+            # Fence the reviewed content, not unrelated runtime heartbeats.
+            fields = ("history_reference", "display_label", "project_label", "worker_label",
+                      "work_title", "objective_summary", "instruction_text", "latest_report_text",
+                      "latest_report_summary", "latest_report_kind", "latest_reported_at", "completed_at")
+            item["dismiss_ref"] = _digest([token, {k: item.get(k) for k in fields}])
+        public_recently_completed.append(item)
     return {
         "format": OPERATOR_FORMAT,
         "counts": {
@@ -604,7 +636,7 @@ def build_operator_view(snapshot: Mapping[str, Any]) -> dict[str, Any]:
         # Dashboard renders the explicit ownership categories below.
         "needs_attention": legacy_needs_attention,
         **public_groups,
-        **public_goals(snapshot.get("shared_goals"), public_groups),
+        **public_goals(snapshot.get("shared_goals"), public_groups, snapshot.get("goal_maps")),
         "recently_completed": public_recently_completed,
         # Compatibility for existing consumers.  A canonical scoped snapshot
         # contains only current production Work here; old direct unit fixtures
@@ -920,7 +952,11 @@ def _worker_attention_reason(
 ) -> str | None:
     """Return one server-owned, bounded reason for an actionable Worker card."""
 
+    if raw.get("completion_blocked") and not current_work_items:
+        return "system-reconciliation"
     purpose = raw.get("purpose_supervision")
+    if isinstance(purpose, Mapping) and purpose.get("state") == "user_needed":
+        return "user-action-required"
     if isinstance(purpose, Mapping) and purpose.get("state") in {"pending", "invalid"}:
         return "cao-action-required"
     if any(
@@ -1023,6 +1059,8 @@ def _worker_category(
     public_work = [item for _source, item in current]
     purpose = raw.get("purpose_supervision")
     if isinstance(purpose, Mapping):
+        if purpose.get("state") == "user_needed":
+            return "user_confirmation"
         if purpose.get("state") == "pending":
             return "cao_processing"
         if purpose.get("state") == "invalid":
@@ -1072,6 +1110,8 @@ def _worker_category(
         "revoked",
     }:
         return "inactive_workers"
+    if raw.get("completion_blocked"):
+        return "stopped_or_failed"
     # An idle active Worker is a durable handle, not a promise that its
     # replaceable transport is currently connected. Instruct can reconnect or
     # queue it, so transport loss without current Work is not operator work.

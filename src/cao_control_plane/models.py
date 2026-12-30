@@ -570,6 +570,8 @@ class PurposeContribution(APIModel):
 
 class InstructWorkerThreadInput(WorkerThreadLifecycleInput, PlannedTask):
     """Record one sealed Work for an exact active managed Worker thread."""
+    map_goal_id: str | None = Field(default=None, pattern=r"^[a-z][a-z0-9_-]{0,63}$",
+                                    exclude_if=lambda v: v is None)
     purpose_contribution: PurposeContribution | None = Field(
         default=None, exclude_if=lambda value: value is None,
         description="Required for multiple business criteria. A single criterion is linked automatically.",

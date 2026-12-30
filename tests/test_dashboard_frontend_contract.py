@@ -121,14 +121,23 @@ def test_normal_updates_keep_one_event_source_and_resync_restarts_from_snapshot_
     assert attempt.index("await refresh(shouldReconnect)") < attempt.index("connect()")
 
 
-@pytest.mark.parametrize("script", ["dashboard_frontend_runtime.mjs", "dashboard_sync.mjs"])
-def test_dashboard_event_runtime_contract(script: str) -> None:
+@pytest.mark.parametrize(("script", "args"), [
+    ("dashboard_frontend_runtime.mjs", []),
+    ("dashboard_sync.mjs", []),
+    ("dashboard_sync.mjs", ["--boards"]),
+    ("dashboard_sync.mjs", ["--space", "320"]),
+    ("dashboard_sync.mjs", ["--space", "1100"]),
+    ("dashboard_reading_runtime.mjs", ["--finish-return"]),
+    ("dashboard_sync.mjs", ["--compact", "320"]),
+    ("dashboard_sync.mjs", ["--compact", "1100"]),
+])
+def test_dashboard_event_runtime_contract(script: str, args: list[str]) -> None:
     node = shutil.which("node")
     if node is None:
         pytest.skip("Node.js is not available for the browser contract test")
     harness = Path(__file__).with_name(script)
     result = subprocess.run(
-        [node, str(harness), str(Path(__file__).parents[1] / "src/cao_control_plane/static/dashboard.js")],
+        [node, str(harness), str(Path(__file__).parents[1] / "src/cao_control_plane/static/dashboard.js"), *args],
         check=False,
         capture_output=True,
         text=True,

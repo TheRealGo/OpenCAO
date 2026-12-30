@@ -880,11 +880,11 @@ def _operator_view(body: Mapping[str, Any]) -> dict[str, Any]:
             key: _count(_field(value.get("counts"), key, 0)) for key in _OPERATOR_COUNT_KEYS
         },
         **categories,
-        **public_goals(value.get("shared_goals"), categories),
+        **public_goals(value.get("shared_goals"), categories, value.get("goal_maps")),
         # Compatibility only. Category membership remains exclusively owned by
         # the server and is never reconstructed from this flat alias.
         "work_items": _work_items(value.get("work_items")),
-        "recently_completed": _work_items(value.get("recently_completed")),
+        "recently_completed": _work_items(value.get("recently_completed"), completed=True),
         "runtime_delivery": _runtime_delivery(value.get("runtime_delivery")),
     }
 
@@ -898,6 +898,8 @@ def _worker_items(value: object) -> list[dict[str, Any]]:
         worker_label = sanitize_operator_text(raw_worker.get("worker_label"))
         workers.append(
             {
+                **{key: _safe_digest(raw_worker[key]) for key in ("completed_source", "completion_ref")
+                   if _safe_digest(raw_worker.get(key))},
                 **({"card_ref": _safe_digest(raw_worker.get("card_ref")),
                     "card_action": _safe_enum(raw_worker.get("card_action")),
                     "request_status": _safe_enum(raw_worker.get("request_status"))}
@@ -945,7 +947,7 @@ def _worker_items(value: object) -> list[dict[str, Any]]:
     return workers
 
 
-def _work_items(value: object) -> list[dict[str, Any]]:
+def _work_items(value: object, *, completed: bool = False) -> list[dict[str, Any]]:
     raw_items = value if isinstance(value, list) else []
     items: list[dict[str, Any]] = []
     for index, raw_item in enumerate(raw_items, 1):
@@ -970,6 +972,8 @@ def _work_items(value: object) -> list[dict[str, Any]]:
                 else f"Work item {index}",
                 "worker_label": sanitize_operator_text(raw_item.get("worker_label")),
                 "history_reference": _safe_digest(raw_item.get("history_reference")),
+                **({"dismiss_ref": ref} if completed and (ref := _safe_digest(raw_item.get("dismiss_ref"))) else {}),
+                **(public_membership({"project_label": raw_item.get("project_label")}) if completed else {}),
                 "work_title": sanitize_operator_text(raw_item.get("work_title")),
                 "objective_summary": sanitize_operator_text(raw_item.get("objective_summary")),
                 "objective_text": full_operator_text(raw_item.get("objective_text")),
@@ -1340,7 +1344,7 @@ def create_dashboard_edge(
         except httpx.HTTPError:
             return Response(status_code=502)
         return Response(status_code=response.status_code if response.status_code in
-                        (202, 400, 403, 409) else 502)
+                        (202, 204, 400, 403, 409) else 502)
 
     @app.get("/dashboard/api/snapshot", include_in_schema=False)
     async def snapshot(request: Request) -> Response:
@@ -1352,7 +1356,7 @@ def create_dashboard_edge(
         response = await upstream_json(f"{_API_PREFIX}/snapshot", {})
         if response.status_code == 200 and settings.public_origin and owner:
             body = json.loads(bytes(response.body))
-            if any(item.get("card_ref") for group in body["operator"].values()
+            if any(item.get("card_ref") or item.get("archive_ref") or item.get("dismiss_ref") for group in body["operator"].values()
                    if isinstance(group, list) for item in group if isinstance(item, dict)):
                 return JSONResponse({**body, "can_request": True})
         return response

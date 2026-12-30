@@ -23,6 +23,55 @@ const snapshot = {can_request:true, operator:{
     goal("D","verify_outcome",[link(2)]), goal("E","met",[link(0)])],
 }};
 
+// Keep the synthetic registration stable as individual goals change.
+function mapped(operator) {
+  const goals = operator.shared_goals;
+  if (!goals.length) return {...operator,goal_maps:[]};
+  const project_label = "受付";
+  const root = goal("root","unmet",[]);
+  delete root.finish_ref;
+  return {...operator,
+    ready:(operator.ready || []).map(w=>({...w,project_label})),
+    shared_goals:[...goals,root],
+    goal_maps:[{display_ref:"map",project_label,instructions:[],steps:[
+      {goal:"root",relation:"root",parent:null},
+      ...goals.map(g=>({goal:g.display_ref,relation:"requires",parent:"root"})),
+    ]}],
+  };
+}
+
+async function records(page,id,archived=false) {
+  if (await page.locator("#project-board").isHidden()) await page.locator("#board-tab").click();
+  const prefix = archived ? "history-goal:" : "branch:";
+  const branch = page.locator(`#goal-maps [data-map-key="${prefix}${id}"]`);
+  await branch.waitFor();
+  await branch.press("Enter");
+  const link = page.locator(`#goal-popup [data-map-key="goal-record:${id}"]`);
+  await link.waitFor();
+  await link.press("Enter");
+  await page.locator("#history-page").waitFor();
+  const panel = page.locator((archived ? "#archived-goals" : "#goal-list") +
+    ` > [data-reading-key="goal:${id}"]`);
+  await panel.waitFor();
+  assert.ok(await panel.evaluate(n=>n.open));
+  assert.equal(await branch.getAttribute("aria-pressed"),"true");
+  return panel;
+}
+
+async function returned(page,id,count) {
+  await page.waitForFunction(n => window.closedDialogs === n, count, {timeout:3000});
+  assert.ok(await page.locator("#request-dialog").isHidden());
+  const result = await page.evaluate(ref=>{
+    const panel = document.querySelector(`#goal-list > [data-reading-key="goal:${ref}"]`);
+    const expected = panel?.querySelector(".goal-finish") || panel?.querySelector("summary")
+      || document.querySelector("#history-title");
+    return {active:document.activeElement===expected, visible:!!expected.getClientRects().length,
+      history:!document.querySelector("#history-page").hidden, tag:expected.tagName};
+  },id);
+  assert.ok(result.active && result.visible && result.history, JSON.stringify({id,count,result}));
+  console.log("close",count,id,result.tag);
+}
+
 async function run(browser, width) {
   const page = await browser.newPage({viewport:{width,height:680}, offline:true});
   page.setDefaultTimeout(5000);
@@ -43,8 +92,10 @@ async function run(browser, width) {
       return new Promise(resolve => { window.reply = resolve; });
     };
   });
-  const draw = (body = snapshot) => page.evaluate(data => window.draw(data), body);
-  const button = page.locator(".goal-finish").first();
+  const draw = (body = snapshot) => page.evaluate(data => window.draw(data),
+    {...body,operator:mapped(body.operator)});
+  let activeId="A";
+  const button = page.locator("#goal-list .goal-finish:visible");
   const dialog = page.locator("#request-dialog");
   const checks = page.locator("#goal-candidates input");
   const all = page.getByRole("button", {name:"すべて選択", exact:true});
@@ -54,39 +105,55 @@ async function run(browser, width) {
   const press = key => page.keyboard.press(key);
   const posts = () => page.evaluate(() => posts);
   const normal = page.locator("#ready input").first();
+  const selectNormal = async () => {
+    await page.locator("#workers-tab").click();
+    await normal.check();
+    await page.locator("#history-tab").click();
+    await page.locator("#history-page").waitFor();
+    assert.ok(await page.locator("#project-board").isHidden());
+  };
   let closes = 0;
   const closeAndCheck = async (action = () => press("Escape")) => {
     await action();
-    await page.waitForFunction(n => window.closedDialogs === n, ++closes, {timeout:3000});
-    assert.ok(await dialog.isHidden());
-    assert.ok(await page.evaluate(() => {
-      const panel = document.querySelector("#goal-list details");
-      const expected = panel?.querySelector(".goal-finish") || panel?.querySelector("summary")
-        || document.querySelector("#current-workers-title");
-      return document.activeElement === expected;
-    }), "focus must return to the original goal or the worker heading");
+    await returned(page,activeId,++closes);
   };
-  const open = async () => {
+  const open = async (id="A") => {
+    activeId=id;
+    const panel=await records(page,id);
+    // Keep the original closed-summary keyboard check too.
+    await panel.locator(":scope > summary").press("Enter");
+    assert.equal(await panel.getAttribute("open"),null);
+    assert.equal(await button.getAttribute("data-map-key"),"finish-goal:"+id);
     await button.focus();
     await press("Enter");
     assert.ok(await dialog.isVisible());
     assert.ok(await dialog.evaluate(d => document.activeElement ===
       (d.querySelector("#goal-candidates input:enabled") || d.querySelector("#request-cancel"))));
-    assert.equal(await page.locator("#goal-list details").first().getAttribute("open"), null);
+    assert.equal(await panel.getAttribute("open"), null);
   };
   await draw();
   assert.equal(await page.locator(".goal-finish").count(), 2);
+  const other = await records(page,"E");
+  const otherSize = await other.locator(".goal-finish").evaluate(n=>
+    [n.clientWidth,n.scrollWidth,n.getBoundingClientRect().right]);
+  const unverified = await records(page,"C");
+  const badge = await unverified.locator("summary .purpose-verdict.unverified").evaluate(n=>{
+    const {width,height}=n.getBoundingClientRect();
+    return {width,height,font:getComputedStyle(n).fontSize};
+  });
+  assert.ok(badge.width && badge.height);
+  await records(page,"A");
   assert.equal(await button.innerText(), "片付け");
   const layout = await button.evaluate(el => {
     const met = el.previousElementSibling;
-    const unverified = document.querySelector("#goal-list summary .purpose-verdict.unverified");
     const measure = n => {
       const {top, bottom, x, width, height} = n.getBoundingClientRect();
       return {top, bottom, center:x + width / 2, width, height, font:getComputedStyle(n).fontSize};
     };
-    return {met:measure(met), button:measure(el), badge:measure(unverified),
+    return {met:measure(met), button:measure(el),
       label:met.textContent, ink:getComputedStyle(el).color, accent:getComputedStyle(met).color};
   });
+  layout.badge=badge;
   assert.equal(layout.label, "達成");
   assert.ok(layout.button.top >= layout.met.bottom);
   assert.ok(Math.abs(layout.button.center - layout.met.center) < 1);
@@ -114,8 +181,9 @@ async function run(browser, width) {
   assert.match(labels[1], /ゴールB（未達）/);
   assert.match(labels[2], /ゴールC（未確認）.*ゴールD（利用結果の確認待ち）/s);
   assert.match(await page.locator("#request-help").innerText(), /未完了/);
-  const sizes = await page.locator(".goal-finish, #request-dialog, #goal-selection, #goal-selection button, #goal-candidates").evaluateAll(
+  const sizes = await page.locator(".goal-finish:visible, #request-dialog, #goal-selection, #goal-selection button:visible, #goal-candidates").evaluateAll(
     nodes => nodes.map(n => [n.clientWidth,n.scrollWidth,n.getBoundingClientRect().right]));
+  sizes.push(otherSize);
   assert.ok(sizes.every(([w,scroll,right]) => w && scroll <= w && right <= width));
   console.log(width, sizes, labels, await page.locator("#goal-count").innerText());
   assert.ok(await checks.first().evaluate(n => n === document.activeElement));
@@ -182,7 +250,7 @@ async function run(browser, width) {
     const changed = structuredClone(snapshot);
     change(changed);
     const invalidatesCard = !changed.can_request || changed.operator.ready[0].card_ref !== workers[0].card_ref;
-    if (invalidatesCard) await normal.check();
+    if (invalidatesCard) await selectNormal();
     await open();
     await all.click();
     await filter.click();
@@ -191,7 +259,7 @@ async function run(browser, width) {
     assert.ok(await send.isDisabled());
     await page.evaluate(() => document.querySelector("form").requestSubmit());
     await closeAndCheck();
-    if (!changed.can_request) assert.equal(await button.count(), 0);
+    if (!changed.can_request) assert.equal(await page.locator(".goal-finish").count(), 0);
     if (invalidatesCard) {
       await draw();
       assert.equal(await normal.isChecked(), false);
@@ -200,7 +268,7 @@ async function run(browser, width) {
   for (const n of [0,51]) {
     await draw({can_request:true, operator:{ready:workers,
       shared_goals:[goal("F","met",workers.slice(0,n).map((_,i) => link(i)))]}});
-    await open();
+    await open("F");
     assert.equal(await checks.count(), n);
     assert.ok(await send.isDisabled());
     console.log(width, await page.locator("#goal-count").innerText());
@@ -217,7 +285,7 @@ async function run(browser, width) {
   assert.deepEqual(await posts(), []);
   console.log(width, "cancel, stale and unavailable POST count", (await posts()).length);
   await draw();
-  await normal.check();
+  await selectNormal();
   await open();
   await clear.click();
   await all.click();
@@ -232,15 +300,38 @@ async function run(browser, width) {
   await page.evaluate(() => reply({status:202}));
   await page.locator("#request-result.accepted").waitFor({timeout:3000});
   assert.ok(await normal.isChecked());
+  await page.locator("#workers-tab").click();
+  await page.locator("#current-workers").waitFor();
   assert.match(await page.locator("#request-batch").innerText(), /1件/);
   console.log(width, "first enabled, Space, fallback cancel, close and focus return", closes);
+  assert.equal(closes,13);
   assert.deepEqual(errors, []);
   console.log(width, "cancel, stale, pending, authority, keyboard, batch preserved, POST", await posts());
+  // Both controls live in history, also when every Worker has gone.
+  for (const archived of [false, true]) {
+    const moved = {...goal("Z","met",[]), title:"達成済みの長いゴール".repeat(12),
+      archived, archive_ref:"d".repeat(64)};
+    delete moved.finish_ref;
+    await draw({can_request:true,operator:{shared_goals:[moved]}});
+    await records(page,"Z",archived);
+    const root = archived ? "#archived-goals" : "#goal-list";
+    const control = page.locator(root + " .goal-visibility");
+    assert.equal(await control.innerText(), archived ? "一覧に戻す" : "履歴へ移す");
+    assert.equal(await page.locator(".goal-finish").count(), 0);
+    const size = await control.evaluate(button => {
+      const {left,right,height}=button.getBoundingClientRect();
+      return {left,right,height,scroll:document.documentElement.scrollWidth};
+    });
+    console.log(width, root, size);
+    assert.ok(size.left>=0 && size.right<=width && size.height>=40 && size.scroll<=width);
+  }
+  assert.deepEqual(errors, []);
   await page.close();
   await sequence(browser, width);
+  await sequence(browser, width, true);
 }
 
-async function sequence(browser, width) {
+async function sequence(browser, width, archive = false) {
   const page = await browser.newPage({viewport:{width,height:680}, offline:true, serviceWorkers:"block"});
   page.setDefaultTimeout(5000);
   const errors = [];
@@ -248,9 +339,11 @@ async function sequence(browser, width) {
   await page.route("**/*", route => route.abort());
   await page.setContent(read("html").replace(/<(link|script).*$/gm, ""));
   await page.addStyleTag({content:read("css")});
-  await page.evaluate(operator => {
+  await page.evaluate(({operator, archive}) => {
     let rev = 1;
     window.posts = [];
+    window.closedDialogs = 0;
+    document.querySelector("#request-dialog").addEventListener("close",()=>window.closedDialogs++);
     window.EventSource = class extends EventTarget {
       constructor() { super(); window.stream = this; }
       close() {}
@@ -261,7 +354,16 @@ async function sequence(browser, width) {
         posts.push(data);
         const item = operator.ready.find(w => w.card_ref === data.cards[0]);
         item.card_ref += "-new";
-        item.request_status = "pending";
+        item.request_status = archive && rev === 1 ? "handled" : "pending";
+        if (archive && rev === 1) await new Promise(resolve => { window.accept = resolve; });
+        if (archive && rev === 2) {
+          operator.ready.shift();
+          operator.shared_goals.shift();
+          operator.goal_maps[0].steps=operator.goal_maps[0].steps.filter(step=>step.goal!=="A");
+          const goal = operator.shared_goals[0];
+          goal.nodes[0].links.shift();
+          goal.finish_ref = "c".repeat(64);
+        }
         item.card_action = "finish";
         rev++;
         return new Response(null,{status:202});
@@ -278,40 +380,58 @@ async function sequence(browser, width) {
       if (url.includes("history")) return Response.json({items:[]});
       throw Error("Unexpected request");
     };
-  }, {ready:workers.slice(0,4),working:[],user_confirmation:[],cao_processing:[],
+  }, {archive, operator:mapped({ready:workers.slice(0,4),working:[],user_confirmation:[],cao_processing:[],
     stopped_or_failed:[],inactive_workers:[],recently_completed:[],
     shared_goals:[goal("A","met",[link(0),link(3)]),
-      {...goal("B","met",[link(0),link(1),link(2)]),finish_ref:"b".repeat(64)}]});
+      {...goal("B","met",[link(0),link(1),link(2)]),finish_ref:"b".repeat(64)}]})});
   await page.addScriptTag({content:read("js")});
   await page.waitForFunction(() => window.stream && window.rendered === 1);
   const boxes = page.locator("#goal-candidates input");
   const send = page.locator("#request-send");
   for (const i of [0,1,2]) {
-    await page.locator(".goal-finish").nth(i ? 1 : 0).press("Enter");
+    const id=i ? "B" : "A";
+    const panel=await records(page,id);
+    const trigger=panel.locator(".goal-finish");
+    await trigger.press("Enter");
+    await page.locator("#request-dialog").waitFor();
+    assert.ok(await panel.evaluate(n=>n.open));
     await page.locator("#goal-clear").click();
     await boxes.nth(i).check();
     if (i) {
       assert.ok(await send.isDisabled());
+      if (archive && i === 1) {
+        assert.match(await page.locator("#goal-count").innerText(), /送信中/);
+        await page.evaluate(() => window.accept());
+        await page.waitForFunction(() => !!window.resumeRead);
+        assert.match(await page.locator("#goal-candidates").innerText(), /受付済み/);
+      }
+      const chosen = await boxes.nth(i).elementHandle();
       assert.match(await page.locator("#goal-count").innerText(), /更新中/);
       await page.evaluate(() => {window.resumeRead(); window.resumeRead = null;});
       await page.waitForFunction(n => window.rendered === n, i+1);
       console.log(width, "step", i+1, await page.locator("#goal-count").innerText(),
         "disabled", await send.isDisabled());
-      assert.deepEqual(await boxes.evaluateAll(ns=>ns.map(n=>n.disabled)),[0,1,2].map(j=>j<i));
+      assert.ok(await chosen.evaluate(n => n.isConnected && n.checked && !n.disabled));
+      const indices = archive && i === 2 ? [1,2] : [0,1,2];
+      assert.deepEqual(await boxes.evaluateAll(ns=>ns.map(n=>n.disabled)), indices.map(j=>j<i));
+      if (archive && i === 1) assert.match(await page.locator("#goal-candidates").innerText(), /CAO処理済み/);
     }
     assert.ok(await send.isEnabled());
     await send.press("Enter");
-    await page.waitForFunction(() => !!window.resumeRead);
+    await returned(page,id,i+1);
+    if (archive && !i) await page.waitForFunction(() => !!window.accept);
+    else await page.waitForFunction(() => !!window.resumeRead);
   }
   assert.deepEqual(await page.evaluate(()=>posts),[0,1,2].map(i=>({
-    action:"finish",cards:["card-"+i],comment:"",goal_finish_ref:(i?"b":"a").repeat(64)})));
+    action:"finish",cards:["card-"+i],comment:"",goal_finish_ref:(archive && i === 2 ? "c" : i ? "b" : "a").repeat(64)})));
   await page.evaluate(()=>window.resumeRead());
   await page.waitForFunction(()=>window.rendered===4);
   assert.deepEqual(errors,[]);
-  console.log(width, "A to B to B without reload, pending 3, one mock POST per target");
+  console.log(width, "A to B to B, one mock POST per target", archive ? "handled then removed" : "pending");
   await page.close();
 }
 
+export { mapped };
 export default run;
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) (async () => {
   const { chromium } = process.env.PW

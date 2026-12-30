@@ -5,6 +5,7 @@ import vm from "node:vm";
 class Element {
   constructor(tag = "div") {
     this.tagName = tag;
+    this.style = {};
     this.children = [];
     this.attributes = new Map();
     this.textContent = "";
@@ -38,6 +39,7 @@ let now = 0;
 let timerId = 0;
 const timers = new Map();
 const clock = {
+  scrollTo({top}) { this.scrollY = top; },
   setTimeout(callback, delay) { timers.set(++timerId, { callback, due: now + delay }); return timerId; },
   clearTimeout(id) { timers.delete(id); },
 };
@@ -51,7 +53,7 @@ const source = fs.readFileSync(process.argv[2], "utf8");
 const sandbox = { navigator: { platform: "MacIntel", maxTouchPoints: 0 }, document, fetch, AbortController, URLSearchParams, Intl,
   window: clock, testAPI: null };
 vm.runInNewContext(source.slice(0, source.lastIndexOf("  (async () => {")) +
-  "globalThis.testAPI = { state, appendWork, workerCard, renderSnapshot, selectHistoryWork, loadWorkIndex, renderWorkIndex, fetchWithDeadline }; })();", sandbox);
+  "globalThis.testAPI = { route, state, appendWork, workerCard, renderSnapshot, selectHistoryWork, loadWorkIndex, renderWorkIndex, fetchWithDeadline }; })();", sandbox);
 const api = sandbox.testAPI;
 const text = (node, visible = false) => node.hidden && visible ? "" : [node.textContent,
   ...(visible && node.tagName === "details" && !node.open ? node.children.slice(0, 1) : node.children)
@@ -76,6 +78,7 @@ assert.match(text(container), /Keep the service reliable/);
 const idleWorker = api.workerCard({ worker_label: "Reliability Worker", purpose_text: work.purpose_text,
   purpose_status: "defined", current_work_items: [] });
 assert.match(text(idleWorker), /業務の目的/);
+assert.match(text(idleWorker), /現在の作業なし · 登録された予定なし/);
 assert.match(text(idleWorker), /Keep the service reliable/);
 const purposeItem = {
   worker_label: "Offline editor", purpose_text: "Original contract",
@@ -87,7 +90,14 @@ const purposeItem = {
     next_decision: "Investigate the gap"},
 };
 const purposeCard = api.workerCard(purposeItem);
-assert.match(text(purposeCard, true), /大目的.*Keep edits.*到達状態.*達成条件.*1 \/ 3 達成.*未達.*Offline edits.*達成.*Deletion.*未確認.*Notifications.*残課題と次の判断.*Investigate the gap/s);
+const surface = find(purposeCard, n => n.className === "worker-details");
+assert.match(text(purposeCard, true), /Offline editor.*1 \/ 3 達成/s);
+assert.doesNotMatch(text(purposeCard, true), /大目的|Keep edits|Offline edits|Original contract/);
+assert.match(text(idleWorker, true), /達成数不明/);
+assert.doesNotMatch(text(idleWorker, true), /0 \/ 0|Keep the service/);
+surface.open = true;
+surface.ontoggle();
+assert.match(text(purposeCard, true), /大目的.*Keep edits.*到達状態.*達成条件.*未達.*Offline edits.*達成.*Deletion.*未確認.*Notifications.*残課題と次の判断.*Investigate the gap/s);
 assert.doesNotMatch(text(purposeCard, true), /Replay|Original contract/);
 const firstCondition = find(purposeCard, n => n.className === "purpose-condition");
 firstCondition.open = true;
@@ -200,7 +210,7 @@ for (const status of ["worker_busy", "ready", "assigned", "assigned_busy", "pend
 }
 console.log("Reading, pagination, selection races and native session availability passed.");
 
-sandbox.Option = class { constructor(label, value) { this.label = label; this.value = value; } };
+sandbox.Option = class extends Element { constructor(label, value) { super(); this.label = label; this.value = value; } };
 const card = { worker_label:"Sample", card_ref:"a".repeat(64), current_work_items:[] };
 const draw = (group, item) => api.renderSnapshot({can_request:true, operator:{[group]:[item]}});
 const node = id => document.getElementById(id);
@@ -209,7 +219,7 @@ function checkGroups(populated = "") {
     const hasCard = id === populated;
     assert.equal(node(id + "-link").hidden, false, id);
     assert.equal(node(id + "-count").textContent, hasCard ? "1" : "0", id);
-    assert.equal(node(id + "-section").hidden, !hasCard, id);
+    assert.equal(node(id + "-section").hidden, false, id);
     assert.equal(node(id + "-link").getAttribute("href"), hasCard ? "#" + id + "-section" : undefined, id);
   }
   assert.equal(node("empty-current").hidden, Boolean(populated));
@@ -221,9 +231,8 @@ checkGroups("working");
 node("request-dialog").showModal = () => {};
 node("request-dialog").close = () => {};
 const before = requests.length;
-const waitButton = find(node("working"), el => el.className === "request-wait");
-assert.equal(waitButton.textContent, "待機");
-assert.equal(waitButton.getAttribute("aria-label"), "Sample 待機");
+const moveSelect = find(node("working"), el => el.className === "move-worker");
+assert.match(moveSelect.getAttribute("aria-label"),/Sample.*移動先/);
 node("working").children[0].ondragstart({dataTransfer:{setData(){}}});
 node("ready-link").ondrop({preventDefault(){}});
 assert.equal(node("request-choice").value, "wait");
@@ -256,10 +265,8 @@ node("working-link").ondrop({preventDefault() {}});
 assert.equal(node("working-link").getAttribute("data-drop"), undefined);
 assert.equal(node("request-choice").value, "start");
 node("request-cancel").onclick();
-find(readyCard, el => el.className === "request-finish").onclick();
-assert.equal(node("request-send").textContent, "クローズを依頼");
-assert.equal(node("request-send").className, "finish");
-assert.match(node("request-help").textContent, /未完了/);
+assert.ok(!find(readyCard, el => el.className === "request-finish"));
+node("request-batch").onclick();
 node("request-choice").value = "comment";
 node("request-choice").onchange();
 assert.equal(node("request-note").required, true);
@@ -292,7 +299,7 @@ for (const [source, target, action] of [["ready","working","start"],["working","
   first.onchange();
   const last = rows.at(-1);
   const zone = node(target + "-drop");
-  assert.equal(node(target + "-section").hidden, true);
+  assert.equal(node(target + "-section").hidden, false);
   drag(last);
   assert.equal(board.getAttribute("data-dragging"), "true");
   zone.ondragover({preventDefault(){}});
@@ -308,7 +315,7 @@ for (const [source, target, action] of [["ready","working","start"],["working","
   assert.equal(node(source).children.at(-1), last);
   assert.equal(node(target).children.length, 0);
   node("request-cancel").onclick();
-  find(last, el => el.className === "request-" + action).onclick();
+  const menu=find(last,el=>el.className==="move-worker");menu.value=action;menu.onchange();
   assert.equal(node("request-choice").value, action);
   assert.equal(node("request-names").textContent, "Worker 40");
   node("request-cancel").onclick();
@@ -329,7 +336,7 @@ for (const id of ["cao-processing", "user-confirmation", "stopped-or-failed"]) {
 api.renderSnapshot({can_request:true, operator:{}});
 checkGroups();
 
-if (process.argv[3] === "--projects") {
+if (["--scale", "--projects", "--map", "--products", "--mixed", "--roots", "--map-history", "--legacy-root"].includes(process.argv[3])) {
   const [view, detached] = JSON.parse(fs.readFileSync(0, "utf8"));
   Element.prototype.focus = function () { document.activeElement = this; };
   Element.prototype.scrollIntoView = function () { document.scrolled = this; };
@@ -348,45 +355,34 @@ if (process.argv[3] === "--projects") {
     disconnect() { for (const [el, cb] of observers) if (cb === this.callback) observers.delete(el); }
   };
   const projects = () => node("project-list").children;
+  const popup = node("goal-popup");
+  popup.showModal = () => { popup.open=true; };
+  popup.close = () => { popup.open=false; };
   const goals = () => node("goal-list").children;
   const open = el => { el.open = true; el.ontoggle(); };
+  const requestsFor = panel => find(panel, el => el.getAttribute("data-reading-key")?.startsWith("requests:"));
   const go = el => {
+    const branch=el.getAttribute("aria-haspopup")==="dialog";
+    const before=document.scrolled;
     el.onclick();
-    assert.equal(document.activeElement, document.scrolled);
+    if (branch) {
+      assert.ok(popup.open);
+      assert.equal(document.scrolled,before);
+      assert.doesNotMatch(text(popup,true),/この目標の依頼|貢献先と経路|過去の担当あり/);
+      if (process.argv[3]==="--projects") {
+        assert.match(text(popup,true),/所属確認待ち/);
+        assert.ok(!find(popup,e=>e.getAttribute("data-map-key")?.startsWith("assignee:")));
+      }
+      const records=find(popup,e=>e.id==="popup-title");
+      records.isConnected=true;
+      records.onclick();
+      assert.ok(!popup.open);
+      return document.activeElement;
+    }
+    if (el.textContent!=="関係図のこの枝に戻る") assert.equal(document.activeElement, document.scrolled);
     return document.activeElement;
   };
   api.renderSnapshot({operator:view});
-  assert.deepEqual(projects().map(p => p.children[0].textContent), ["Alpha · 2人", "Beta · 1人", "未分類 · 1人"]);
-  for (const panel of projects()) open(panel);
-  const [alpha, beta, other] = projects();
-  assert.match(text(alpha, true), /8101.*作業中.*8102.*待機・再開可能/s);
-  assert.doesNotMatch(text(alpha), /8103|8104/);
-  assert.match(text(beta, true), /8103/);
-  assert.match(text(other, true), /8104/);
-  const current = go(alpha.children[1]);
-  assert.equal(current, node("working").children[0]);
-  assert.match(text(current, true), /99.95 percent/);
-  assert.equal(go(alpha.children[2]), node("ready").children[0]);
-  assert.equal(node("working-link").getAttribute("href"), "#working-section");
-  const goal = goals()[0];
-  assert.equal(goal.open, false);
-  assert.equal(goal.children[0].children[0].textContent, "Alpha");
-  assert.match(text(goal, true), /関係図を開く/);
-  open(goal);
-  const boxes = goal.children.filter(c => c.className === "map-node");
-  const saved = view.shared_goals[0];
-  const statuses = {met:"達成", unmet:"未達", unverified:"未確認"};
-  assert.equal(goal.children[0].children[1].textContent, saved.title);
-  assert.equal(goal.children[0].children[2].textContent, statuses[saved.status]);
-  assert.equal(go(goal.children[1]), boxes[saved.root - 1]);
-  assert.equal(boxes.length, 8);
-  boxes.forEach((box, i) => {
-    const record = saved.nodes[i];
-    assert.ok(text(box, true).includes(record.title));
-    assert.equal(box.children[1].textContent, statuses[record.status]);
-    assert.deepEqual(box.children[2].children.map(go), record.inputs.map(n => boxes[n - 1]));
-    if (i) assert.match(text(box, true), /未割当/);
-  });
   // Supply layout rectangles to the real ResizeObserver callback without a browser.
   function compareDiagram(panel, records, width) {
     const canvas = find(panel, el => el.className === "goal-canvas");
@@ -432,6 +428,543 @@ if (process.argv[3] === "--projects") {
     console.log("Synthetic width", width, "canvas", extent, "edges", expected.join(","));
     return buttons;
   }
+  if (process.argv[3] === "--scale") {
+    const card=node("goal-maps"), inbox=node("goal-unplaced");
+    const board=view.goal_maps.find(m=>m.project_label);
+    const all=(el,pred)=>[...(pred(el)?[el]:[]),...el.children.flatMap(c=>all(c,pred))];
+    const workButtons=()=>all(inbox,e=>e.getAttribute("data-map-key")?.startsWith("map-work:"));
+    console.log("initial nodes",board.steps.length,"SVG edges",all(card,e=>e.tagName==="path").length,
+      "pending",view.goal_maps.find(m=>!m.project_label).instructions.length,"mounted Work buttons",workButtons().length);
+    assert.equal(workButtons().length,0);
+    assert.equal(card.children.length,1);
+    assert.equal(goals().filter(g=>!g.hidden).length,0);
+    assert.match(text(inbox,true),/未整理 4501件/);
+    const grid=find(card,e=>e.className==="branch-grid");
+    const id=e=>e.getAttribute("data-map-key").split(":")[1];
+    const cells=grid.children.slice(0,-1);
+    const buttons=cells.filter(b=>b.tagName==="button");
+    const paths=grid.children.at(-1).children;
+    const byRef=new Map(buttons.map(b=>[id(b),b]));
+    assert.equal(byRef.size,17);
+    assert.equal(buttons.length,17);
+    const steps=new Map(board.steps.map(s=>[s.goal,s]));
+    const edges=s=>s.parent?[s,...s.additional_parents]:[];
+    const count=board.steps.flatMap(edges).length;
+    assert.equal(paths.length,count);
+    const rank=b=>Number(b.style.gridRow);
+    const column=b=>parseInt(b.style.gridColumn);
+    const root=buttons[0];
+    assert.equal(rank(root),1);
+    assert.equal(Math.max(...buttons.map(rank)),4);
+    for(const b of buttons) {
+      const step=steps.get(id(b));
+      assert.equal(rank(b),1+Math.max(0,...edges(step).map(e=>rank(byRef.get(e.parent)))));
+      assert.ok(text(b).includes(view.shared_goals.find(g=>g.display_ref===id(b)).title));
+    }
+    for(const b of cells) for(const c of cells) if(b!==c && rank(b)===rank(c))
+      assert.ok(Math.abs(column(b)-column(c))>=2);
+    const long=Math.max(...buttons.map(b=>text(b).length));
+    assert.ok(long>200);
+    assert.doesNotMatch(text(card,true),/未整理|案件未指定|依頼|[a-f0-9]{8}/);
+    assert.ok(!buttons.some(b=>text(b,true).includes(id(b).slice(0,8))));
+    const port=find(card,e=>e.className==="branch-viewport");
+    const zoom=label=>find(card,e=>e.textContent===label).onclick();
+    for(const width of [320,1024,375]) {
+      const w=Math.min(272,Math.max(176,width*.5+16));
+      const height=b=>70+Math.ceil(text(b).length / Math.floor(w/16))*22;
+      const rows=Array.from({length:4},(_,i)=>Math.max(...buttons.filter(b=>rank(b)===i+1).map(height)));
+      const origin={left:width===320?-190:8,top:67};
+      Object.assign(port,{clientWidth:width,clientHeight:460,scrollLeft:0,scrollTop:0});
+      Object.assign(grid,{offsetWidth:(Math.max(...cells.map(column))+1)*(w+16)/2-16,
+        offsetHeight:rows.reduce((a,b)=>a+b)+240});
+      const z=()=>Number(grid.style.zoom);
+      grid.getBoundingClientRect=()=>({...origin,width:grid.offsetWidth*z()});
+      for(const b of cells) {
+        const x=(column(b)-1)*(w+16)/2, y=rows.slice(0,rank(b)-1).reduce((a,r)=>a+r+80,0);
+        b.getBoundingClientRect=()=>({left:origin.left+x*z(),top:origin.top+y*z(),height:rows[rank(b)-1]*z(),width:w*z()});
+      }
+      observers.get(grid)();
+      const original=z();
+      zoom("縮小");assert.ok(z()<original);
+      zoom("拡大");assert.equal(z(),original);
+      zoom("全体表示");assert.ok(grid.offsetWidth*z()<=width && grid.offsetHeight*z()<=460);
+      const targets=new Set(), ports=new Map(), lanes=new Set();
+      const arrivals=new Map();
+      for(const path of paths) {
+        const child=path.getAttribute("data-child"),parent=path.getAttribute("data-parent");
+        const rel=edges(steps.get(child)).find(e=>e.parent===parent).relation;
+        assert.equal(path.getAttribute("data-relation"),rel);
+        targets.add(parent+child);
+        const a=byRef.get(parent),b=byRef.get(child);
+        const d=path.getAttribute("d");
+        assert.match(d,/ m -5 -8 l 5 8 5 -8$/);
+        const segments=d.split(" m ")[0].split(" L ");
+        assert.equal(segments.length,rank(b)-rank(a));
+        let source=a;
+        segments.forEach((segment,j)=>{
+          const [x,y,c1,y1,c2,y2,end,mid]=segment.replace(/^M /,"").split(" C ").join(" ").split(" ").map(Number);
+          const onPort=(el,x,y,top)=>{
+            const box=el.getBoundingClientRect();
+            return x*z()+origin.left>box.left && x*z()+origin.left<box.left+box.width &&
+              Math.abs(y*z()+origin.top-box.top-(top?0:box.height))<.01;
+          };
+          assert.ok(onPort(source,x,y,false));
+          assert.ok(y<y1 && y1<y2 && y2<mid && x===c1 && end===c2);
+          const target=j===segments.length-1?b:cells.find(c=>c.className==="edge-lane" && onPort(c,end,mid+2,true));
+          assert.ok(target && onPort(target,end,mid+2,true));
+          if(target!==b) {assert.ok(!lanes.has(target));lanes.add(target);}
+          else {
+            if (!arrivals.has(child)) arrivals.set(child,[]);
+            arrivals.get(child).push({end,rel});
+          }
+          if(!ports.has(source)) ports.set(source,[]);
+          ports.get(source).push([x,end]);
+          source=target;
+        });
+      }
+      for(const group of ports.values()) {
+        group.sort((a,b)=>a[0]-b[0]);
+        group.slice(1).forEach(([x,end],i)=>assert.ok(group[i][0]<x && group[i][1]<end));
+      }
+      const names={requires:"必要",supports:"支援",alternative:"代替"};
+      let reordered=false;
+      for (const [child, tips] of arrivals) {
+        if(tips.length<2) continue;
+        tips.sort((a,b)=>a.end-b.end);
+        assert.ok(tips.slice(1).every((tip,i)=>tip.end>tips[i].end));
+        const expected=tips.map(t=>names[t.rel]);
+        const registered=edges(steps.get(child)).map(e=>names[e.relation]);
+        const strip=find(byRef.get(child),e=>e.className==="join-labels");
+        const shown=strip.children.map(el=>el.textContent);
+        if(registered.join()!==expected.join()) reordered=true;
+        console.log("join",width,"registered",registered.join(),"arrow tips",expected.join(),"shown",shown.join());
+        assert.deepEqual(shown,expected);
+        const box=byRef.get(child).getBoundingClientRect();
+        strip.children.forEach((label,i)=>{
+          const center=box.left+box.width*parseFloat(label.style.left)/100;
+          assert.ok(Math.abs(center-origin.left-tips[i].end*z())<.01);
+        });
+      }
+      if(count>16) assert.ok(reordered,"exercise reversed parent order");
+      assert.equal(targets.size,count);
+      assert.equal(lanes.size,cells.length-buttons.length);
+      console.log("synthetic",width,"4 levels, edges",count,"reserved bypass cells",lanes.size,"fit",z(),"longest",long);
+    }
+    const leaf=buttons.find(b=>rank(b)===4 && edges(steps.get(id(b))).length>1) || buttons.find(b=>rank(b)===4);
+    const selected=go(leaf);
+    const trail=new Set();
+    function visit(ref) {
+      if(trail.has(ref)) return;
+      trail.add(ref);
+      edges(steps.get(ref)).forEach(e=>visit(e.parent));
+    }
+    visit(id(leaf));
+    assert.deepEqual(new Set(buttons.filter(b=>b.getAttribute("data-trail")==="true").map(id)),trail);
+    assert.equal(paths.filter(p=>p.getAttribute("data-trail")==="true").length,[...trail].flatMap(ref=>edges(steps.get(ref))).length);
+    const panel=goals().find(g=>g.children[0]===selected);
+    assert.match(text(panel,true),/貢献先と経路/);
+    if(count>16) assert.match(text(panel,true),/代替/);
+    assert.equal(go(find(panel,e=>e.textContent==="関係図のこの枝に戻る")),leaf);
+    leaf.onkeydown({key:"ArrowUp",preventDefault(){}});
+    assert.equal(document.activeElement,byRef.get(steps.get(id(leaf)).parent));
+    // Same graph and old inbox, plus a public Worker label without any map row.
+    const mixed=structuredClone(view);
+    const other=board.project_label+"別";
+    const names=[other,other,board.project_label,"未分類","案件未指定","所属不明","  ",null,"Unknown"];
+    mixed.ready.push(...names.map((project_label,i)=>({
+      display_ref:(7100+i).toString(16).padStart(64,"0"),worker_label:"匿名"+i,
+      current_work_items:[],project_label
+    })));
+    assert.ok(!mixed.goal_maps.some(m=>m.project_label===other));
+    const pristine=JSON.stringify(mixed);
+    const select=node("map-project"),empty=node("map-empty");
+    const labels=()=>select.children.map(o=>o.textContent);
+    const z=()=>Number(grid.style.zoom), beforeZoom=z();
+    port.scrollLeft=59;port.scrollTop=87;
+    api.renderSnapshot({operator:mixed});
+    console.log("Worker-only",other,"map rows 0, options",labels().join(","));
+    assert.deepEqual(labels(),[board.project_label,other]);
+    const choose=name=>{
+      select.value=select.children.find(o=>o.textContent===name).value;
+      select.onchange();
+    };
+    choose(other);
+    for(let i=0;i<2;i++) {
+      if(i) api.renderSnapshot({operator:structuredClone(mixed)});
+      assert.equal(empty.hidden,false);
+      assert.ok(text(empty,true).includes(other));
+      assert.match(text(empty,true),/全体ゴール未設定/);
+      assert.equal(node("overall-goals").hidden,true);
+      assert.equal(text(card,true).trim(),"");
+      assert.equal(workButtons().length,0);
+      assert.equal(card.children.length,1);
+    }
+    assert.equal(JSON.stringify(mixed),pristine);
+    choose(board.project_label);
+    assert.equal(empty.hidden,true);
+    assert.equal(node("overall-goals").hidden,false);
+    assert.equal(find(card,n=>n.className==="branch-grid"),grid);
+    assert.ok(text(card,true).includes(view.shared_goals.find(g=>g.display_ref===id(leaf)).title));
+    assert.equal(leaf.getAttribute("aria-pressed"),"true");
+    assert.deepEqual([z(),port.scrollLeft,port.scrollTop],[beforeZoom,59,87]);
+    assert.equal(paths.length,count);
+    console.log("Unconfigured after refresh, 0 mounted requests, returned to",board.project_label,
+      "same selected node, zoom",z(),"offsets 59/87, edges",count);
+    const browser=requestsFor(inbox);
+    open(browser);
+    assert.equal(workButtons().length,20);
+    const input=find(browser,e=>e.tagName==="input");
+    input.value="検索対象";
+    input.oninput();
+    assert.match(text(browser,true),/1–20 \/ 26件/);
+    find(browser,e=>e.textContent==="次の20件").onclick();
+    assert.equal(workButtons().length,6);
+    api.renderSnapshot({operator:structuredClone(view)});
+    const item=workButtons().at(-1);
+    const ref=detached.work.history_reference;
+    assert.equal(item.getAttribute("data-map-key"),"map-work:"+ref);
+    clock.location={hash:"#history-page"};
+    const stack=[];
+    clock.history={replaceState(state){this.state=state;},pushState(state,_,hash){
+      stack.push([this.state,clock.location.hash]);this.state=state;clock.location.hash=hash;}};
+    item.onclick();
+    assert.equal(clock.location.hash,"#work-reader/"+ref);
+    assert.equal(node("history-page").hidden,false);
+    assert.ok(requests.at(-1).url.includes(ref));
+    respond(requests.at(-1),detached);
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.match(text(node("reader-content")),/旧依頼 検索対象/);
+    [clock.history.state,clock.location.hash]=stack.pop();
+    item.getClientRects=()=>[1];
+    api.route();
+    assert.equal(document.activeElement,item);
+    assert.equal(node("history-page").hidden,false);
+    assert.equal(input.value,"検索対象");
+    assert.match(text(browser,true),/21–26 \/ 26件/);
+    const noMaps={...mixed,goal_maps:[],shared_goals:[]};
+    api.renderSnapshot({operator:noMaps});
+    assert.equal(node("shared-goals").hidden,false);
+    assert.equal(node("overall-goals").hidden,true);
+    assert.equal(card.children.length,0);
+    choose(other);
+    assert.match(text(empty,true),/全体ゴール未設定/);
+    assert.equal(node("goal-inbox").hidden,true);
+    api.renderSnapshot({operator:{ready:[{worker_label:"匿名",current_work_items:[]}]}});
+    assert.equal(node("shared-goals").hidden,true);
+    assert.equal(select.children.length,0);
+    console.log("Zero map rows: named Worker project selectable, unnamed alone hides picker.");
+    console.log("Selected path and return passed. 4501 → 26 matches → second page → exact retained Work → same filter, page and focus.");
+
+    // A scroll changes both DOMRects. Check the first draw before any zoom or second observer tick.
+    const errors=[];
+    for (const [width,center] of [[320,901],[1024,1088]]) {
+      api.renderSnapshot({operator:noMaps});
+      api.renderSnapshot({operator:view});
+      const changed=structuredClone(view);
+      changed.shared_goals[0].title+=" 更新";
+      for (const phase of ["center","restore"]) {
+        if (phase==="restore") api.renderSnapshot({operator:changed});
+        const viewport=find(card,e=>e.className==="branch-viewport");
+        const canvas=find(card,e=>e.className==="branch-grid");
+        const span=width+2*center;
+        // Before layout, saved scroll writes can be clamped to zero.
+        Object.assign(viewport,{clientWidth:width,scrollLeft:0,scrollTop:0});
+        canvas.offsetWidth=span;
+        assert.equal(Number(canvas.style.zoom),1);
+        canvas.getBoundingClientRect=()=>({left:8-viewport.scrollLeft,top:67-viewport.scrollTop,width:span});
+        const boxes=canvas.children.slice(0,-1);
+        const unit=span/(Math.max(...boxes.map(column))+1);
+        for(const b of boxes) b.getBoundingClientRect=()=>({
+          left:8-viewport.scrollLeft+(column(b)-1)*unit,top:67-viewport.scrollTop+rank(b)*150,
+          width:2*unit-16,height:90
+        });
+        observers.get(canvas)();
+        assert.deepEqual([viewport.scrollLeft,viewport.scrollTop],phase==="center"?[center,0]:[317,129]);
+        const origin=canvas.getBoundingClientRect();
+        const lines=canvas.children.at(-1).children;
+        assert.equal(lines.length,count);
+        const offsets=[];
+        for(const line of lines) {
+          const start=boxes.find(b=>b.tagName==="button" && id(b)===line.getAttribute("data-parent"));
+          const end=boxes.find(b=>b.tagName==="button" && id(b)===line.getAttribute("data-child"));
+          const d=line.getAttribute("d").split(" m ")[0].split(" ");
+          const a=start.getBoundingClientRect(), b=end.getBoundingClientRect();
+          const x=origin.left+Number(d[1]), tip=origin.left+Number(d.at(-2));
+          if(!(x>a.left && x<a.left+a.width && tip>b.left && tip<b.left+b.width &&
+              origin.top+Number(d[2])===a.top+a.height && origin.top+Number(d.at(-1))+2===b.top))
+            errors.push([width,phase,"endpoint"]);
+          const strip=find(end,e=>e.className==="join-labels");
+          if(strip) {
+            const name={requires:"必要",supports:"支援",alternative:"代替"}[line.getAttribute("data-relation")];
+            const label=strip.children.find(el=>el.textContent===name);
+            offsets.push(Math.abs(b.left+b.width*parseFloat(label.style.left)/100-tip));
+          }
+        }
+        const gap=Math.max(0,...offsets);
+        console.log(width,phase,"edges",count,"endpoint errors",errors.filter(e=>e[0]===width && e[1]===phase).length,
+          "join labels",offsets.length,"max dx",gap);
+        if(count>16) assert.equal(offsets.length,3);
+        if(!(gap<.01)) errors.push([width,phase,"label"]);
+        viewport.scrollLeft=317;
+        viewport.scrollTop=129;
+      }
+    }
+    assert.deepEqual(errors,[]);
+  } else if (process.argv[3] === "--legacy-root") {
+    for (const snapshot of [view,...detached]) {
+      if(popup.open) popup.oncancel({preventDefault(){}});
+      api.renderSnapshot({operator:snapshot});
+      assert.equal(node("goal-maps").children.length,0);
+      assert.ok(node("overall-goals").hidden);
+      const inbox=node("goal-unplaced");
+      assert.doesNotMatch(text(inbox),/全体ゴール/);
+      const legacy=inbox.children.find(el => el.children[0].textContent.startsWith("案件未指定"));
+      open(find(legacy, el => el.getAttribute("data-reading-key")?.startsWith("outside:")));
+      const target=snapshot.goal_maps.flatMap(m=>m.instructions).find(i=>i.title==="Existing");
+      const linked = find(legacy, el => el.getAttribute("data-map-key")==="branch:"+target.goal);
+      go(linked);
+      const current = goals().find(g => g.open);
+      open(requestsFor(current));
+      assert.match(text(current,true), /Existing/);
+      assert.match(text(legacy,true), /旧目標/);
+    }
+    console.log("DOM previous snapshot and migrated snapshots: no overall goal, old individual goal and instruction retained.");
+  } else if (process.argv[3] === "--map-history") {
+    for (const [i,snapshot] of [view,...detached].entries()) {
+      if(popup.open) popup.oncancel({preventDefault(){}});
+      api.renderSnapshot({operator:snapshot,can_request:true});
+      const history = i === 1 || i === 2;
+      const past = node("archived-goals").children;
+      assert.equal(past.length, Number(history));
+      assert.equal(goals().length, snapshot.shared_goals.length - past.length);
+      const maps = node("goal-maps");
+      assert.equal(maps.children.length,2);
+      const lookup = key => find(maps, el => el.getAttribute("data-map-key") === key);
+      for (const board of snapshot.goal_maps) {
+        node("map-project").value=board.display_ref;
+        node("map-project").onchange();
+        assert.equal(maps.children.filter(c=>!c.hidden).length,1);
+        const a = board.project_label === "製品A";
+        const item = board.instructions[0];
+        for (const step of board.steps) {
+          const id = step.goal;
+          const moved = history && a && id === item.goal;
+          const record = snapshot.shared_goals.find(g => g.display_ref === id);
+          const link = lookup("history-goal:" + id);
+          const normal = lookup("branch:" + id);
+          assert.equal(Boolean(link), moved);
+          assert.equal(Boolean(normal), !moved);
+          const heading = go(link || normal);
+          const panel = (moved ? past : goals()).find(g => g.children[0] === heading);
+          assert.ok(panel.open && !panel.hidden);
+          assert.ok(text(heading).includes(board.project_label));
+          assert.equal(Boolean(find(panel,e => e.className === "goal-visibility")),a && id === item.goal);
+          if (id !== item.goal) continue;
+          if (a) {
+            assert.ok(!find(panel,e => e.className === "goal-finish"));
+            assert.ok(!text(panel,true).includes("受付担当"));
+            if (moved) {
+              assert.ok(!goals().some(g => !g.hidden));
+              assert.match(text(panel,true),/貢献先と経路.*製品Aの入場確認.*必要/);
+              open(requestsFor(panel));
+              assert.ok(find(panel,e => e.getAttribute("data-map-key") === "map-work:" + item.display_ref));
+              assert.match(text(panel),/依頼A/);
+            }
+            for (const width of [320,1024]) compareDiagram(panel,record,width);
+          } else {
+            assert.ok(text(panel,true).includes("受付担当"));
+            assert.ok(!text(panel,true).includes("依頼A"));
+          }
+        }
+      }
+      console.log("DOM phase", i, "active", goals().length, "history", past.length, "roots protected, A and B independent");
+    }
+  } else if (process.argv[3] === "--roots") {
+    const outcomes = [null,null,"最初の入場だけが成功する",null,"二重入場を防ぐ"];
+    [view,...detached].forEach((snapshot,i) => {
+      if(popup.open) popup.oncancel({preventDefault(){}});
+      api.renderSnapshot({operator:snapshot});
+      const roots = node("goal-maps");
+      const inbox = node("goal-unplaced");
+      assert.equal(roots.children.length, outcomes[i] ? 1 : 0);
+      assert.equal(node("overall-goals").hidden,!outcomes[i]);
+      if (!outcomes[i] && snapshot.goal_maps.some(m=>m.project_label)) {
+        assert.equal(node("shared-goals").hidden,false);
+        assert.match(text(node("map-empty")),/全体ゴール未設定/);
+      }
+      assert.doesNotMatch(text(inbox), /全体ゴール/);
+      open(requestsFor(inbox));
+      assert.match(text(inbox,true), /未整理 · Independent/);
+      assert.match(text(inbox), /未定/);
+      if (outcomes[i]) {
+        const choose=node("map-project");
+        const select=name=>{
+          choose.value=choose.children.find(x=>x.textContent===name).value;
+          choose.onchange();
+        };
+        select("登録のみ");
+        assert.ok(roots.children.every(c=>c.hidden));
+        assert.match(text(node("map-empty")),/登録のみ.*全体ゴール未設定/);
+        select("入場管理");
+        assert.equal(roots.children[0].hidden,false);
+        assert.ok(text(roots,true).includes(outcomes[i]));
+        assert.match(text(roots,true), /入場管理/);
+        assert.doesNotMatch(text(roots), /案件未指定|所属不明|未分類/);
+      }
+      console.log("DOM", i, "roots",roots.children.length,outcomes[i] || "none","pending Work and individual goal retained");
+    });
+  } else if (process.argv[3] === "--mixed") {
+    for (const [snapshot, source] of [[view,"指示時の関連"],[detached,"CAO指定"]]) {
+      if(popup.open) popup.oncancel({preventDefault(){}});
+      api.renderSnapshot({operator:snapshot});
+      const cards = node("goal-maps").children;
+      const legacy = node("goal-unplaced").children.find(c => c.children[0].textContent.startsWith("案件未指定"));
+      assert.equal(cards.length,1);
+      assert.doesNotMatch(text(legacy), /全体ゴール/);
+      const product = cards.find(c => c.children[0].textContent.startsWith("製品A"));
+      assert.ok(!text(product).includes("Existing"));
+      open(find(legacy, el => el.getAttribute("data-reading-key")?.startsWith("outside:")));
+      assert.ok(!text(legacy,true).includes("Existing"));
+      const branch = find(legacy, el => el.className === "goal-step");
+      go(branch);
+      const shown = goals().filter(g => !g.hidden);
+      assert.equal(shown.length,1);
+      open(requestsFor(shown[0]));
+      assert.ok(text(shown[0],true).includes(source + " · Existing"));
+      assert.ok(text(shown[0],true).includes("8101"));
+      console.log("案件未指定 → 個別目標 →", source, "Existing → 8101; 製品A isolated.");
+    }
+  } else if (process.argv[3] === "--products") {
+    for (const [snapshot, updated] of [[view,false],[detached,true]]) {
+      if(popup.open) popup.oncancel({preventDefault(){}});
+      api.renderSnapshot({operator:snapshot});
+      const entries = node("goal-maps").children;
+      assert.equal(entries.length, 2);
+      if (!updated) assert.ok(goals().every(g => g.hidden));
+      for (const key of ["A", "B"]) {
+        const label = "製品" + key;
+        const other = key === "A" ? "B" : "A";
+        const board = snapshot.goal_maps.find(m => m.project_label === label);
+        const card = entries.find(el => el.children[0].textContent.startsWith(label));
+        node("map-project").value=board.display_ref;
+        node("map-project").onchange();
+        assert.equal(card.hidden,false);
+        assert.equal(entries.filter(c=>!c.hidden).length,1);
+        const root = board.steps.find(s => s.relation === "root");
+        const branch = board.steps.find(s => s.parent === root.goal);
+        const step = id => find(card, el => el.getAttribute("data-map-key") === "branch:" + id);
+        assert.ok(text(step(root.goal)).includes(label + "の入場確認"));
+        assert.ok(find(card, el => el.getAttribute("data-child") === branch.goal &&
+          el.getAttribute("data-parent") === root.goal && el.getAttribute("data-relation") === branch.relation));
+        assert.ok(text(step(branch.goal)).includes(updated && key === "A" ? "支援" : "必要"));
+        assert.ok(!text(card).includes("依頼"+key));
+        assert.ok(!text(card).includes("依頼"+other));
+        const owner = updated && key === "A" ? root : branch;
+        assert.equal(board.instructions[0].goal, owner.goal);
+        for (const selected of [root,branch]) {
+          const n = snapshot.shared_goals.findIndex(g => g.display_ref === selected.goal);
+          const panel = goals()[n];
+          assert.equal(go(step(selected.goal)), panel.children[0]);
+          assert.deepEqual(goals().filter(g => !g.hidden),[panel]);
+          assert.ok(panel.open);
+          assert.equal(panel.children[0].children[0].textContent, label);
+          if (selected === owner) {
+            open(requestsFor(panel));
+            assert.ok(text(panel,true).includes("依頼"+key));
+            assert.ok(!text(panel,true).includes("依頼"+other));
+          } else assert.ok(!requestsFor(panel));
+          if (selected === branch) {
+            assert.ok(text(panel,true).includes("担当"+key));
+            assert.ok(!text(panel,true).includes("担当"+other));
+            compareDiagram(panel, snapshot.shared_goals[n],320);
+            compareDiagram(panel, snapshot.shared_goals[n],1024);
+          }
+        }
+        console.log(updated ? "reconnected" : "before", label, "one root →", branch.relation,
+          "→ own conditions and worker only; instruction at", owner.relation);
+      }
+    }
+    console.log("Registered project UI passed.");
+  } else if (process.argv[3] === "--map") {
+    const map = view.goal_maps.find(m => m.instructions.length);
+    const target = title => map.instructions.find(i => i.title === title).goal;
+    const east = target("Existing");
+    const west = view.shared_goals.find(g => g.nodes.some(n =>
+      n.links.some(l => l.worker === view.working.find(w => w.worker_label.includes("8102"))?.display_ref)))?.display_ref;
+    assert.ok(west && west !== east);
+    assert.ok(map.steps.every(s => !s.parent && s.relation === "outside"));
+    const records = view.shared_goals;
+    assert.equal(node("goal-maps").children.length, 0);
+    assert.ok(node("overall-goals").hidden);
+    const buttons = node("goal-unplaced");
+    assert.doesNotMatch(text(buttons), /全体ゴール/);
+    open(find(buttons, el => el.getAttribute("data-reading-key")?.startsWith("outside:")));
+    assert.match(text(buttons), /未整理 1件/);
+    open(requestsFor(buttons));
+    assert.match(text(buttons), /未整理 · Ambiguous/);
+    assert.match(text(buttons), /指示時の関連 · Existing/);
+    assert.match(text(buttons), /達成履歴あり/);
+    go(find(buttons,el=>el.className==="goal-step" && text(el).includes("達成履歴あり")));
+    const past = find(goals().find(g => g.open), el => el.getAttribute("data-reading-key")?.startsWith("past:"));
+    open(past);
+    assert.match(text(past, true), /達成 · entry works/);
+    assert.equal(target("Independent"), east);
+    assert.ok(map.steps.some(s => s.goal === target("Explicit")));
+    for (const width of [320, 1024]) {
+      for (const [id, worker, previous] of [[east,"8101","8102"], [west,"8102","8101"]]) {
+        open(find(buttons, el => el.getAttribute("data-reading-key")?.startsWith("outside:")));
+        const step = find(buttons, el => el.getAttribute("data-map-key") === "branch:" + id);
+        const selected = goals()[records.findIndex(g => g.display_ref === id)];
+        assert.equal(go(step), selected.children[0]);
+        assert.deepEqual(goals().filter(g => g.open), [selected]);
+        if (id === east) {
+          open(requestsFor(selected));
+          assert.match(text(selected,true), /指示時の関連 · Existing/);
+        }
+        assert.ok(text(selected, true).includes(worker));
+        assert.ok(!text(selected, true).includes(previous));
+        compareDiagram(selected, records.find(g => g.display_ref === id), width);
+        api.renderSnapshot({operator:structuredClone(view)});
+        assert.equal(goals().filter(g => g.open).length, 1);
+        console.log(width, "selected only", worker, "excluded", previous);
+      }
+    }
+    console.log("Map drill-down passed");
+  } else {
+  assert.deepEqual(projects().map(p => p.children[0].textContent), ["Alpha · 2人", "Beta · 1人", "未分類 · 1人"]);
+  for (const panel of projects()) open(panel);
+  const [alpha, beta, other] = projects();
+  assert.match(text(alpha, true), /8101.*作業中.*8102.*待機・再開可能/s);
+  assert.doesNotMatch(text(alpha), /8103|8104/);
+  assert.match(text(beta, true), /8103/);
+  assert.match(text(other, true), /8104/);
+  const current = go(alpha.children[1]);
+  assert.equal(current, node("working").children[0]);
+  assert.match(text(current, true), /99.95 percent/);
+  assert.equal(go(alpha.children[2]), node("ready").children[0]);
+  assert.equal(node("working-link").getAttribute("href"), "#working-section");
+  const goal = goals()[0];
+  assert.equal(goal.open, false);
+  assert.equal(goal.children[0].children[0].textContent, "Alpha");
+  const outside = find(node("goal-unplaced"), e => e.getAttribute("data-reading-key")?.startsWith("outside:"));
+  open(outside);
+  assert.equal(go(find(outside, e => e.className==="goal-step")),goal.children[0]);
+  assert.ok(goal.open && !goal.hidden);
+  assert.match(text(goal, true), /関係図を開く/);
+  const boxes = goal.children.filter(c => c.className === "map-node");
+  const saved = view.shared_goals[0];
+  const statuses = {met:"達成", unmet:"未達", unverified:"未確認"};
+  assert.equal(goal.children[0].children[1].textContent, saved.title);
+  assert.equal(goal.children[0].children[2].textContent, statuses[saved.status]);
+  assert.equal(go(find(goal,e=>e.getAttribute("data-map-key")?.endsWith(":root"))), boxes[saved.root - 1]);
+  assert.equal(boxes.length, 8);
+  boxes.forEach((box, i) => {
+    const record = saved.nodes[i];
+    assert.ok(text(box, true).includes(record.title));
+    assert.equal(box.children[1].textContent, statuses[record.status]);
+    assert.deepEqual(box.children[2].children.map(go), record.inputs.map(n => boxes[n - 1]));
+    if (i) assert.match(text(box, true), /未割当/);
+  });
   compareDiagram(goal, saved, 320);
   const graph = compareDiagram(goal, saved, 1024);
   assert.match(text(graph[2]), /いずれか/);
@@ -441,7 +974,9 @@ if (process.argv[3] === "--projects") {
     assert.equal(button.type, "button");
     assert.equal(button.children[2].textContent, statuses[saved.nodes[i].status]);
   });
-  assert.equal(go(boxes[0].children.at(-2)), current);
+  assert.match(text(boxes[0].children.at(-2)),/一覧への移動なし/);
+  assert.ok(!popup.open);
+  assert.ok(!find(popup,e=>e.getAttribute("data-map-key")?.startsWith("assignee:")));
   const notes = find(goal, el => el.className === "map-notes");
   assert.match(text(notes), /参考.*改善.*悪化.*競合.*可能にする/s);
   for (const line of notes.children) {
@@ -464,7 +999,16 @@ if (process.argv[3] === "--projects") {
   assert.equal(text(goals()[0], true).match(/未割当/g).length, 8);
   console.log("3 groups, 4 workers, report, 8 nodes, all inputs, 4 influences and final unlink passed.");
 
+  const historyGoal = {...detached.shared_goals[0], archived:true, status:"met", archive_ref:"e".repeat(64)};
+  api.renderSnapshot({operator:{shared_goals:[historyGoal]}});
+  const historyPanel = node("archived-goals").children[0];
+  assert.equal(goals().length, 0);
+  assert.ok(!find(historyPanel, el => el.className === "goal-visibility"));
+  for (const width of [320, 1024]) compareDiagram(historyPanel, historyGoal, width);
+  console.log("Archived goal, no live links, read-only diagram at both synthetic widths.");
+
   const mixed = structuredClone(view);
+  delete mixed.goal_maps; // Standalone condition diagram without a project map.
   const record = mixed.shared_goals[0];
   const link = (i, role) => ({worker:view.ready[i].display_ref, role});
   record.status = "verify_outcome";
@@ -480,7 +1024,7 @@ if (process.argv[3] === "--projects") {
   const mixedBoxes = goals()[0].children.filter(c => c.className === "map-node");
   assert.match(text(mixedBoxes[2]), /再確認が必要.*合計 4 \/ 基準 6/s);
   assert.equal(go(find(mixedBoxes[1], el => el.textContent.startsWith("検証 →"))), node("ready").children[0]);
-  assert.equal(go(find(mixedBoxes[1], el => el.textContent.startsWith("利用 →"))), node("ready").children[1]);
+  assert.equal(go(find(mixedBoxes[1], el => el.textContent.startsWith("利用 →"))), find(node("boards"), el => el.getAttribute("data-map-key") === "card:" + view.ready[1].display_ref));
   const chosen = compareDiagram(goals()[0], record, 320)[4];
   chosen.focus();
   find(goals()[0], el => el.className === "goal-viewport").scrollLeft = 94;
@@ -505,10 +1049,26 @@ if (process.argv[3] === "--projects") {
   assert.match(text(projects()[0]), /確認待ち 1/);
   assert.equal(go(projects()[0].children[1]), node("user-confirmation").children[0]);
   console.log("Duplicate names, confirmation count, selected target and focus across status change passed.");
+  }
 }
 
-if (process.argv[3] === "--goal-finish") {
-  const {refs, live, stale, preset} = JSON.parse(fs.readFileSync(0, "utf8"));
+if (["--goal-finish", "--finish-return"].includes(process.argv[3])) {
+  // Page links use ScrollToOptions, while map restoration uses (x, y).
+  clock.scrollX = 0;
+  clock.scrollY = 180;
+  clock.scrollTo = (x, y) => {
+    if (typeof x === "object") {
+      clock.scrollX = x.left ?? clock.scrollX;
+      clock.scrollY = x.top ?? clock.scrollY;
+    } else {
+      clock.scrollX = x;
+      clock.scrollY = y;
+    }
+  };
+  clock.location = {hash:"#history-page"};
+  api.route();
+  assert.ok(node("project-board").hidden && !node("history-page").hidden);
+  const {refs, live, stale, preset} = process.argv[3] === "--finish-return" ? {refs:[]} : JSON.parse(fs.readFileSync(0, "utf8"));
   const workers = Array.from({length:51}, (_, i) => ({
     worker_label:"担当" + i, display_ref:String(i).padStart(64,"0"),
     card_ref:refs[i] || "card" + i, current_work_items:[], purpose_supervision_state:"none",
@@ -547,6 +1107,18 @@ if (process.argv[3] === "--goal-finish") {
     assert.equal(button().type, "button");
     let prevented = false;
     triggerId = body.operator.shared_goals[0].display_ref;
+    const panel=node("goal-list").querySelector(`[data-reading-key="goal:${triggerId}"]`);
+    if (panel.hidden) {
+      const match=n=>n.getAttribute("data-map-key")==="branch:"+triggerId;
+      const outside=find(node("goal-unplaced"),n=>n.getAttribute("data-reading-key")?.startsWith("outside:") && find(n,match));
+      outside.open=true;
+      outside.ontoggle();
+      find(outside,match).onclick();
+      const records=find(node("goal-popup"),n=>n.getAttribute("data-map-key")==="goal-record:"+triggerId);
+      records.isConnected=true;
+      records.onclick();
+    }
+    assert.ok(!panel.hidden && !node("history-page").hidden);
     button().isConnected = true;
     button().onclick({preventDefault(){ prevented = true; }, stopPropagation(){}});
     assert.ok(prevented && dialog.open && node("request-choice").disabled);
@@ -564,7 +1136,7 @@ if (process.argv[3] === "--goal-finish") {
     const list = node("goal-list");
     const trigger = list.querySelector(`[data-map-key="finish-goal:${triggerId}"]`);
     const panel = list.querySelector(`[data-reading-key="goal:${triggerId}"]`);
-    assert.equal(document.activeElement,trigger || panel?.children[0] || node("current-workers-title"));
+    assert.equal(document.activeElement,trigger || panel?.children[0] || node("history-title"));
   };
   const start = requests.length;
   const css = fs.readFileSync(process.argv[2].replace(/js$/, "css"), "utf8");
@@ -573,6 +1145,66 @@ if (process.argv[3] === "--goal-finish") {
   assert.match(css, /#goal-candidates \{[^}]*overflow: auto/);
   assert.match(css, /#request-dialog \{[^}]*calc\(100% - 2rem\)/);
   Element.prototype.focus = function () { document.activeElement = this; };
+  const popup=node("goal-popup");
+  popup.showModal=()=>{popup.open=true;};
+  popup.close=()=>{popup.open=false;};
+  Element.prototype.scrollIntoView=function(){document.scrolled=this;};
+  clock.history={replaceState(v){this.state=v;},pushState(v,_,hash){this.state=v;clock.location.hash=hash;}};
+  if (process.argv[3] === "--finish-return") {
+    const control=process.argv[4]==="--expect-body";
+    const body=new Element("body");
+    // A hidden ancestor suppresses focus, even when its child is in the DOM.
+    Element.prototype.getClientRects=function(){
+      const hidden = this.hidden || (this===node("board-title") && node("project-board").hidden)
+        || (this===node("history-title") && node("history-page").hidden);
+      return hidden ? [] : [1];
+    };
+    Element.prototype.focus=function(){if(this.getClientRects().length) document.activeElement=this;};
+    dialog.close=()=>{dialog.open=false;document.activeElement=body;dialog.onclose();};
+    const {mapped}=await import("./dashboard_goal_finish.mjs");
+    const render=goals=>api.renderSnapshot({can_request:true,
+      operator:mapped({ready:workers.slice(0,3),shared_goals:goals})});
+    const other={...goal("other","met",[link(1)]),title:target.title};
+    for (const kind of ["retained","replaced","lost-action","removed"]) {
+      render([other,target]);
+      clock.location.hash="#project-board";
+      api.route();
+      const get=(base,key)=>find(node(base),n=>n.getAttribute("data-map-key")===key);
+      get("goal-maps","branch:A").onclick();
+      const records=get("goal-popup","goal-record:A");
+      records.isConnected=true;
+      records.onclick();
+      assert.ok(!popup.open && !node("history-page").hidden && node("project-board").hidden);
+      const panel=()=>node("goal-list").querySelector('[data-reading-key="goal:A"]');
+      assert.ok(panel().open && !panel().hidden);
+      const original=get("goal-list","finish-goal:A");
+      original.isConnected=true;
+      original.onclick({preventDefault(){},stopPropagation(){}});
+      assert.ok(dialog.open);
+      if(kind!=="retained") {
+        const updated={...target,title:"改訂",status:kind==="lost-action"?"unmet":"met"};
+        render(kind==="removed"?[other]:[other,updated]);
+        assert.notEqual(get("goal-list","finish-goal:A"),original);
+      }
+      node("request-cancel").onclick();
+      const expected=kind==="removed" ? (control?body:node("history-title"))
+        : kind==="lost-action" ? panel().children[0] : get("goal-list","finish-goal:A");
+      assert.ok(document.activeElement===expected && !dialog.open);
+      assert.equal(requests.length,start);
+      console.log("Map → conditions → history → cancel",kind,
+        expected===body?"BODY (hidden board title rejected)":expected===node("history-title")?"history-title":expected.tagName,"POST 0");
+    }
+    for (const archived of [false,true]) {
+      const moved={...goal("Z","met",[]),archived,archive_ref:"d".repeat(64)};
+      delete moved.finish_ref;
+      api.renderSnapshot({can_request:true,operator:mapped({shared_goals:[moved]})});
+      const list=node(archived?"archived-goals":"goal-list");
+      assert.equal(find(list,n=>n.className==="goal-visibility").textContent,
+        archived?"一覧に戻す":"履歴へ移す");
+    }
+    console.log("Worker-free fixture: move and restore controls retained");
+    process.exit(0);
+  }
   const missingGuard = structuredClone(snapshot);
   delete missingGuard.operator.shared_goals[0].finish_ref;
   api.renderSnapshot(missingGuard);

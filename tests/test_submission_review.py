@@ -2878,3 +2878,67 @@ def test_new_collection_cannot_clear_an_unseen_passage(system, monkeypatch):
     decision = result["report_receipt"]["submission_review"]
     assert (decision["verdict"], decision["reason"]) == ("escalate", "incomplete_review")
     assert len(result["open_boundaries"]) == 1
+
+
+@pytest.mark.parametrize("case", ["indexed", "malformed_userinfo", "later_userinfo"])
+def test_saved_source_review(system, monkeypatch, case):
+    from test_protocols import _modern
+
+    from cao_control_plane.mcp import MCPServer
+
+    seen = _judge(monkeypatch, "ready")
+    service, cao, _, worker, work = _task(system, contract="completion_required")
+    server = MCPServer(service)
+    attempt = work["current_attempt"]
+
+    def call(actor, name, **arguments):
+        request = _modern("tools/call", {"name": name, "arguments": arguments})
+        response = server.handle_modern(actor, request)
+        return response["result"]["structuredContent"]
+
+    def report(kind, **fields):
+        return call(
+            worker, "cao_report", kind=kind, attempt_id=attempt["id"],
+            expected_generation=work["generation"], expected_goal_version=work["goal_version"],
+            expected_goal_packet_digest=attempt["goal_packet_digest"],
+            expected_task_packet_digest=attempt["task_packet_digest"],
+            summary="Availability 9 of 10 (90%).", idempotency_key=kind, **fields,
+        )
+
+    guide = "Run the local check."
+    loopback = "http://127.0.0.1"
+    port_expression = "{ports[0]}"
+    source = f'+endpoint = f"{loopback}:{port_expression}"'
+    if case != "indexed":
+        host = "[broken" if case == "malformed_userinfo" else "example.invalid"
+        source += "\nhttps://" + "x" * 4 + "@" + host
+    files = [_attachment("guide.txt", guide.encode()), _attachment("check.patch", source.encode())]
+    saved = report("artifact", artifacts=files)["report_receipt"]["artifacts"]
+
+    def read(file):
+        item = next(a for a in saved if a["name"] == file["name"])
+        return call(
+            cao, "cao_read_artifact", work_item_id=work["id"], attempt_id=attempt["id"],
+            artifact_id=item["id"], expected_digest=file["digest"], expected_media_type="text/plain",
+            byte_offset=0, max_bytes=65536, idempotency_key="read-" + file["name"],
+        )
+
+    assert read(files[0])["content"] == guide
+    result = read(files[1])
+    claim = report("completion_claim")
+    errors = [value["error"] for value in (result, claim) if "error" in value]
+    if case != "indexed":
+        assert source.splitlines()[-1] not in json.dumps([result, claim, seen])
+        assert "artifact_content_contains_generic_credential" in json.dumps(result["error"])
+        assert claim["report_receipt"]["submission_review"]["reason"] == "incomplete_evidence"
+        assert not seen
+    else:
+        assert not errors, json.dumps(errors)
+        assert result["content"] == source
+        assert claim["report_receipt"]["submission_review"]["verdict"] == "ready"
+        review, = seen
+        assert set(claim["report_receipt"]["completion_artifact_ids"]) == {a["id"] for a in saved}
+        assert {
+            review["changes"][key]["name"]: review["changes"][key + ".0"]
+            for key in ("artifact.0", "artifact.1")
+        } == {"guide.txt": guide, "check.patch": source}

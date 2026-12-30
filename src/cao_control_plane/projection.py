@@ -324,43 +324,55 @@ def build_operator_snapshot(
     with database.connection_scope() as connection:
         connection.execute("BEGIN")
         try:
-            authority = _authority_projection(connection)
-            from .card_requests import inventory
-            from .dashboard_projects import enrich_tx
-            from .dashboard_purpose import read_notes
-
-            workers = _operator_workers_projection(connection, notes=read_notes(database.settings.state_dir))
-            goals = enrich_tx(connection, database.settings.state_dir, workers)
-            cards = inventory(connection, database.settings)
-            for worker in workers:
-                if worker["principal_id"] in cards:
-                    worker["card_request"] = cards[worker["principal_id"]][0]
-            worker_ids = [
-                worker["principal_id"] for worker in workers
-                if worker["operator_scope"] == "production"
-            ]
-            work_indexes = _operator_visible_work_ids(connection, worker_ids)
-            work_items = project_work_items_from_connection(
-                connection, work_ids=list(work_indexes), as_of=comparison_time
-            )
-            for item in work_items:
-                item["operator_display_index"] = work_indexes[item["id"]]
-            snapshot = {
-                "authority": authority,
-                "operator_workers": workers,
-                "shared_goals": goals,
-                "work_items": work_items,
-                "operator_runtime_delivery": _operator_runtime_delivery_projection(
-                    connection, comparison_time
-                ),
-            }
-            return snapshot, _watermark(connection)
+            return operator_snapshot_tx(database, connection, comparison_time)
         finally:
             connection.rollback()
 
 
+def operator_snapshot_tx(
+    database: Database, connection: sqlite3.Connection, as_of: str | None = None
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    from .dashboard_completion import visibility_tx
+
+    comparison_time = as_of or _utc_now()
+    authority = _authority_projection(connection)
+    from .card_requests import inventory
+    from .dashboard_projects import enrich_tx
+    from .dashboard_purpose import read_notes
+
+    workers = _operator_workers_projection(connection, notes=read_notes(database.settings.state_dir))
+    goals, maps = enrich_tx(connection, database.settings.state_dir, workers)
+    cards = inventory(connection, database.settings)
+    for worker in workers:
+        if worker["principal_id"] in cards:
+            worker["card_request"] = cards[worker["principal_id"]][0]
+    worker_ids = [
+        worker["principal_id"] for worker in workers
+        if worker["operator_scope"] == "production"
+    ]
+    work_indexes = _operator_visible_work_ids(connection, worker_ids, workers=workers)
+    work_items = project_work_items_from_connection(
+        connection, work_ids=list(work_indexes), as_of=comparison_time
+    )
+    for item in work_items:
+        item["operator_display_index"] = work_indexes[item["id"]]
+    visibility_tx(connection, database.settings.state_dir, work_items)
+    snapshot = {
+        "authority": authority,
+        "operator_workers": workers,
+        "shared_goals": goals,
+        "goal_maps": maps,
+        "work_items": work_items,
+        "operator_runtime_delivery": _operator_runtime_delivery_projection(
+            connection, comparison_time
+        ),
+    }
+    return snapshot, _watermark(connection)
+
+
 def _operator_visible_work_ids(
-    connection: sqlite3.Connection, worker_ids: Sequence[str]
+    connection: sqlite3.Connection, worker_ids: Sequence[str], *,
+    workers: list[dict[str, Any]] | None = None,
 ) -> dict[str, int]:
     """Select current candidates and 20 settled results from lightweight fields.
 
@@ -376,6 +388,10 @@ def _operator_visible_work_ids(
         f"""
         WITH valid_requester_decisions AS ({_VALID_REQUESTER_DECISIONS_SQL})
         SELECT w.id, w.state, w.updated_at, a.state AS attempt_state,
+               w.assigned_worker_id, w.generation, w.goal_version, a.id AS attempt_id,
+               a.worker_id, w.suspended_by_work_item_id,
+               (SELECT decision.verdict FROM valid_requester_decisions decision
+                 WHERE decision.work_item_id=w.id ORDER BY decision.id DESC LIMIT 1) AS decision,
                (SELECT review.verdict
                   FROM reviews review
                   JOIN attempts reviewed_attempt ON reviewed_attempt.id = review.attempt_id
@@ -414,6 +430,13 @@ def _operator_visible_work_ids(
     )
     selected: dict[str, int] = {}
     recent: list[tuple[str, str, str, int]] = []
+    # Inspect every assignment before the separate history preview is truncated.
+    candidates = {
+        w["principal_id"]: w for w in workers or []
+        if w["purpose_supervision"]["state"] == "achieved" and w.get("worker_purpose")
+        and w["operator_scope"] == "production"
+    }
+    settled: dict[str, list[sqlite3.Row]] = {pid: [] for pid in candidates}
     for ordinal, row in enumerate(rows, 1):
         work_id = str(row["id"])
         if is_successful_completion(
@@ -425,6 +448,10 @@ def _operator_visible_work_ids(
             # exclude this row from settled completions.
             recovery_action=None,
         ):
+            pid = row["assigned_worker_id"]
+            if (pid in settled and row["worker_id"] == pid and not row["suspended_by_work_item_id"]
+                    and row["decision"] != "rejected"):
+                settled[pid].append(row)
             candidate = (str(row["updated_at"]), f"Work item {ordinal}", work_id, ordinal)
             if len(recent) < 20:
                 heapq.heappush(recent, candidate)
@@ -434,8 +461,73 @@ def _operator_visible_work_ids(
             # A potentially closed Work is verified by the canonical proof
             # builder before presentation can exclude it from current Work.
             selected[work_id] = ordinal
+    if candidates:
+        from .purpose_continuation import _outstanding_observations_tx
+
+        # A transferred observation can outlive another checkpoint's achievement.
+        waits: dict[str, str] = {}
+        for _, observation in _outstanding_observations_tx(connection):
+            thread, due = observation["worker_thread_id"], observation["resume_at"]
+            waits[thread] = min(due, waits.get(thread, due))
+        for pid, worker in candidates.items():
+            _completion_check_tx(connection, worker, settled[pid])
+            resume = waits.get(worker["worker_purpose"]["worker_thread_id"])
+            if resume:
+                worker.pop("completed_source", None)
+                worker["purpose_supervision"]["resume_at"] = resume
     selected.update((work_id, ordinal) for _time, _label, work_id, ordinal in recent)
     return {work_id: selected[work_id] for work_id in sorted(selected)}
+
+
+def _completion_check_tx(
+    connection: sqlite3.Connection, worker: dict[str, Any], settled: list[sqlite3.Row]
+) -> None:
+    """Fence one active Worker against all Work, including off-window assignments."""
+    from .purpose_continuation import _latest_purpose_state_tx
+
+    pid = worker["principal_id"]
+    purpose = worker["worker_purpose"]
+    decision = _latest_purpose_state_tx(connection, purpose["worker_thread_id"], purpose["version"])
+    worker["completion_blocked"] = True
+    criteria = purpose["contract"]["criteria"]
+    if not criteria or any(
+        worker["purpose_verdicts"].get(c["id"], {}).get("verdict") != "met" for c in criteria
+    ):
+        return
+    if not decision or decision["correlation_id"] not in {r["id"] for r in settled}:
+        return
+    if not connection.execute(
+        """SELECT 1 FROM work_items w JOIN work_purpose_bindings b
+           ON b.work_item_id=w.id AND b.goal_version=w.goal_version
+           JOIN managed_worker_threads t ON t.id=b.worker_thread_id
+           WHERE w.id=? AND t.id=? AND t.state='active' AND b.purpose_version=?""",
+        (decision["correlation_id"], purpose["worker_thread_id"], purpose["version"]),
+    ).fetchone():
+        return
+    # Unknown results, missing projections and open boundaries must never count
+    # as evidence of success. Canceled Work is terminal but cannot prove achievement.
+    pending = connection.execute(
+        """
+        SELECT (SELECT count(*) FROM work_items WHERE assigned_worker_id=?
+                  AND state <> 'canceled') AS required,
+               EXISTS(SELECT 1 FROM effect_operations e
+                      LEFT JOIN work_items w ON w.id=e.cleanup_work_item_id
+                      WHERE e.status IN ('started','unknown')
+                        AND (e.principal_id=? OR w.assigned_worker_id=?)) AS effect,
+               EXISTS(SELECT 1 FROM message_deliveries d JOIN messages m ON m.id=d.message_id
+                      LEFT JOIN work_items w ON w.id=m.work_item_id
+                      WHERE d.state='dispatched' AND (d.recipient_id=? OR w.assigned_worker_id=?)) AS delivery,
+               EXISTS(SELECT 1 FROM boundaries b JOIN work_items w ON w.id=b.work_item_id
+                      LEFT JOIN boundary_dispositions d ON d.boundary_id=b.id
+                      LEFT JOIN boundary_supersessions s ON s.boundary_id=b.id
+                      WHERE w.assigned_worker_id=? AND d.id IS NULL AND s.boundary_id IS NULL) AS boundary
+        """, (pid,) * 6,
+    ).fetchone()
+    if pending["required"] != len(settled) or any(pending[k] for k in ("effect", "delivery", "boundary")):
+        return
+    worker["completion_blocked"] = False
+    worker["completed_source"] = decision["correlation_id"]
+    worker["completion_revision"] = _digest([decision["sequence"], [list(row) for row in settled]])
 
 
 def _build_projection(

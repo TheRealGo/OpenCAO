@@ -12,6 +12,7 @@ from cao_control_plane.dashboard import DashboardReadModel
 from cao_control_plane.dashboard_edge import _edge_snapshot
 from cao_control_plane.goal_graph import GoalUpdate
 from cao_control_plane.mcp import _conversation_message_projection
+from cao_control_plane.models import AckInput
 
 
 def test_owner_request(system):
@@ -77,7 +78,7 @@ def test_owner_request(system):
 @pytest.mark.parametrize(
     "case",
     ["start", "finish", "unmet", "removed", "overlap", "unverified", "verify_outcome", "unrelated", "work_change",
-     "sequence", "sequence_unique"],
+     "sequence", "sequence_unique", "sequence_archive", "visibility_zero", "visibility_shared", "completion"],
 )
 def test_owner_web_path(system, monkeypatch, case):
     from dataclasses import replace
@@ -92,7 +93,7 @@ def test_owner_web_path(system, monkeypatch, case):
 
     actor = _attached(system)
     preset = case in {"unrelated", "work_change"}
-    guarded = case not in {"start", "finish"}
+    guarded = case not in {"start", "finish", "completion"}
     action = "start" if case == "start" else "finish"
     count = 4 if guarded else 2
     workers = [_seed_managed_thread(system, actor, ordinal=i) for i in range(1, count + 1)]
@@ -119,10 +120,10 @@ def test_owner_web_path(system, monkeypatch, case):
                 observed_use="The attendee presented a pass twice. Only the first entry succeeded.",
             ),
         )
-    sequence = case in {"sequence", "sequence_unique"}
+    sequence = case.startswith("sequence")
     if sequence:
         unique = {**bindings[1], "worker_thread_id": workers[3]["thread_id"], "role": "produce"}
-        overlap = bindings[0] if case == "sequence" else {**bindings[1], "role": "produce"}
+        overlap = bindings[0] if case != "sequence_unique" else {**bindings[1], "role": "produce"}
         system["service"].decide_shared_goal(
             actor,
             GoalUpdate(
@@ -131,7 +132,12 @@ def test_owner_web_path(system, monkeypatch, case):
                 observed_use="An anonymous sequence reached the second goal.",
             ),
         )
-    if preset:
+    if case == "visibility_zero":
+        from test_worker_thread_lifecycle_core import _command
+
+        for i, worker in enumerate(workers):
+            system["service"].finish_worker_thread(actor, _command(worker, 1, f"finish-visibility-{i}"))
+    if preset or case == "visibility_shared":
         # Exercise the preset against a real anonymous overlap before the unrelated update.
         system["service"].decide_shared_goal(
             actor,
@@ -200,8 +206,14 @@ def test_owner_web_path(system, monkeypatch, case):
         def read():
             return client.get("/dashboard/api/snapshot", headers=headers).json()
 
+        if case == "completion":
+            return _completion_case(system, actor, client, url, headers, read)
+        if case.startswith("visibility_"):
+            _visibility(system, client, url, headers, read, actor, definition, case == "visibility_zero")
+            return
         if sequence:
-            _sequence(client, url, headers, read, actor, app.state.service)
+            archive = workers[0]["thread_id"] if case == "sequence_archive" else None
+            _sequence(client, url, headers, read, actor, app.state.service, archive)
             return
         live = read()
         snapshot = live["operator"]
@@ -373,13 +385,14 @@ def test_finish_status_tracks_candidate_work_without_report_noise():
     assert reference([dict(task, state="waiting_review"), other]) != initial
 
 
-def _sequence(client, url, headers, read, actor, service):
+def _sequence(client, url, headers, read, actor, service, archive):
     tests = Path(__file__).parent
     initial = read()["operator"]
     first, second = sorted(initial["shared_goals"], key=lambda g: not any(
         link["role"] == "verify" for link in g["nodes"][0]["links"]
     ))
     cards = {w["display_ref"]: w["card_ref"] for w in initial["ready"]}
+    current = {g["display_ref"]: g for g in initial["shared_goals"]}
     expected = [(first, 0), (second, 1), (second, 2)]
     sent = []
     print("sequence", "shared" if first["nodes"][0]["links"][0]["worker"] ==
@@ -397,21 +410,219 @@ def _sequence(client, url, headers, read, actor, service):
                     goal, index = expected[len(sent)]
                     ref = cards[goal["nodes"][0]["links"][index]["worker"]]
                     assert data == dict(cards=[ref], action="finish", comment="",
-                                        goal_finish_ref=goal["finish_ref"])
+                                        goal_finish_ref=current[goal["display_ref"]]["finish_ref"])
                     assert ref not in sent
                     assert client.post(url, json=data, headers=headers).status_code == 202
                     sent.append(ref)
                     assert client.post(url, json=data, headers=headers).status_code == 409
                     inbox = [m["payload"] for m in service.get_inbox(actor)["items"]
                              if m["payload"].get("action") == "dashboard_request"]
-                    assert sorted(m["card_ref"] for m in inbox) == sorted(sent)
+                    assert sorted(m["card_ref"] for m in inbox) == sorted(
+                        sent[1:] if archive and len(sent) > 1 else sent
+                    )
                     assert all(m["request"] == "finish" for m in inbox)
+                    if archive and len(sent) == 1:
+                        message = next(m for m in service.get_inbox(actor)["items"]
+                                       if m["payload"].get("card_ref") == ref)
+                        service.acknowledge(actor, AckInput(message_ids=[message["id"]]))
+                        service.mark_message_handled(actor, message["id"], evidence="Fixture processed.")
+                    if archive and len(sent) == 2:
+                        # Simulate archived roster in the disposable database, no lifecycle call.
+                        with service.db.transaction() as db:
+                            db.execute(
+                                "UPDATE managed_worker_threads SET state='archived' WHERE id=?", (archive,)
+                            )
                 body = read()
                 pending = sum(w.get("request_status") == "pending" for w in body["operator"]["ready"])
-                assert pending == len(sent)
-                print("ASGI accepted, pending, notices",len(sent),pending,len(sent),flush=True)
+                current = {g["display_ref"]: g for g in body["operator"]["shared_goals"]}
+                assert pending == len(sent) - int(bool(archive and sent))
+                if archive and sent:
+                    links = current[second["display_ref"]]["nodes"][0]["links"]
+                    assert len(links) == (3 if len(sent) == 1 else 2)
+                    if len(sent) == 1:
+                        assert any(w.get("request_status") == "handled" for w in body["operator"]["ready"])
+                    else:
+                        assert current[second["display_ref"]]["finish_ref"] != second["finish_ref"]
+                    print("handled first, remaining links", len(links))
+                print("ASGI accepted, pending, duplicate rejected", len(sent), pending, len(sent), flush=True)
                 print(json.dumps(body), file=proc.stdin, flush=True)
             assert proc.wait(timeout=10) == 0
             assert len(sent) == 3
         finally:
             proc.stdin.close()
+
+
+def _visibility(system, client, url, headers, read, actor, definition, zero):
+    service = system["service"]
+    tests = Path(__file__).parent
+
+    def target(snapshot):
+        return next(g for g in snapshot["operator"]["shared_goals"] if g["status"] == "met")
+
+    def post(data):
+        return client.post(url, json=data, headers=headers).status_code
+
+    def unchanged():
+        return [
+            [tuple(row) for row in service.db.fetchall("SELECT * FROM " + table)]
+            for table in (
+                "events WHERE aggregate_type='futura'", "managed_worker_threads",
+                "worker_purpose_revisions", "managed_worker_specs", "work_items", "messages",
+            )
+        ]
+
+    def drive(before, after, status, restore=False):
+        result = subprocess.run(
+            ["node", str(tests / "dashboard_sync.mjs"),
+             str(tests.parent / "src/cao_control_plane/static/dashboard.js"), "--visibility"],
+            input=json.dumps(dict(snapshot=before, after=after, status=status, zero=zero,
+                                  restore=restore, title=target(before)["title"])),
+            text=True, capture_output=True, timeout=15,
+        )
+        assert result.returncode == 0, result.stderr
+        return json.loads(result.stdout)
+
+    before = read()
+    goal = target(before)
+    assert bool(goal["nodes"][0]["links"]) != zero
+    archive = dict(action="archive_goal", display_ref=goal["display_ref"], archive_ref=goal["archive_ref"])
+    assert client.post(url, json=archive, headers={"origin": headers["origin"]}).status_code == 403
+    assert client.post(url, json=archive, headers={**headers, "origin": "https://wrong.test"}).status_code == 403
+    assert post(dict(archive, cards=[])) == 400
+    assert post(dict(archive, action="restore_goal")) == 409
+    disabled = service.settings.state_dir / "dashboard-requests.disabled"
+    disabled.touch()
+    assert post(archive) == 409
+    assert "archive_ref" not in target(read())
+    disabled.unlink()
+    if not zero:
+        other = next(g for g in before["operator"]["shared_goals"] if g["status"] == "unmet")
+        assert "archive_ref" not in other
+        assert post(dict(archive, display_ref=other["display_ref"])) == 409
+        assert other["nodes"][0]["links"][0] in goal["nodes"][0]["links"]
+    service.decide_shared_goal(actor, GoalUpdate(
+        goal_id="unrelated", expected_revision=0, definition=definition,
+        judgments=[verdict("entry", "unmet")],
+    ))
+    frozen = unchanged()
+    assert post(archive) == 204
+    assert post(archive) == 409
+    history = read()
+    saved = target(history)
+    assert saved["archived"] and "finish_ref" not in saved
+    assert saved["nodes"] == goal["nodes"]
+    assert drive(before, history, 204) == archive
+    restore = dict(archive, action="restore_goal", archive_ref=saved["archive_ref"])
+    assert drive(history, history, 403, True) == restore
+    assert post(restore) == 204
+    restored = read()
+    assert drive(history, restored, 204, True) == restore
+    assert {**target(restored), "archive_ref": goal["archive_ref"]} == goal
+    assert post(restore) == post(archive) == 409
+    assert frozen == unchanged()
+    print("closed-all" if zero else "shared-worker", "archive/restore 204, replay 409, unchanged evidence, workers, work, messages and goals")
+    stale = dict(archive, archive_ref=target(restored)["archive_ref"])
+    service.decide_shared_goal(actor, GoalUpdate(
+        goal_id="doors", expected_revision=1, judgments=[verdict("entry")],
+        observed_use="A new anonymous observation reconfirmed the original entry.",
+    ))
+    assert post(stale) == 409
+    current = read()
+    fresh = dict(archive, archive_ref=target(current)["archive_ref"])
+    if zero:
+        assert post(fresh) == 204
+        assert target(read())["archived"]
+    service.decide_shared_goal(actor, GoalUpdate(
+        goal_id="doors", expected_revision=2, judgments=[verdict("entry", "unmet")],
+    ))
+    assert post(fresh) == 409
+    reopened = read()
+    assert all(not g.get("archived") and "archive_ref" not in g for g in reopened["operator"]["shared_goals"])
+    assert drive(current, reopened, 409) == fresh
+    if not zero:
+        # Even a real reference obtained when the route covered project B
+        # must not authorize a request once the route is back on A.
+        second = _attached(system, suffix="b")
+        _seed_managed_thread(system, second, ordinal=80)
+        service.decide_shared_goal(second, GoalUpdate(
+            goal_id="doors", expected_revision=0, definition=definition,
+            judgments=[verdict("entry")], observed_use="A different project admitted one visitor.",
+        ))
+        route = service.settings.state_dir / "maintenance/hourly/state.json"
+        original = route.read_bytes()
+        route.write_text(json.dumps(dict(current_cao_thread_id="worker-thread-lifecycle-b",
+                                         requester_thread_id="other", project_digest="b"*64)))
+        foreign = target(read())
+        route.write_bytes(original)
+        assert "archive_ref" not in target(read())
+        assert post(dict(archive, display_ref=foreign["display_ref"],
+                         archive_ref=foreign["archive_ref"])) == 409
+        assert not target(read()).get("archived")
+        print("same goal key, wrong project denied, 409")
+    print("unrelated accepted, same-status revision and stale pre-refresh submission rejected, reopened visible")
+
+
+def _completion_case(system, actor, client, url, headers, read):
+    from test_dashboard_read_model import _production_worker
+    from test_dashboard_snapshot_performance import _settle
+
+    from cao_control_plane.models import WorkAssignment
+
+    service = system["service"]
+    _production_worker(system)
+    other = _attached(system, suffix="b")
+    for i in range(21):
+        foreign = i == 19
+        work = service.assign_work(system["cao"], WorkAssignment(
+            worker_id=system["worker"]["id"], title=f"Task {i}", objective="Check the result",
+            acceptance=["Verified"], supervisor_project_digest=("b" if foreign else "a") * 64,
+            supervisor_attachment_id=(other if foreign else actor)["_cao_attachment_id"],
+            idempotency_key=f"completed-work-{i}",
+        ))
+        _settle({**system, "cao": other if foreign else actor}, work)
+        service.db.execute("UPDATE work_items SET updated_at=? WHERE id=?",
+                           (f"2026-01-01T00:00:{i:02d}Z", work["id"]))
+
+    def post(body):
+        return client.post(url, json=body, headers=headers).status_code
+
+    def retained():
+        return [list(map(tuple, service.db.fetchall(f"SELECT * FROM {table} ORDER BY id")))
+                for table in ("work_items", "attempts", "reviews", "principals", "managed_worker_threads")]
+
+    before = read()["operator"]
+    items = before["recently_completed"]
+    assert len(items) == 20 and all(w["work_title"] != "Task 0" for w in items)
+    assert "dismiss_ref" not in next(w for w in items if w["work_title"] == "Task 19")
+    item = next(w for w in items if w["work_title"] == "Task 20")
+    assert item["latest_report_summary"] == "Verified result"
+    assert item["attempt_state"] == "completed" and item["latest_cao_review_decision"] == "ok"
+    assert item["state"] in {"waiting_user", "completed"}
+    assert not item["pending_supervisor_boundary"] and not item["recovery_action"]
+    assert item["requester_decision"] != "ok"
+    ref = item["history_reference"]
+    body = dict(action="dismiss_completion", history_reference=ref, dismiss_ref=item["dismiss_ref"])
+    assert client.post(url, json=body).status_code == 403
+    assert post({**body, "cards": []}) == 400
+    assert post({**body, "history_reference": items[-1]["history_reference"]}) == 409
+    service.db.execute("UPDATE work_items SET updated_at=? WHERE id=?", ("2026-01-01T00:00:21Z", work["id"]))
+    assert post(body) == 409
+    service.db.execute("UPDATE work_items SET updated_at=? WHERE id=?", ("2026-01-01T00:00:20Z", work["id"]))
+    disabled = system["settings"].state_dir / "dashboard-requests.disabled"
+    disabled.touch()
+    assert post(body) == 409
+    disabled.unlink()
+    assert read()["operator"] == before
+    records = retained()
+    history_url = "/dashboard/api/work-history?work=" + ref
+    history = client.get(history_url, headers=headers).json()
+    assert history["work"]["work_title"] == "Task 20"
+    assert post(body) == 204
+    assert post(body) == 409
+    expected = {**before, "recently_completed": [w for w in items if w != item]}
+    assert read()["operator"] == read()["operator"] == expected
+    assert retained() == records
+    assert service.db.fetchone("SELECT count(*) FROM events WHERE event_type='completion.dismissed'")[0] == 1
+    assert any(w["history_reference"] == ref for w in
+               client.get("/dashboard/api/work-history", headers=headers).json()["items"])
+    assert client.get(history_url, headers=headers).json() == history

@@ -220,6 +220,8 @@ class Settings:
     dashboard_access_timeout_seconds: float = 10.0
     max_request_bytes: int = 2 * 1024 * 1024
     max_runtime_output_bytes: int = 256 * 1024
+    managed_claude_edit_grants: tuple[str, ...] = ()
+    managed_claude_worker_mcp_specs: tuple[str, ...] = ()
     # Owner-local publication constraints; never copied into task packets.
     worker_publication_forbidden_terms: tuple[str, ...] = ()
     callback_timeout_seconds: float = 10.0
@@ -317,6 +319,18 @@ class Settings:
         return None
 
     def validate(self) -> None:
+        grants = self.managed_claude_edit_grants
+        if (
+            not isinstance(grants, tuple)
+            or any(not isinstance(g, str) or not re.fullmatch(r"[0-9a-f]{64}:[0-9a-f]{64}", g) for g in grants)
+            or len({g[:64] for g in grants}) != len(grants)
+        ):
+            raise ValueError("managed_claude_edit_grants requires unique binding:edit SHA-256 pairs")
+        if not isinstance(self.managed_claude_worker_mcp_specs, tuple) or any(
+            not isinstance(item, str) or not re.fullmatch(r"mws_[0-9a-f]{32}", item)
+            for item in self.managed_claude_worker_mcp_specs
+        ):
+            raise ValueError("managed_claude_worker_mcp_specs requires exact managed spec IDs")
         if not isinstance(self.worker_publication_forbidden_terms, tuple) or any(
             not isinstance(term, str) or not term.strip() or any(ord(c) < 32 for c in term)
             for term in self.worker_publication_forbidden_terms
@@ -644,6 +658,11 @@ class Settings:
 
         if "state_dir" in values:
             values["state_dir"] = Path(values["state_dir"]).expanduser()
+        for key in ("managed_claude_worker_mcp_specs", "managed_claude_edit_grants"):
+            if key in values:
+                if not isinstance(values[key], list):
+                    raise ValueError(f"{key} must be an array")
+                values[key] = tuple(values[key])
         if "worker_publication_forbidden_terms" in values:
             raw_terms = values["worker_publication_forbidden_terms"]
             if not isinstance(raw_terms, list) or not all(isinstance(v, str) for v in raw_terms):

@@ -29,6 +29,7 @@ from uuid import NAMESPACE_URL, UUID, uuid5
 import httpx
 
 from . import purpose_continuation
+from .canonical import canonical_sha256
 from .close_contract import CleanupTargetKind
 from .close_inventory_edge import CloseInventoryProviderError
 from .config import Settings
@@ -77,7 +78,7 @@ from .security import (
     redact_control_plane_secrets,
     require_loopback_url,
 )
-from .service import ControlPlane, worker_mcp_tool_contract_digest
+from .service import WORKER_MCP_REQUIRED_TOOLS, ControlPlane, worker_mcp_tool_contract_digest
 from .supervision_control import MEMORY_GUIDANCE
 from .worker_dispatch import WorkerDispatchObservation, observe_dispatch
 from .worker_model_cli import worker_cli_environment
@@ -332,6 +333,7 @@ class _ClaudeOutputParser:
     provider_reset_at: int = 0
     tool_use_ids: set[str] = field(default_factory=set)
     task_tools: dict[str, str] = field(default_factory=dict)
+    denied_operations: list[str] = field(default_factory=list)
     input_result_id: str = ""
     batch_has_foreign_task: bool = False
 
@@ -478,6 +480,19 @@ class _ClaudeOutputParser:
                 status = "interrupted"
             if quota_error:
                 self.failure_code = "runtime_provider_rate_limited"
+            denials = value.get("permission_denials")
+            if isinstance(denials, list):
+                for item in denials:
+                    tool = item.get("tool_name") if isinstance(item, Mapping) else None
+                    if not isinstance(tool, str) or not tool.strip():
+                        continue
+                    operation = "unknown"
+                    if tool == "Bash":
+                        operation = "shell"
+                    elif tool.startswith("mcp__"):
+                        operation = "integration"
+                    if operation not in self.denied_operations:
+                        self.denied_operations.append(operation)
             result_text = value.get("result")
             self.sink.token_usage = _claude_result_usage(value)
             self.sink.finish(
@@ -1593,6 +1608,31 @@ def render_message_details(message: Mapping[str, Any], *, preserve_legacy_frame:
         ))
     if kind == "system" and payload.get("action") == "requester_escalation":
         presentation = payload.get("notification_presentation")
+        if isinstance(presentation, Mapping) and presentation.get("communication_retry") == "yes":
+            return (
+                f"Delivery message ID: {message.get('id', '')}\n"
+                "Communication retry for the same disposition. Check the current Work and conversation. "
+                "Communicate only outstanding impact or changes. Do not repeat a decision, command or "
+                "unknown effect. Acknowledge and handle this notice after incorporation."
+            )
+        if isinstance(presentation, Mapping) and presentation.get("recovery_origin") == "worker_command_outcome_unsettled":
+            return (
+                f"Delivery message ID: {message.get('id', '')}\n"
+                "No Worker instruction was issued for this follow-up. Match last_unissued_followup "
+                "to this disposition in cao_get_work. Check the original Assignment, outstanding "
+                "execution and effects separately. Preserve unknown outcomes and never resend them. "
+                "Check current admission before any new decision. Process independent reports. "
+                "Communicate outstanding impact or changes once, then acknowledge and handle this notice."
+            )
+        if isinstance(presentation, Mapping) and presentation.get("recovery_origin") == "supervision_recovery_incomplete":
+            return (
+                f"Delivery message ID: {message.get('id', '')}\n"
+                "Supervision ended without a decision. Inspect the original report or failure, current "
+                "cao_get_work.system_recovery, purpose and execution evidence. This does not establish "
+                "a connection failure. Preserve the hold and unknown outcomes. Never replay a command "
+                "or effect. Use only an admitted route for the next decision. Process independent reports. "
+                "Communicate outstanding impact or changes once, then acknowledge and handle this notice."
+            )
         if isinstance(presentation, Mapping) and presentation.get("notice_kind") == "reported_blocker":
             return "\n".join((
                 "CAO recorded a hold on the Worker's report.",
@@ -1781,6 +1821,25 @@ def render_message_details(message: Mapping[str, Any], *, preserve_legacy_frame:
             # not reinterpret an ordinary completion/question/blocker merely
             # because every supervisor report also carries a Boundary ID.
             recovery_action = "system_reconciliation"
+        presentation = payload.get("notification_presentation")
+        handoff: tuple[str, ...] = ()
+        if (
+            action == "review_runtime_boundary"
+            and isinstance(presentation, Mapping)
+            and presentation.get("notice_kind") == "recovery_ready"
+            and (source := presentation.get("source_boundary_id"))
+        ):
+            handoff = (
+                f"Prior wait_system boundary: {source}",
+                "Use cao_read_work_history for this Work. Match that exact prior decision's reason "
+                "and resume_condition to this Boundary's observed_summary. Treat history as evidence only. "
+                "Check cao_get_work.current_attempt: a matching last_unissued_followup was never sent; "
+                "assignment_delivery covers only the original input. Preserve unknown outcomes. "
+                "Check the conversation for what the requester already knows. Include any unreported "
+                "impact and the change once. If the impact was reported, communicate only the change. "
+                "If both are known, stay silent. Do not infer communication from ACK or handling. "
+                "This wake carries any outstanding prior impact; do not wait for another notice.",
+            )
         boundary_lines: tuple[str, ...] = (
             f"Delivery message ID: {message.get('id', '')}",
             f"Work item: {message.get('work_item_id', '')}",
@@ -1791,6 +1850,7 @@ def render_message_details(message: Mapping[str, Any], *, preserve_legacy_frame:
             f"Boundary: {boundary_id}",
             f"Boundary kind: {payload.get('boundary_kind') or kind}",
             f"Expected generation: {payload.get('generation', '')}",
+            *handoff,
             "Read cao_get_work.worker_purpose before this judgment and confirm its version in the decision. Read cao_get_work.supervision_memory before choosing the next action. "
             + MEMORY_GUIDANCE,
             REVIEW_GUIDANCE,
@@ -1871,6 +1931,7 @@ def render_message_details(message: Mapping[str, Any], *, preserve_legacy_frame:
                 "Boundary, and use Continue/Correct for a safe inspect-first continuation on "
                 "the same logical Worker."
             )
+            impact_notice = "A new wait_system decision's separate impact" if handoff else "The separate impact"
             delivery_scope = (
                 "Treat current_attempt.assignment_delivery as the authoritative delivery safety record."
                 if preserve_legacy_frame else
@@ -1901,7 +1962,7 @@ def render_message_details(message: Mapping[str, Any], *, preserve_legacy_frame:
                     "heartbeat_observed, safe_to_redeliver, and safety_reason exactly; do not "
                     "infer their absence from a missing Worker report or native turn. "
                     "Acknowledge this recovery notification only after incorporating it, and "
-                    "mark it handled only after the disposition commits. The separate impact "
+                    f"mark it handled only after the disposition commits. {impact_notice} "
                     "notification must be incorporated without a redundant approval question. If the requester explicitly "
                     "chooses a Worker lifecycle action, use Finish or Delete on the exact "
                     "Worker thread; the lifecycle call itself is sufficient authority. This "
@@ -2164,6 +2225,28 @@ class _ManagedWorkerActivityMonitor:
             snapshot.state == "ready" and snapshot.generation == self.expected_generation
             and snapshot.heartbeat_sequence >= 1
         )
+
+    def current_launch_authenticated(self) -> bool:
+        snapshot = self._snapshot()
+        return self._authenticated(snapshot) and not snapshot.work_canceled
+
+    async def wait_for_launch_authentication(self, deadline: float) -> bool:
+        """Observe late discovery/heartbeat commits without extending startup."""
+        stopped = threading.Event()
+        loop = asyncio.get_running_loop()
+        try:
+            while not self._cancelled.is_set() and loop.time() < deadline:
+                generation = self.db.commit_generation()
+                if self.current_launch_authenticated():
+                    return True
+                await asyncio.to_thread(
+                    self.db.wait_for_commit, generation, max(0.0, deadline - loop.time()),
+                    cancelled=stopped,
+                )
+            return False
+        finally:
+            stopped.set()
+            self.db.wake_commit_waiters()
 
     async def _wait_for_commit(self, generation: int, timeout: float) -> int:
         return await asyncio.to_thread(
@@ -2439,6 +2522,22 @@ def _claude_input_received(candidate: Mapping[str, Any]) -> bool:
         return False
 
 
+def _managed_claude_edit(
+    grants: tuple[str, ...], spec: Mapping[str, Any], message: Mapping[str, Any]
+) -> str | None:
+    if not grants or message.get("kind") not in ("assignment", "instruction"):
+        return None
+    binding = [
+        spec.get("id"), spec.get("policy_binding_digest"), message.get("work_item_id"),
+        message.get("attempt_id"), message.get("id"), message.get("message_digest"),
+        message.get("task_packet_digest"),
+    ]
+    if not all(isinstance(value, str) and value for value in binding):
+        return None
+    prefix = canonical_sha256(binding) + ":"
+    return next((pair[len(prefix):] for pair in grants if pair.startswith(prefix)), None)
+
+
 class ClaudeAdapter(RuntimeAdapter):
     name = "claude"
 
@@ -2548,14 +2647,41 @@ class ClaudeAdapter(RuntimeAdapter):
             # Claude's CLI exposes effort as a constrained named option.  The
             # provisioning profile validates the set before any process exists.
             argv.extend(["--effort", effective_effort])
-        permission_mode = metadata.get("permission_mode")
-        if permission_mode:
-            argv.extend(["--permission-mode", str(permission_mode)])
-        allowed_tools = metadata.get("allowed_tools")
-        if isinstance(allowed_tools, Sequence) and not isinstance(allowed_tools, (str, bytes)):
-            for tool in allowed_tools:
-                argv.extend(["--allowedTools", str(tool)])
         enrollment_config = _enrollment_mcp_config(runtime)
+        edit_digest = None
+        spec = runtime.get("managed_worker_spec")
+        if isinstance(spec, Mapping):
+            # Never derive a managed grant from prompts, provider output or runtime metadata.
+            if "permission_mode" in metadata or "allowed_tools" in metadata:
+                raise RuntimeAdapterError("conflicting managed Claude permission metadata")
+            if spec.get("id") in self.settings.managed_claude_worker_mcp_specs:
+                if (
+                    enrollment_config is None
+                    or spec.get("adapter") != "claude"
+                    or runtime.get("adapter") != "claude"
+                    or spec.get("state") != "enabled"
+                    or not runtime.get("id")
+                    or spec.get("runtime_session_id") != runtime["id"]
+                ):
+                    raise RuntimeAdapterError("unbound managed Claude permission grant")
+                edit_digest = _managed_claude_edit(
+                    self.settings.managed_claude_edit_grants, spec, message
+                )
+                argv.extend(["--permission-mode", "dontAsk"])
+                # Freeze this grant even if the Worker catalog grows.
+                for name in (
+                    "cao_ack", "cao_get_context", "cao_get_inbox", "cao_mark_handled",
+                    "cao_report", "cao_runtime_heartbeat",
+                ):
+                    argv.extend(["--allowedTools", f"mcp__cao_control_plane__{name}"])
+        else:
+            permission_mode = metadata.get("permission_mode")
+            if permission_mode:
+                argv.extend(["--permission-mode", str(permission_mode)])
+            allowed_tools = metadata.get("allowed_tools")
+            if isinstance(allowed_tools, Sequence) and not isinstance(allowed_tools, (str, bytes)):
+                for tool in allowed_tools:
+                    argv.extend(["--allowedTools", str(tool)])
         if enrollment_config is not None:
             argv.extend(
                 [
@@ -2572,6 +2698,25 @@ class ClaudeAdapter(RuntimeAdapter):
             publication_settings, launch_env = claude_launch_policy(
                 self.settings.worker_publication_forbidden_terms, launch_env
             )
+            if edit_digest:
+                launch_env.update(
+                    CAO_WORK_EDIT_DIGEST=edit_digest,
+                    CAO_WORK_EDIT_PYTHON=sys.executable,
+                    CAO_WORK_EDIT_CHECK=str(Path(__file__).with_name("claude_edit.py")),
+                )
+                hooks = publication_settings.setdefault("hooks", {}).setdefault("PreToolUse", [])
+                hooks.append({
+                    "matcher": "^Edit$",
+                    "hooks": [{
+                        "type": "command",
+                        "command": 'exec "$CAO_WORK_EDIT_PYTHON" -I -S "$CAO_WORK_EDIT_CHECK"',
+                        "timeout": 10,
+                        "onFailure": "block",
+                    }],
+                })
+            update_gate = runtime.get("_claude_update_gate")
+            if update_gate is not None:
+                update_gate.inject(publication_settings, launch_env)
             if publication_settings:
                 argv.extend(["--settings", json.dumps(publication_settings, separators=(",", ":"))])
         workspace_lease = _owner_private_launch_workspace(runtime, metadata)
@@ -2653,6 +2798,14 @@ class ClaudeAdapter(RuntimeAdapter):
         if output_parser is not None:
             output_parser.sink.finish("failed", complete=False)
             success = code == 0 and output_parser.sink.status == "completed"
+            gate = runtime.get("_claude_update_gate")
+            if gate is not None:
+                gate.observe_turn(next(iter(output_parser.denied_operations), ""), success)
+            elif observer := runtime.get("_claude_denial_observer"):
+                for operation in output_parser.denied_operations:
+                    # A diagnostic write failure must never change delivery settlement.
+                    with suppress(Exception):
+                        observer(operation)
             return RuntimeDispatchResult(
                 success=success,
                 native_session_id=output_parser.sink.native_thread_id or native_session_id,
@@ -2905,7 +3058,7 @@ class _JsonRpcProcess:
                 self.mcp_server_failure_reasons.pop(key, None)
 
     @staticmethod
-    def _retained_mcp_status(response: Mapping[str, Any], name: str) -> tuple[str, str]:
+    def _thread_mcp_status(response: Mapping[str, Any], name: str, *, fresh_worker: bool) -> tuple[str, str]:
         if "error" in response:
             return "unavailable", "unavailable"
         result = response.get("result")
@@ -2920,28 +3073,53 @@ class _JsonRpcProcess:
         }:
             status = "unavailable"
         tools = current.get("tools")
+        if current.get("toolsError") is not None or not isinstance(tools, Mapping):
+            return status, "unavailable"
         usable = (
-            current.get("toolsError") is None and isinstance(tools, Mapping) and bool(tools)
+            bool(tools)
             and all(isinstance(tool, Mapping) and isinstance(tool.get("name"), str)
                     and bool(tool["name"]) and isinstance(tool.get("inputSchema"), Mapping)
                     for tool in tools.values())
         )
+        if usable and fresh_worker:
+            usable = set(WORKER_MCP_REQUIRED_TOOLS).issubset(tool["name"] for tool in tools.values())
         return status, "available" if usable else "unavailable"
 
     async def wait_for_mcp_server_ready(
         self, name: str, timeout: float, *, thread_id: str, query_current_status: bool = False,
+        fresh_worker: _ManagedWorkerActivityMonitor | None = None,
     ) -> str:
         deadline = asyncio.get_running_loop().time() + timeout
         probe_status = ""
         probe_catalog = ""
         probe_id = None
-        if query_current_status and self.mcp_server_states.get((thread_id, name)) not in {"ready", "failed"}:
-            # Status replies and transitions share this stream and the same startup deadline.
-            probe_id = await self._send_request("mcpServerStatus/list", {
-                "threadId": thread_id, "serverName": name,
-                "detail": "toolsAndAuthOnly", "limit": 1,
-            })
+
+        async def probe() -> None:
+            nonlocal probe_id, probe_status, probe_catalog
+            if asyncio.get_running_loop().time() >= deadline:
+                raise TimeoutError
             probe_status, probe_catalog = "unavailable", "unavailable"
+            async with asyncio.timeout_at(deadline):
+                probe_id = await self._send_request("mcpServerStatus/list", {
+                    "threadId": thread_id, "serverName": name,
+                    "detail": "toolsAndAuthOnly", "limit": 1,
+                })
+
+        async def read_starting(worker: _ManagedWorkerActivityMonitor, budget: float) -> dict[str, Any]:
+            # Authentication commits independently of the provider stream. Keep
+            # the same reader across the probe so partial frames are never lost.
+            reader = asyncio.create_task(self.read_line(budget))
+            auth = asyncio.create_task(worker.wait_for_launch_authentication(deadline))
+            try:
+                await asyncio.wait((reader, auth), return_when=asyncio.FIRST_COMPLETED)
+                if not reader.done() and auth.result() and worker.current_launch_authenticated():
+                    await probe()
+                return await reader
+            finally:
+                reader.cancel()
+                auth.cancel()
+                await asyncio.gather(reader, auth, return_exceptions=True)
+
         while True:
             # App-server may emit app-scoped and thread-scoped startup events
             # for the same configured name.  A stale app-scoped cancellation
@@ -2957,15 +3135,31 @@ class _JsonRpcProcess:
             if remaining <= 0:
                 raise McpStartupError("mcp_startup_timeout", status=state,
                     probe_status=probe_status, probe_catalog=probe_catalog)
-            if probe_status == "connected" and probe_catalog == "available":
+            if probe_status == "connected" and probe_catalog == "available" and (
+                fresh_worker is None or (state == "starting" and fresh_worker.current_launch_authenticated())
+            ):
+                if asyncio.get_running_loop().time() >= deadline:
+                    raise McpStartupError("mcp_startup_timeout", status=state,
+                        probe_status=probe_status, probe_catalog=probe_catalog)
                 return "thread_status"
             try:
-                value = await self.read_line(remaining)
+                if not probe_status and fresh_worker is not None and state == "starting":
+                    if fresh_worker.current_launch_authenticated():
+                        await probe()
+                        continue
+                    value = await read_starting(fresh_worker, remaining)
+                elif not probe_status and query_current_status:
+                    await probe()
+                    continue
+                else:
+                    value = await self.read_line(remaining)
             except TimeoutError as error:
                 raise McpStartupError("mcp_startup_timeout", status=state,
                     probe_status=probe_status, probe_catalog=probe_catalog) from error
             if probe_id is not None and "method" not in value and value.get("id") == probe_id:
-                probe_status, probe_catalog = self._retained_mcp_status(value, name)
+                probe_status, probe_catalog = self._thread_mcp_status(
+                    value, name, fresh_worker=fresh_worker is not None,
+                )
                 probe_id = None
             else:
                 self._observe_notification(value)
@@ -4479,6 +4673,7 @@ class CodexAppServerAdapter(RuntimeAdapter):
                 else:
                     mcp_readiness_source = await rpc.wait_for_mcp_server_ready(
                         managed_mcp_server_name, startup_remaining(), thread_id=native_thread_id,
+                        fresh_worker=activity_monitor if enrollment_config is not None else None,
                     )
             input_text = render_message(message)
             if activity_monitor is not None and message.get("kind") in {"assignment", "instruction"}:
@@ -4715,7 +4910,7 @@ class CodexAppServerAdapter(RuntimeAdapter):
                     "delivery_method": delivery_method_name,
                     "delivery_acceptance": delivery_acceptance,
                     **({"mcp_startup_readiness_source": mcp_readiness_source}
-                       if retained_thread and mcp_readiness_source in {"notification", "thread_status"} else {}),
+                       if mcp_readiness_source == "thread_status" or (retained_thread and mcp_readiness_source == "notification") else {}),
                     **({"mcp_startup_ready_notification_observed": (native_thread_id, managed_mcp_server_name) in rpc.mcp_server_ready_keys}
                        if mcp_readiness_source == "thread_status" else {}),
                 },
@@ -6529,7 +6724,36 @@ class Dispatcher:
                 output_capture_reserved = True
                 runtime["_worker_output_observer"] = observe_worker_output
                 runtime["_worker_dispatch_observer"] = observe_worker_dispatch
-            result = await adapter_for_runtime.dispatch(runtime, message)
+            payload = message.get("payload")
+            if (
+                managed_worker and bound_attempt_id and runtime["adapter"] == "claude"
+                and isinstance(payload, Mapping)
+                and isinstance((metadata := payload.get("metadata")), Mapping)
+                and message.get("kind") == "assignment"
+                and "claude_update" in metadata
+            ):
+                from .claude_update import UpdateGate
+
+                gate = UpdateGate(self.service, runtime, message, delivery, self.owner_token)
+                runtime["_claude_update_gate"] = gate
+                async with gate.listen():
+                    result = await adapter_for_runtime.dispatch(runtime, message)
+            else:
+                if (
+                    managed_worker and bound_attempt_id and runtime["adapter"] == "claude"
+                    and isinstance(runtime.get("managed_worker_spec"), Mapping)
+                    and message.get("kind") in {"assignment", "instruction"}
+                ):
+                    def record_denial(operation: str) -> None:
+                        with self.db.transaction() as connection:
+                            self.service._event(
+                                connection, "claude.update_permission", "work_item",
+                                message["work_item_id"], runtime["principal_id"],
+                                {"stage": "provider_reported_denial", "operation": operation},
+                            )
+
+                    runtime["_claude_denial_observer"] = record_denial
+                result = await adapter_for_runtime.dispatch(runtime, message)
         except OwnerPrivateLaunchBlocked as error:
             owner_private_launch_code = error.code
             result = RuntimeDispatchResult(

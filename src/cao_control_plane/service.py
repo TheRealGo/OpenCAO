@@ -13,7 +13,7 @@ import socket
 import sqlite3
 import unicodedata
 import uuid
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import nullcontext, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -27,6 +27,7 @@ from . import (
     futura,
     goal_graph,
     planning_recall,
+    project_map,
     purpose_continuation,
     submission_review,
 )
@@ -228,7 +229,7 @@ from .worker_output import (
     reconcile_abandoned_captures,
     require_reviewable_output_tx,
 )
-from .worker_projects import project_root_tx
+from .worker_projects import project_labels_tx, project_root_tx
 from .worker_purpose import (
     CONTRIBUTION_KEY,
     PURPOSE_GUIDANCE,
@@ -3994,7 +3995,10 @@ class ControlPlane:
                 for row in rows
             ]
             graphs = goal_graph.current_tx(connection, attachment_id, workers)
+            labels = project_labels_tx(connection, [w["worker_thread_id"] for w in workers])
             for worker in workers:
+                if label := labels.get(worker["worker_thread_id"]):
+                    worker["project_label"] = label
                 contract = (worker.get("worker_purpose") or {}).get("contract", {})
                 if step := contract.get("case_step"):
                     worker["case_decision"] = self._case_decision_tx(connection, attachment_id, step["case_id"])
@@ -4324,6 +4328,10 @@ class ControlPlane:
         )
         return refreshed
 
+    def project_goal_map(self, actor: dict[str, Any], request: project_map.MapRequest) -> dict[str, Any]:
+        with self.db.transaction(immediate=bool(request.tree or request.placement)) as connection:
+            return project_map.command(self, connection, actor, request)
+
     @reviewed_command
     def decide_shared_goal(self, actor: dict[str, Any], request: goal_graph.GoalUpdate) -> dict[str, Any]:
         with self.db.transaction() as connection:
@@ -4634,9 +4642,14 @@ class ControlPlane:
         with self.db.transaction() as connection:
             result = self._instruct_worker_thread_tx(connection, actor, request)
             purpose = worker_purpose_tx(connection, request.worker_thread_id)
-            return {**result, **goal_graph.related(
-                goal_graph.current_tx(connection, actor["_cao_attachment_id"]), purpose,
-            )}
+            attachment = actor["_cao_attachment_id"]
+            graphs = goal_graph.current_tx(connection, attachment)
+            projects = project_map.Projects(connection, attachment, graphs)
+            pid = projects.members.get(request.worker_thread_id)
+            positions = project_map.locate(connection, attachment, projects, pid, projects.goals[pid],
+                                           work_id=result["task"]["work_item_id"])
+            return {**result, **goal_graph.related(graphs, purpose),
+                    **({"map_position": positions[0]} if positions else {})}
 
     def _instruct_worker_thread_tx(
         self, connection: sqlite3.Connection, actor: dict[str, Any], request: InstructWorkerThreadInput,
@@ -4784,6 +4797,13 @@ class ControlPlane:
                 expected_worker_thread_generation=request.expected_generation,
                 admission=admission,
             )
+            if request.map_goal_id:
+                projects = project_map.Projects(connection, attachment_id, goal_graph.current_tx(connection, attachment_id))
+                project_map.place(
+                    self, connection, actor, attachment_id,
+                    project_map.Placement(work_item_id=work["id"], goal_version=1, goal_id=request.map_goal_id),
+                    projects, projects.members.get(request.worker_thread_id),
+                )
             directive = self._create_directive_tx(
                 connection,
                 actor_id=str(actor["id"]),
@@ -9138,13 +9158,6 @@ class ControlPlane:
             raise ValidationError("supervision reconciliation limit must be between 1 and 1000")
         now = utc_now()
         rearmed = 0
-        live_delivery_states = {
-            DeliveryState.QUEUED.value,
-            DeliveryState.LEASED.value,
-            DeliveryState.DISPATCHED.value,
-            DeliveryState.DELIVERED.value,
-            DeliveryState.ACKNOWLEDGED.value,
-        }
         from .adaptation import clear_checked_notifications, stalled_notifications
 
         stalled = stalled_notifications()
@@ -9180,38 +9193,34 @@ class ControlPlane:
                   AND work.state NOT IN ('completed', 'canceled', 'failed', 'suspended')
                   AND work.supervisor_attachment_id IS NOT NULL
                   AND {cao_automatic_wake_ready_sql()}
+                  AND NOT EXISTS (
+                    SELECT 1 FROM reasoner_turns t WHERE t.boundary_id = boundary.id
+                      AND t.supervisor_id = work.supervisor_id
+                      AND t.state = 'leased' AND t.lease_expires_at >= ?
+                  )
+                  AND NOT EXISTS (
+                    SELECT 1 FROM messages m JOIN message_deliveries d ON d.message_id = m.id
+                    WHERE m.work_item_id = boundary.work_item_id AND m.attempt_id = boundary.attempt_id
+                      AND m.goal_version = boundary.goal_version
+                      AND m.goal_packet_digest = boundary.goal_packet_digest
+                      AND m.task_packet_digest = boundary.task_packet_digest
+                      AND d.recipient_id = work.supervisor_id
+                      AND d.recipient_attachment_id = work.supervisor_attachment_id
+                      AND json_valid(m.payload_json)
+                      AND json_extract(m.payload_json, '$.boundary_id') = boundary.id
+                      AND d.state <> 'handled'
+                  )
                 ORDER BY boundary.created_at, boundary.id
                 LIMIT ?
                 """,
-                (limit,),
+                (now, limit),
             ).fetchall()
             for boundary in boundaries:
-                active_turn = connection.execute(
-                    """
-                    SELECT id FROM reasoner_turns
-                    WHERE boundary_id = ? AND supervisor_id = ?
-                      AND state = ? AND lease_expires_at >= ?
-                    LIMIT 1
-                    """,
-                    (
-                        boundary["id"],
-                        boundary["supervisor_id"],
-                        ReasonerTurnState.LEASED.value,
-                        now,
-                    ),
-                ).fetchone()
-                if active_turn is not None:
-                    continue
                 deliveries = self._boundary_delivery_rows_tx(
                     connection,
                     boundary_id=str(boundary["id"]),
                     recipient_id=str(boundary["supervisor_id"]),
                 )
-                delivery_states = {str(row["state"]) for row in deliveries}
-                if delivery_states & live_delivery_states:
-                    continue
-                if DeliveryState.DEAD.value in delivery_states:
-                    continue
                 revision = len(deliveries) + 1
                 message = self._message(
                     connection,
@@ -12388,17 +12397,50 @@ class ControlPlane:
             ).rowcount
             if updated_attempt != 1:
                 raise ConflictError("terminal Worker recovery lost its Attempt fence")
+            runtime_evidence = ""
             if reason == "worker_inactive_timeout":
                 summary = "Managed Worker became inactive before reporting progress."
             elif reason == "runtime_unavailable":
                 summary = "Managed Worker runtime was unavailable before launch."
-                if self._assignment_delivery_recovery_evidence_tx(connection, row)["failure_code"] == (
-                    "owner_private_policy_workspace_unavailable"
-                ):
+                delivery_facts = self._assignment_delivery_recovery_evidence_tx(connection, row)
+                if delivery_facts["failure_code"] == "owner_private_policy_workspace_unavailable":
                     summary = (
                         "The registered Worker Directory is unavailable. Verify its location "
                         "and identity before continuing. A moved Directory requires a new registration."
                     )
+                elif progress_exists or delivery_facts["mcp_authority_boundary"] == "crossed" or (
+                    delivery_facts["outcome"] in {"delivered", "unknown"}
+                ):
+                    runtime_evidence = "activity"
+                    summary = "Worker runtime unavailable. Check delivery and activity before continuing."
+                    # Presentation only. A terminal receipt cannot certify dispatch settlement.
+                    saved_final = connection.execute(
+                        """
+                        SELECT 1 FROM worker_output_streams s
+                        JOIN worker_output_receipts t ON t.stream_id=s.id AND t.id=s.terminal_output_id
+                        JOIN worker_output_receipts f ON f.stream_id=s.id
+                        JOIN worker_enrollments e ON e.runtime_session_id=s.runtime_session_id
+                        JOIN message_deliveries d ON d.message_id=s.source_message_id
+                          AND d.runtime_session_id=s.runtime_session_id AND d.generation=s.delivery_generation
+                        WHERE s.attempt_id=? AND s.runtime_session_id=? AND s.work_generation=?
+                          AND s.settled_at='' AND e.generation BETWEEN s.enrollment_generation
+                                                                  AND s.enrollment_generation+1
+                          AND t.turn_status='completed' AND t.complete=1
+                          AND f.phase='final' AND f.capture_state='available' AND f.complete=1 AND f.byte_count>0
+                          AND d.recipient_id=? AND s.source_message_id=(
+                              SELECT m.id FROM messages m JOIN message_deliveries dst ON dst.message_id=m.id
+                              WHERE m.attempt_id=s.attempt_id AND dst.recipient_id=d.recipient_id
+                              ORDER BY m.sequence DESC LIMIT 1)
+                        LIMIT 1
+                        """,
+                        (row["id"], runtime_id, row["work_generation"], row["worker_id"]),
+                    ).fetchone()
+                    if saved_final:
+                        runtime_evidence = "saved_final"
+                        summary = (
+                            "Worker saved a final answer and a completed turn for this input. "
+                            "Runtime settlement is unconfirmed. Inspect the saved output without resending."
+                        )
             elif reason == "runtime_provider_rate_limited":
                 summary = (
                     "Managed Worker provider rate-limited the runtime after durable progress."
@@ -12428,6 +12470,7 @@ class ControlPlane:
                     metadata={
                         "reason": reason,
                         "runtime_recovery": True,
+                        **({"runtime_evidence": runtime_evidence} if runtime_evidence else {}),
                         **(
                             {"dynamic_thread_recovery": True}
                             if same_thread_provider_recovery
@@ -15522,11 +15565,14 @@ class ControlPlane:
               AND d.kind = 'wait_system' AND d.recovery_blocker <> ''
             WHERE work.state = 'waiting_supervisor' AND work.attention_owner = 'cao'
               AND {cao_automatic_wake_ready_sql()}
-            ORDER BY work.created_at, work.id LIMIT ?
-            """, (limit,),
-        ).fetchall()
+            ORDER BY work.created_at, work.id
+            """
+        )
+        # An unchanged hold cannot consume the budget for independent decisions.
         rearmed = 0
         for work in candidates:
+            if rearmed >= limit:
+                break
             held = system_recovery_boundary_tx(connection, work)
             if held is None or self._system_recovery_blocker_tx(connection, work, rearming=held):
                 continue
@@ -15673,7 +15719,32 @@ class ControlPlane:
                 work_item_id=str(work["id"]), attempt_id=str(held["attempt_id"]),
                 goal_version=int(held["goal_version"]),
                 idempotency_key=f"system-recovery-ready:{held['id']}",
+                recovery_source_boundary_id=str(held["id"]),
             )
+            # The new decision wake carries the outstanding impact. Retire only
+            # untouched notices for this exact disposition, never a claimed send.
+            retired = connection.execute(
+                """UPDATE message_deliveries SET state='dead', reactivation_policy='terminal',
+                       last_error='system_recovery_ready', updated_at=?
+                   WHERE recipient_id=? AND recipient_attachment_id=? AND state='queued'
+                     AND generation=1 AND attempts=0 AND owner_token='' AND lease_until IS NULL
+                     AND message_id IN (
+                       SELECT id FROM messages WHERE work_item_id=? AND attempt_id=?
+                         AND sender_id=? AND kind='system' AND json_valid(payload_json)
+                         AND json_extract(payload_json,'$.action')='requester_escalation'
+                         AND json_extract(payload_json,'$.disposition')='wait_system'
+                         AND json_extract(payload_json,'$.disposition_id')=?
+                         AND json_extract(payload_json,'$.source_boundary_id')=?
+                     ) RETURNING message_id""",
+                (now, work["supervisor_id"], work["supervisor_attachment_id"], work["id"],
+                 held["attempt_id"], work["supervisor_id"], held["disposition_id"], held["id"]),
+            ).fetchall()
+            for row in retired:
+                self._event(
+                    connection, "message.delivery_superseded", "message", str(row["message_id"]), "",
+                    {"reason_code": "system_recovery_ready", "boundary_id": boundary["id"]},
+                    causation_id=str(row["message_id"]),
+                )
         self._event(
             connection, "cao.system_recovery_ready", "work_item", str(work["id"]),
             str(work["supervisor_id"]),
@@ -16409,6 +16480,14 @@ class ControlPlane:
                     requested_kind=request.kind,
                     turn=turn, request_digest=digests[0],
                 )
+
+        # Same-version commands bypass task sealing. Check the current decision
+        # in this transaction, after replay and before recording the disposition.
+        if request.kind in _COMMAND_DISPOSITIONS and work["managed_worker_thread_id"]:
+            goal_graph.require_continuation(
+                goal_graph.current_tx(connection, work["supervisor_attachment_id"]),
+                work["id"], work["goal_version"],
+            )
 
         effective_instruction = request.instruction
         if recovery == "system_reconciliation" and request.kind in _COMMAND_DISPOSITIONS:
@@ -22800,6 +22879,12 @@ class ControlPlane:
     def start_effect(self, actor: dict[str, Any], request: EffectCheckInput) -> dict[str, Any]:
         if actor["id"] != request.principal_id:
             self._require_role(actor, PrincipalRole.CAO)
+        return self._start_effect(actor["id"], request, None)
+
+    def _start_effect(
+        self, actor_id: str, request: EffectCheckInput,
+        guard: Callable[[sqlite3.Connection, dict[str, Any]], None] | None,
+    ) -> dict[str, Any]:
         operation_id = _id("op")
         now = utc_now()
         with self.db.transaction() as connection:
@@ -22839,6 +22924,8 @@ class ControlPlane:
                         "cleanup effect does not target a prepared close inventory item"
                     )
             decision = self._effect_decision_tx(connection, request)
+            if guard is not None:
+                guard(connection, decision)
             if decision["decision"] != "allow":
                 raise AuthorizationError(
                     "effect is not authorized",
@@ -22941,7 +23028,7 @@ class ControlPlane:
                 "effect.started",
                 "effect_operation",
                 operation_id,
-                actor["id"],
+                actor_id,
                 {**request.model_dump(mode="json"), **({"case_decision": decision} if request.case_step else {})},
             )
         return self.get_effect_operation(operation_id)
@@ -27003,6 +27090,7 @@ class ControlPlane:
         recipient_cao_attachment_id: str | None = None,
         create_delivery: bool = True,
         checkpoint_review: sqlite3.Row | None = None,
+        recovery_source_boundary_id: str | None = None,
     ) -> dict[str, Any]:
         recipients = list(
             dict.fromkeys(
@@ -27108,12 +27196,38 @@ class ControlPlane:
                 if kind == MessageKind.SYSTEM and payload.get("action") == "requester_escalation":
                     if payload.get("disposition") == "pause":
                         saved_presentation["notice_kind"] = "work_pause"
-                    elif payload.get("disposition") == "wait_system" and connection.execute(
-                        f"""SELECT 1 FROM boundary_dispositions d JOIN boundaries b ON b.id=d.boundary_id
-                            JOIN attempts a ON a.id=b.attempt_id WHERE d.id=? AND b.work_item_id=?
-                            AND {REPORTED_HOLD_SQL}""", (payload.get("disposition_id"), work_item_id),
-                    ).fetchone():
-                        saved_presentation["notice_kind"] = "reported_blocker"
+                    elif payload.get("disposition") == "wait_system":
+                        # Seal the origin once. A queued prompt must survive a version change.
+                        hold = connection.execute(
+                            f"""SELECT {REPORTED_HOLD_SQL} AS reported, b.metadata_json, b.kind
+                                FROM boundary_dispositions d JOIN boundaries b ON b.id=d.boundary_id
+                                JOIN attempts a ON a.id=b.attempt_id WHERE d.id=? AND b.work_item_id=?""",
+                            (payload.get("disposition_id"), work_item_id),
+                        ).fetchone()
+                        origin = "technical_hold"
+                        if payload.get("origin") == "system_supervision_recovery":
+                            origin = str(payload.get("reason_code"))
+                        elif hold and hold["reported"]:
+                            saved_presentation["notice_kind"] = "reported_blocker"
+                        elif hold and hold["kind"] == "failure":
+                            metadata = _load(hold["metadata_json"], {})
+                            if (isinstance(metadata, dict) and metadata.get("runtime_recovery") is True
+                                    and not metadata.get("source_boundary_id")
+                                    and metadata.get("reason") in (
+                                        "runtime_unavailable", "runtime_dispatch_failed",
+                                        "worker_inactive_timeout", "runtime_provider_rate_limited",
+                                    )):
+                                origin = str(metadata["reason"])
+                                evidence = metadata.get("runtime_evidence")
+                                if origin == "runtime_unavailable" and evidence in ("saved_final", "activity"):
+                                    origin = f"{origin}_{evidence}"
+                        saved_presentation["recovery_origin"] = origin
+                        if str(idempotency_key).startswith("requester-escalation-recovery:"):
+                            saved_presentation["communication_retry"] = "yes"
+                elif (kind == MessageKind.SYSTEM and payload.get("action") == "review_runtime_boundary"
+                      and recovery_source_boundary_id):
+                    saved_presentation["notice_kind"] = "recovery_ready"
+                    saved_presentation["source_boundary_id"] = recovery_source_boundary_id
             if saved_presentation is not None:
                 payload["notification_presentation"] = saved_presentation
         payload_digest = _digest(payload)

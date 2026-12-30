@@ -214,8 +214,8 @@ environment values.
 
 MCP/app-server startup has its own short deadline. The managed server receives
 that same configured startup budget; an implicit provider default cannot impose
-a shorter hidden timeout. Only `ready` for the exact thread/server establishes
-readiness. An exact `failed` state stops before input submission with
+a shorter hidden timeout. A `ready` event must match the exact thread and server.
+An exact `failed` state stops before input submission with
 `mcp_startup_failed`; transient cancellation may still progress to ready within
 the deadline. Failures retain only the bounded last startup state and supported
 authentication reason, never arbitrary provider errors or native locators.
@@ -224,12 +224,24 @@ one bounded `mcpServerStatus/list` request for that exact thread and managed
 server. Only a current `connected` runtime with a usable tool catalog and no
 discovery error establishes readiness. A cached catalog with null runtime state,
 another server, an empty catalog, or a Control Plane heartbeat is insufficient.
-The read shares the existing startup deadline and does not poll or reset it.
+For a newly created managed Worker, the same one-shot read is allowed only
+while the exact thread/server is `starting` and the current enrollment
+generation has authenticated and heartbeated. If startup is observed first,
+the adapter waits for local database commits alongside the existing RPC read.
+A late handshake can trigger that single read without another provider event.
+A cancellation before the reply cannot authorize input from that snapshot.
+See `tests/test_late.py` for ordering, expiry and generation changes.
+Admission by snapshot also requires all required Worker tools, a still-current
+launch and the same startup state. Without this evidence the adapter still
+needs the exact ready event. The read shares the existing startup deadline
+and does not poll or reset it. This does not authorize redelivery.
+See `tests/test_startup_reconciliation.py` for the missing-transition case,
+failure notification queue acceptance and separate supervisor judgment.
 The adapter reads the status reply and startup notifications from the same
 stream until the startup deadline. A ready notification can admit the turn
 while the status request is pending, and a matching usable reply can admit it
 when the ready transition was missed. Failure diagnostics keep
-only fixed probe status/catalog enums; successful retained dispatch records its readiness
+only fixed probe status/catalog enums; successful dispatch via a snapshot records its readiness
 source. Release E2E must cover later inputs on the same retained Worker and native
 history across new process/broker launches, as well as initial activation.
 After a managed Worker has
@@ -311,6 +323,12 @@ may also bind the same Turn; contradictory identities are refused. Input
 preparation, hooks or compaction may delay that item event after activation.
 The bounded startup deadline applies until activation is established, rather
 than interrupting an already started Turn while waiting for that later event.
+A Worker can acknowledge the initial assignment over MCP while the
+dispatcher is still reading the start response. That ACK releases the delivery
+lease. The same dispatcher can still record the matching provider start
+under its active output reservation and current authenticated generation.
+Keep the receipt intact. Do not rebind the thread, replay an unknown
+delivery, or treat the ACK as a provider response.
 A heartbeat or empty ACK cannot establish activation. Activation remains
 separate from the Worker's evidence-bearing `execution_started` report and
 business completion. The [official App Server contract](https://learn.chatgpt.com/docs/app-server)
@@ -519,6 +537,60 @@ credential without crossing the separate effect-authority boundary.
 
 Adapter name: `claude`
 
+Managed provisioning writes empty runtime metadata. The dispatcher loads the
+bound spec through `_runtime_view` and supplies the enrollment bridge. For
+explicitly authorized noninteractive Worker communication, the server owner
+can set this optional array in the server TOML (synthetic ID shown).
+
+```toml
+[runtime]
+managed_claude_worker_mcp_specs = ["mws_0123456789abcdef0123456789abcdef"]
+```
+
+Use only exact spec IDs from the server's managed runtime view for which all
+six Worker calls are authorized. This setting lasts across Work and native
+resume on that spec. Remove the entry and reload server configuration before
+the next launch to withdraw it. Omission or an empty array adds no grant.
+Never infer an ID or permission from a prompt or a case approval.
+
+On both print and resume, the Claude adapter requires the selected enabled
+Claude spec to match the runtime and have an injected bridge. A broken binding
+or conflicting managed permission metadata fails before spawn. The adapter
+passes `--permission-mode dontAsk` with individual `--allowedTools` entries for
+`mcp__cao_control_plane__` plus each of `cao_get_context`, `cao_get_inbox`,
+`cao_ack`, `cao_mark_handled`, `cao_report` and `cao_runtime_heartbeat`.
+These six calls alone never authorize an edit.
+
+For a separately approved local replacement on a selected spec, the server
+owner can set `managed_claude_edit_grants` under `[runtime]` before dispatch.
+Each entry is `binding:edit` with two lowercase SHA-256 hex digests. Compute
+each with `cao_control_plane.canonical.canonical_sha256` over the following
+ordered JSON arrays, using the exact sealed records and authorized input.
+
+- Binding uses `[spec.id, spec.policy_binding_digest, message.work_item_id,
+  message.attempt_id, message.id, message.message_digest, message.task_packet_digest]`.
+- Edit uses `["Edit", tool_input]`. Supply the exact absolute `file_path`,
+  nonempty `old_string`, and `new_string`. If `replace_all` is present it must
+  be false and included in the digest. Only an existing regular, single-link
+  file within the hook working directory with no hidden components or
+  symbolic links is eligible.
+
+Allow at most one digest per binding. Removal or replacement takes effect
+when the server reloads settings before the next launch. It does not cancel
+an already running process. For a bound assignment or instruction the adapter
+adds a process-local PreToolUse check beside publication hooks. This check
+returns allow only for the exact Edit input. No blanket Edit, Write, shell,
+publication or spending permission is added. A business approval does not
+create this launch setting and the setting cannot authorize a business effect.
+The check does not execute the edit, guarantee one-time execution, or override
+the need to reconcile unknown outcomes. Never resend an ambiguous delivery.
+
+Run `pytest tests/test_managed_claude_permissions.py tests/test_managed_claude_edit.py`
+for local process controls. Verify hook invocation, permission precedence,
+input normalization and actual receipt on an authorized CLI before rollout.
+
+The following metadata example applies only to unmanaged launches.
+
 ```json
 {
   "command": ["claude"],
@@ -540,6 +612,65 @@ For each managed launch it supplies an inline `--mcp-config`; the config adds
 the secretless control-plane bridge without hiding project or user MCP servers
 that the Worker may need for its task. It contains only the one-shot capability
 socket locator, never the ticket or bearer.
+
+### Managed Claude update of an existing change
+
+This optional path covers a zero-cost update through one named MCP tool,
+`mcp__<server>__update_pull_request` (server segment letters, digits or
+hyphens). It does not infer that a historical request used this tool.
+Shell commands and other schemas receive no approval. Confirm the actual
+server binding, tool and input independently before considering this path.
+
+Only use an existing single-use external grant addressed to the Worker
+principal. A supervisor delegation, a case-bound purpose, a preparation-only
+instruction and a standing grant are ineligible. No grant is created here.
+The exact grant must already cover the following fields before Instruct.
+Use `canonical_sha256` from `canonical.py` for H and lowercase hex.
+
+- Target is `change-` followed by H of `[owner, repo, pullNumber]`. Action is
+  `update_existing`. Input has only string owner, repo, body and a positive
+  integer pullNumber. Content digest is H(input). Argv digest is H of
+  `[full_tool_name, input]`.
+- Workdir digest binds the workspace and one planned instruction. Use H of
+  `[spec.id, spec.workspace_ref, spec.policy_binding_digest, purpose.digest,
+  source_id]`. The existing source ID is `instruct-worker-thread:` followed
+  by the exact Worker thread ID, a colon and the service's SHA-256 of the
+  UTF-8 security canonical JSON of the Instruct idempotency key.
+- For an already opted-in Claude spec, pass H(grant ID) as
+  `metadata.claude_update` on that Instruct. This opaque selector grants
+  nothing on its own. Do not put tool arguments or credentials in metadata.
+  No new setting is written between assignment and dispatch.
+
+The initial Assignment on fresh or resumed CLI launch installs a local
+PreToolUse check alongside publication protection. Marked launches restrict
+other integrations, Bash and WebFetch. Leave unrelated assignments unmarked.
+The private socket checks the launch process lineage. At the tool request the
+server rechecks the active Work, purpose, delivery, enrollment, publication
+terms and current ledger. Only a matching atomic reservation can return allow.
+Unresolved operations stay fenced even after a clean turn. Use the existing
+effect reconciliation process. Never infer receipt from reservation.
+
+Inspect Work events `claude.update_permission` for stage and operation class.
+`armed` means the transport was prepared. `no_request` means no bound hook
+request was observed. `unsupported_method`, `missing_binding`, `work_denied`,
+`launch_denied`, `invalid_input`, `grant_denied`, `publication_denied` and
+`verify_remote` localize the refusal. `provider_reported_denial` reflects
+provider evidence only. `reserved`, `outcome_unconfirmed` and
+`turn_finished_unverified` cannot establish remote success. Diagnostics
+retain no tool arguments, tool names, paths or response bodies.
+
+When `metadata.claude_update` is omitted, managed Claude assignments and
+instructions can still record `provider_reported_denial` from the bound CLI
+result's structured `permission_denials`. No update hook is installed for
+this diagnostic. Each named class is recorded once per result (`shell` for
+Bash, `integration` for MCP, `unknown` otherwise). Prose, an error status
+alone and unrelated turns are insufficient. Absence of this diagnostic
+does not prove approval or execution. An explicitly null selector still
+enters the existing update gate and cannot authorize an update.
+
+Run `pytest tests/test_claude_denial.py` for omitted and null comparisons.
+Run `pytest tests/test_claude_update.py` for the isolated dispatch matrix.
+The transport double does not validate native socket access or CLI behavior.
 
 ## Retired tmux transport and transcript visibility
 

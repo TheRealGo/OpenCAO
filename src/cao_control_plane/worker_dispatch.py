@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import json
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -75,9 +76,33 @@ def observe_dispatch(
             (runtime_id, attempt_id, delivery_message_id, delivery_generation, enrollment_generation),
         ).fetchone()
         latest = service._latest_attempt_tx(connection, str(row["work_item_id"])) if row else None
+        # ACK releases the delivery lease, not the dispatcher's capture reservation.
+        # Only the bound provider start may arrive through this second ordering.
+        received_start = (
+            row is not None and row["delivery_state"] in {"acknowledged", "handled"}
+            and not row["owner_token"] and event.kind == "turn_started"
+            and event.activation_source in {"turn_start_reply", "user_message_event"}
+            and row["current_enrollment_generation"] == enrollment_generation
+            and row["enrollment_state"] == "ready" and not row["terminal_output_id"]
+            and connection.execute(
+                """SELECT 1 FROM messages m
+                   JOIN message_deliveries d ON d.message_id = m.id
+                   JOIN attempts a ON a.id = m.attempt_id AND a.worker_id = d.recipient_id
+                   JOIN worker_enrollments e ON e.runtime_session_id = a.runtime_session_id
+                   JOIN runtime_enrollment_tickets t ON t.enrollment_id = e.id AND t.attempt_id = a.id
+                   WHERE m.id = ? AND m.kind = 'assignment' AND a.id = ? AND a.runtime_session_id = ?
+                     AND d.acknowledged_at IS NOT NULL AND d.last_error = ''
+                     AND t.generation = ? AND t.state = 'consumed'
+                     AND NOT EXISTS (SELECT 1 FROM events WHERE aggregate_id = m.id
+                                     AND event_type = 'runtime.message_delivery_unknown')""",
+                (delivery_message_id, attempt_id, runtime_id, enrollment_generation),
+            ).fetchone() is not None
+        )
         if (row is None or not owner_token
                 or not hmac.compare_digest(str(row["owner_token_digest"]), _digest(owner_token))
-                or row["delivery_state"] != "dispatched" or row["owner_token"] != owner_token
+                or (not received_start and (
+                    row["delivery_state"] != "dispatched" or row["owner_token"] != owner_token
+                ))
                 or row["runtime_state"] != "busy" or row["settled_at"]
                 or row["work_state"] in {"completed", "canceled", "failed"}
                 or row["current_generation"] != row["work_generation"]
@@ -155,6 +180,10 @@ def observe_dispatch(
             "AND json_extract(data_json, '$.message_id') = ? ORDER BY sequence DESC LIMIT 1",
             (event_type, attempt_id, delivery_message_id),
         ).fetchone()
+        if received_start and prior is not None:
+            previous = json.loads(prior["data_json"])
+            if any(previous.get(key) != value for key, value in data.items() if key != "activation_source"):
+                raise ConflictError("Worker activation conflicts with the recorded turn")
         if prior is None:
             service._event(connection, event_type, "attempt", attempt_id, "", data,
                            causation_id=delivery_message_id)

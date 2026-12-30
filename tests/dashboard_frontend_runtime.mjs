@@ -174,6 +174,7 @@ class MockEventSource {
 }
 
 const window = {
+  scrollTo({top}) { this.scrollY = top; },
   location: { hash: "", pathname: "/dashboard/" },
   history: { replaceState() {} },
   setTimeout(callback) {

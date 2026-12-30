@@ -3,6 +3,7 @@
 import hashlib
 import json
 import sqlite3
+from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -29,32 +30,40 @@ class CardRequest(BaseModel):
     cards: list[str] = Field(min_length=1, max_length=50)
     action: Literal["start", "wait", "finish", "comment", "high", "normal", "low"]
     comment: str = Field(default="", max_length=500)
+    completion_ref: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
     goal_finish_ref: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
+
+
+def request_target(connection: sqlite3.Connection, state_dir: Path) -> sqlite3.Row | None:
+    if (state_dir / "dashboard-requests.disabled").exists():
+        return None
+    try:
+        route = json.loads((state_dir / "maintenance/hourly/state.json").read_bytes())
+        thread, project = route["current_cao_thread_id"], route["project_digest"]
+        if not isinstance(thread, str) or not isinstance(project, str):
+            return None
+        if thread == route["requester_thread_id"]:
+            return None
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    targets: list[sqlite3.Row] = connection.execute(
+        "SELECT id,principal_id,project_digest,project_scope_digest FROM cao_session_attachments WHERE native_thread_id=? "
+        "AND project_digest=? AND state='active'",
+        (thread, project),
+    ).fetchall()
+    if len(targets) != 1:
+        return None
+    return targets[0]
 
 
 def inventory(
     connection: sqlite3.Connection,
     settings: Settings,
 ) -> dict[str, tuple[dict[str, str], sqlite3.Row, sqlite3.Row, sqlite3.Row | None]]:
-    if (settings.state_dir / "dashboard-requests.disabled").exists():
+    target = request_target(connection, settings.state_dir)
+    if target is None:
         return {}
-    try:
-        route = json.loads((settings.state_dir / "maintenance/hourly/state.json").read_bytes())
-        thread, project = route["current_cao_thread_id"], route["project_digest"]
-        if not isinstance(thread, str) or not isinstance(project, str):
-            return {}
-        if thread == route["requester_thread_id"]:
-            return {}
-    except (OSError, ValueError, KeyError, TypeError):
-        return {}
-    targets = connection.execute(
-        "SELECT id,principal_id FROM cao_session_attachments WHERE native_thread_id=? "
-        "AND project_digest=? AND state='active'",
-        (thread, project),
-    ).fetchall()
-    if len(targets) != 1:
-        return {}
-    target = targets[0]
+    project = target["project_digest"]
     result = {}
     for row in connection.execute(
         """
@@ -72,9 +81,12 @@ def inventory(
             """
             SELECT m.id,json_extract(m.payload_json,'$.request') AS request,d.state,d.handled_at
             FROM messages m JOIN message_deliveries d ON d.message_id=m.id
-            WHERE m.causation_id=? AND m.kind='system' ORDER BY m.sequence DESC LIMIT 1
+            WHERE m.causation_id=? AND m.kind='system'
+              AND json_extract(m.payload_json,'$.generation')=?
+              AND json_extract(m.payload_json,'$.purpose_version') IS ?
+            ORDER BY m.sequence DESC LIMIT 1
         """,
-            (cause,),
+            (cause, row["generation"], row["purpose"]),
         ).fetchone()
         work = connection.execute(
             "SELECT id,goal_version,state FROM work_items WHERE assigned_worker_id=? "
@@ -119,6 +131,23 @@ def submit(service: "ControlPlane", sender: str, request: CardRequest) -> bool:
             for ref in request.cards
         ):
             return False
+        if "completion_ref" in request.model_fields_set:
+            from .dashboard import build_operator_view
+            from .projection import operator_snapshot_tx
+
+            if (request.action != "finish" or len(request.cards) != 1 or not request.completion_ref
+                    or "goal_finish_ref" in request.model_fields_set):
+                return False
+            # Rebuild the same decision and all assignments under the request write lock.
+            snapshot, _ = operator_snapshot_tx(service.db, connection)
+            if not any(
+                item.get("card_ref") == request.cards[0]
+                and item.get("completion_ref") == request.completion_ref
+                and item.get("request_status") not in ("pending", "unconfirmed")
+                and item.get("card_action") != "finish"
+                for item in build_operator_view(snapshot)["ready"]
+            ):
+                return False
         if "goal_finish_ref" in request.model_fields_set:
             from .dashboard_projects import matches_goal_finish_tx
 
@@ -149,7 +178,9 @@ def submit(service: "ControlPlane", sender: str, request: CardRequest) -> bool:
                     "purpose_version": row["purpose"],
                     "observed_work": list(work or ()),
                     "previous_request": card["card_action"],
-                    "handling": "現目的・世代・最新依頼を照合。競合時は古い操作を実行しない。待機予約は次の報告まで保持。外部作用の追加許可なし。",
+                    "handling": ("実行前に現目的の達成と全作業を再照合。残務・不明・変更があれば終了しない。"
+                                 if request.completion_ref else "") +
+                                "現目的・世代・最新依頼を照合。競合時は古い操作を実行しない。待機予約は次の報告まで保持。外部作用の追加許可なし。",
                 },
             )
     return True

@@ -182,6 +182,72 @@ excluded from the assigned packet.
   route to each condition. An `any` or `sum` group preserves requirements common
   to all its branches. The current availability of just one branch does not
   make its source a permanent requirement.
+* Before revising an existing goal, read its `definition.future` (beneficiary,
+  situation, action and observable result) and revision in
+  `cao_list_managed_workers.shared_goals`. Use `cao_decide_shared_goal` with
+  the same `goal_id` and exact `expected_revision` for each step. Record
+  interview observations in `direction.facts` and the rationale in
+  `direction.reason`. Keep proposals separate from decisions.
+  * For `kind=proposal`, give `proposed_future` or a proposed `method` alone.
+    The agreement, evidence and work decisions stay in force.
+  * For `kind=method`, name the new `method` and list affected condition IDs
+    in `affected`. Only their contributions become pending. Prior observations
+    and successful use survive. Record new measurements separately.
+  * For `kind=agreement`, supply the complete revised `definition` when the
+    scene or root changes. By default, reassess all observations. In
+    `direction.retain`, map each still-applicable passed observation ID to
+    its specific justification. Its definition and prerequisite route must
+    remain valid. For example, latency may still apply when admission rules
+    change. Read `history` for before/after, prior evidence and affected Work.
+    Recheck stale observations with fresh evidence, then verify actual use
+    against the revised scene. Rewording old evidence does not prove a new run.
+* Compare frozen `assigned_goals` in `cao_get_work` with the current goal's
+  `contributions`. Match by Work ID, task goal version and original
+  `source_node`. For a one-off without a matching binding, add a
+  `contributions` entry with `work_item_id`, `goal_version`, `source_node`,
+  `prediction` and `reason` for that exact current Work on this attachment.
+  This adds no Worker binding. Link a new one-off version explicitly.
+  Compare the registered project in `cao_project_goal_map` with
+  `work_project` and `goal_project` on the one-off. Placement is a review
+  cue only. It never proves a condition, changes membership or authorizes work.
+  A link between different registered products without `cooperation_reason`
+  stays `unconfirmed`. It does not put the Work on the other product's
+  review list just because the condition names match.
+* On an agreement change check the goal's `unresolved_work` in
+  `cao_list_managed_workers` and in `cao_get_work` for the exact Work/version.
+  This records explicit placements on that goal without a confirmed scope.
+  Leave uncertain records pending. Neither moving a card nor adding a link
+  alone releases the hold. To correct a mistaken cross-product proposal,
+  submit a `withdraw` reassessment on the proposed goal with the original
+  three keys and reason only. This withdraws the link, never the Work.
+  Link the correct condition on the intended goal, reread its revision
+  and reassess it before continuing. Check the old decision in `history`.
+* For real cooperation, specify `cooperation_reason` on the target link.
+  Explain why this Work serves that product and whether the placing
+  product's agreement applies. Record each affected goal separately.
+  If only the other goal applies, changes to that goal drive review.
+  To confirm an uncertain link later, include `cooperation_reason` in
+  a `continue` or `change` reassessment on the target after checking
+  all unresolved placements for this version. Read back `resolved_placements`
+  for their goal IDs and revisions. Repeating a cooperation review keeps
+  earlier resolutions for those exact revisions. Check new pending work
+  separately. Existing pending contributions on
+  either goal still need their own review.
+* For each pending contribution submit `reassessments` with the same three
+  keys, a `decision` and its `reason`. For `continue` give the same current
+  `node` and a prediction. For `change` give the revised `node` and prediction.
+  For `unnecessary` omit both. Read back the decision and check the current
+  node against `definition.conditions`. Unresolved placements and pending or unnecessary contributions
+  prevent both task revision and same-version `cao_dispose_boundary`
+  commands (`continue` and `correct`) for that Work. On
+  `shared_reassessment_required`, read the contributions for the exact
+  Work and version. Resolve pending contributions via `cao_decide_shared_goal`.
+  An unnecessary contribution has no current node. If a new need arises,
+  explicitly use `change` with the new node, prediction and reason.
+  Check the latest condition and prediction before explicitly issuing an
+  appropriate command on the open boundary. Review alone sends nothing.
+  Align changed bindings explicitly. None of these judgments dispatches, cancels, grants authority,
+  clears waits, retries operations or accepts a Worker report.
 * Enter evidence for each observed condition with its verdict and result ID.
   A changed prerequisite invalidates dependent observations until CAO checks
   them again. A continuously valid route in an `any` group preserves the

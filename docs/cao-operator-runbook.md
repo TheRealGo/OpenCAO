@@ -830,7 +830,7 @@ report. Compare the whole scene to direct evidence before declaring success.
 
 When multiple purposes share prerequisites, bind their exact versions to
 [one shared outcome](managed-worker-thread-lifecycle.md#shared-outcomes-across-workers).
-Before instructing, compare loss impact with current priority, deadlines,
+Before instructing, [check the project map](#project-goal-map-and-individual-instructions) and compare loss impact with current priority, deadlines,
 fallbacks, available resources and requester direction. At review, compare the
 frozen assignment with current evidence. Record changed premises and observed
 results with `cao_decide_shared_goal`. After the final report, check shared
@@ -957,6 +957,229 @@ an unavailable catalog parks supervision until an authentic current connection
 returns on that attachment. Unchanged recovery scans cannot create more wakes
 during this wait. Worker command FIFO is unchanged.
 
+### Project goal map and individual instructions
+
+1. Read `cao_list_managed_workers` and `cao_project_goal_map({})`. The
+   latter returns `registered_projects` and the unregistered inventory.
+   Use the exact registered `project_label` returned for the Worker. Registration
+   comes from `cao_new_worker_thread` with a project label. A matching Worker
+   name, public note, shared Directory or similar goal title never assigns a
+   project. Each registration may have one root and has its own revision within the
+   authenticated principal and scope. Work inspection and classification
+   require the original supervising conversation.
+2. Read `cao_project_goal_map({"project_label":"製品A"})`. Use
+   `cao_decide_shared_goal` to register goals and conditions. Futura IDs
+   remain unique within the authenticated scope, so give different goals
+   different IDs even when their titles match. An unbound, unclaimed goal
+   may be assigned explicitly by including it in the tree. A goal bound to
+   multiple products stays unclassified. Removing a branch keeps its
+   product association. Resolve conflicting bindings separately.
+   Submit the complete directed acyclic graph in `tree` with the product's own revision. For example,
+   after registering these IDs, create the first map with
+
+   ```json
+   {"project_label":"製品A","expected_revision":0,"tree":{"root":"admission","branches":[
+     {"parent":"admission","child":"entry","relation":"requires"},
+     {"parent":"admission","child":"speed","relation":"supports"},
+     {"parent":"entry","child":"manual","relation":"alternative"},
+     {"parent":"speed","child":"manual","relation":"supports"}
+   ]}}
+   ```
+
+   For 製品B in the same conversation, read its own map and use its own IDs
+   and revision. Every tree requires a formal registered project, even
+   when no product has been registered yet. Never use 未分類, 所属不明,
+   案件未指定 or a similar placeholder. Confirm the agreed observable
+   result in the selected goal's future before submitting the tree. CAO
+   records this selection as the agreed endpoint. Reread the product's
+   `tree.root` and `overall_outcome` after reconnecting. A changed outcome
+   on a newly recorded tree requires CAO to confirm and resubmit the tree
+   at its current revision. A placement alone cannot confirm it.
+
+   `cao_project_goal_map({})` returns no overall goal. Inspect individual
+   goals under `outside`, their former links under `prior_relations` and
+   existing requests under `instructions`. This works both before and
+   after registration. Historical scope trees supply reference links
+   only. Registration never promotes one. After confirming the product,
+   choose exact eligible IDs in that product's tree. Never infer a link
+   from a title, a project name fragment or a Directory.
+
+   Read each arrow from the outcome to a required subgoal, supporting
+   subgoal or alternative route. Reuse one child ID for a shared result.
+   Each distinct parent may have its own relation to that result. Submit
+   a parent-child pair once. Check every incoming relation after rereading,
+   including after archive and restore. If the agreed endpoint changes,
+   inspect the product's `prior_relations` and current instructions before
+   resubmitting. Never promote old links automatically. Up to 256 edges
+   must connect to the root without cycles. On conflict reread and reconcile
+   the revision. Replacing the tree leaves omitted goals under 図外. The map
+   has no effect on dependencies, evidence, assignment, completion or authority.
+
+   **Plan backwards before assigning work and after every review.** Read
+   `cao_project_goal_map` for the exact product. Confirm who will do what,
+   in which situation, and which observation would establish success.
+   Register that future and its observable conditions with
+   `cao_decide_shared_goal`. For each condition, ask what must already
+   be true, which alternatives would suffice and what merely helps.
+   Repeat until each missing result has a concrete check or an actionable
+   task. Include tasks without a Worker. Reuse a single ID for a result
+   that enables several outcomes. Check that every branch leads back to
+   the agreed future. Never create a root from an inventory of active Work.
+
+   Submit the complete `plan` with the map's `expected_revision`, optionally
+   alongside `tree` and `placement` in one transaction. For example, for
+   a registered goal at revision 1 with observation `roster` whose exact
+   condition reads "Roster matches", a first write can be
+
+   ```json
+   {"project_label":"製品A","expected_revision":0,"tree":{"root":"admission","branches":[]},
+    "plan":{"basis":"The requester agreed to one admission per pass.","unit":null,
+     "goals":[{"id":"admission","revision":1,"y":0,"reason":"Agreed endpoint","effect":"One admission per pass"}],
+     "tasks":[{"id":"compare","owner":"admission","title":"Compare the entrance rosters",
+       "criterion":"Roster matches","condition":"roster","effect":"Either gate can check the same roster",
+       "z":80,"reason":"A stale list lets the same pass through twice"}],
+     "edges":[{"source":"compare","target":"admission","relation":"requires"}]}}
+   ```
+
+   Use the current Futura revision for every goal. Explain what would be
+   lost without that goal (Y), and why each task matters to its owner (Z).
+   Use 0 through 100, including a justified zero. Use null with a reason
+   when evidence is insufficient. Root Y and all goal Z values are zero.
+   A task inherits its sole owner's Y. Send `unit: null` for automatic
+   calibration. On a validated write with no established unit, the service
+   records `roadmap_metrics.initial_unit` when calculable. Otherwise it
+   stays null until a later write. An explicit agreed positive initial unit
+   is also accepted. Read back `plan.unit` and `plan.input.unit`. On later
+   writes null retains the saved factor and a conflicting value is rejected.
+   Reads never calibrate or rescale.
+   Give each task an explicit path to its owner. In `edges`, reverse each
+   tree branch from child to parent, retaining its relation. Add explicit
+   task dependencies and contributions. For each alternative group at a
+   target, give two or more branches the same `group` and use all null
+   `selected` values until deciding, then one true and the rest false.
+
+   Compare `plan.input` against the agreement after reconnecting. Check
+   `plan.versions`, `conditions`, `contributions` and `basis`. A task with
+   no condition stays unverified. Bind it by exact owner condition ID and
+   matching criterion to use that observation. Record new judgments in
+   Futura first. A plan cannot establish evidence, grant authority or
+   dispatch Work. For a single request, check its placement as below,
+   then include the returned `work_item_id`, `goal_version` and a `reason`
+   explaining the expected change in the task's `contribution` object.
+   Link it once and branch to all beneficiaries.
+
+   On `review_required`, compare current facts and missing prerequisites
+   against the saved snapshot. Revisit choices, weights, contributions
+   and next actions before submitting a full replacement with a new
+   `basis`. For changed agreements use Futura's agreement decision first,
+   then reconfirm the tree. Follow `plan.previous_revision` with a read
+   containing only the project label and `plan_revision` to inspect the
+   prior decision. Historical snapshots never supply current evidence.
+   Reconnect and read `cao_project_goal_map` with the exact project label.
+   For a current, publishable plan, compare its `roadmap` with the same
+   product's `operator.goal_maps[].roadmap` from `/dashboard/api/snapshot`.
+   Match the root and goal IDs to `steps[].goal`. Both projections use
+   `roadmap_metrics.project_roadmap` on public input only. A production
+   board also requires the full visible tree and eligible instruction links.
+   Withhold stale, historical, incomplete or unsafe projections. Never use
+   private text as a fallback.
+
+   Compare an available task's `preview` with `progress` after observing
+   that task and refreshing the plan under unchanged assumptions. Check
+   `remaining` and the other branches independently. If progress is null,
+   `confirmation_pending: true` means final confirmation is outstanding.
+   Otherwise check unassessed axes and unresolved choices. Neither state
+   implies completion. Only Futura observations change the facts.
+
+3. For `cao_instruct_worker_thread`, pass the optional `map_goal_id` only
+   after identifying the exact goal in that Worker's registered project.
+   Check `map_position.project_label` and `map_position.goal_id` on the receipt.
+   Omission uses a unique explicit Futura assignment sealed for that Work
+   revision, including pre-map instructions. Zero or multiple distinct
+   targets stay 未整理. A Worker without a registration in a registered
+   scope stays under 案件未指定. Its unique sealed link to an unregistered
+   goal remains visible. To classify it later, omit project_label and use
+   the unregistered revision with placement. The target must also be
+   unregistered and unambiguous. Changes never rewrite the sealed evidence.
+4. To classify later, use the map revision and the exact Work ID and goal
+   version from `instructions`. Submit `project_label`, `expected_revision` and
+   `placement` containing `work_item_id`, `goal_version` and `goal_id`.
+   Set `goal_id` to JSON null to return to 未整理. A different Work revision
+   needs its own placement. Reread after reconnect. A map revision guards
+   explicit tree and placement edits, not the arrival of new Work.
+5. On プロジェクトロードマップ (#project-board), select the product in プロジェクト.
+   A public Worker project name without a map row is a display-only
+   choice. Verify 全体ゴール未設定 and check Worker一覧 for staff.
+   Never use the picker as proof of membership or contribution. Select
+   the mapped product again to return to its diagram. Follow arrows down from the agreed outcome. At a join,
+   read the relation labels in the order of the incoming arrows.
+   Verify the full wrapped titles. Scroll inside the graph or use 拡大,
+   縮小, 等倍 and 全体表示. Up goes to the first recorded parent, Down
+   to the first child and Left or Right to siblings of the first parent.
+   Click a node or press Enter. Check all highlighted contributions and
+   the popup names. Compare activity badges against current Work on
+   the same project's cards and check each placement via 条件・記録.
+   A selected path and a live Work signal are independent of Futura.
+   Select a name to focus the exact card in that project's six-column
+   Worker一覧. Use the standard Worker link after validating membership and
+   the live card reference. When the list supports collapsed cards, that one
+   selection must open the matching worker-details. Verify the current work
+   and 次の予定 without a second click. Other cards retain their state, selection
+   and draft. Use Back to check the same branch and name, then Escape to
+   check node focus and map position. 登録なし
+   means no next boundary was recorded for that assignment. A scheduled
+   purpose observation has its own 次の観測時刻. Do not infer a plan from
+   dependencies, another Worker, a similar title or a previous assignment.
+   兼務 is available as a tooltip and accessible name. A missing or
+   mismatched registration cannot redirect to a card. Browser Back restores
+   the popup. 閉じる or Escape returns focus to the same node.
+   Select the goal name (条件・記録) to open its condition diagram
+   in 目標の記録. Use この目標の依頼 there for linked instructions. 過去の担当あり
+   indicates ended assignments. The 完了 column links to the history reader.
+   On プロジェクトロードマップ choose 未整理の目標と依頼を確認 to open
+   個別目標と依頼の整理 (#goal-inbox)
+   for 図外の目標, 所属確認待ちの個別目標, 未整理の依頼 and
+   所属確認待ちの依頼. The last group retains prior links. Filter by
+   title or reference, page through 20 results at a time, and select the
+   instruction to open the existing history reader. 達成履歴 shows the last successful revision's conditions
+   separately from current status. Only production scopes discoverable
+   through the dashboard's Worker roster appear there. The map MCP also
+   works before any Worker is registered.
+
+   To review Worker cleanup, select the achieved branch and follow 条件・記録
+   to 目標の記録. In that goal's summary, choose 片付け below
+   達成. Verify the product, goal, roles and other unfinished assignments.
+   Cancel or Escape sends nothing. Only 関連ワーカーをクローズ submits the
+   checked Workers. Check the response before considering any retry.
+   On close, focus returns to the same goal's current button, its summary
+   if the action disappeared, or the visible history heading if the goal
+   disappeared. For a different branch, return to プロジェクトロードマップ and
+   follow that branch's 条件・記録. Recheck the selection after refresh.
+   Cleanup does not move the goal. For goal visibility use steps 6–8.
+
+6. To move a completed individual goal, open its popup, follow 条件・記録
+   and choose 履歴へ移す.
+   Check the title and confirm. This works with zero remaining Workers.
+   片付け is a separate Worker close request. An active project root cannot
+   move to history. Restore an archived goal before proposing it as a root.
+7. Choose 条件・記録 in the archived node popup to go to 目標の記録
+   (#goal-history). Confirm the product, contribution path and conditions.
+   Select a linked instruction in that history panel to open
+   #work-reader/<history_reference>. Use browser Back to return to the
+   instruction. From the archived panel use Back again for the original arrow.
+   Check the popup again after returning from history.
+8. Choose 一覧に戻す in the archived panel. After refresh choose 復元した目標を表示
+   to open the restored individual goal on the board or in #goal-inbox for goals outside the map. Verify the project
+   and branch even when the same title exists in another product. If a refresh
+   removes the target, check the current map instead of using a similar title.
+   Refresh on conflict and check the current revision.
+   After reconnecting, read cao_project_goal_map for the exact project_label.
+   Match goals[].archived and tree by goal_id. For judgment evidence, use the
+   authorized cao_list_managed_workers shared_goals entry at that ID and
+   revision, including states, observed_use and inactive_bindings. The public
+   diagram omits evidence bodies. A new decision revision is shown as current.
+
+
 ### Provider-owned Worker output
 
 Report delivery does not depend on a model remembering `cao_report`. Before
@@ -971,6 +1194,13 @@ and restart reconciliation resumes this phase. Item identities deduplicate
 replays; conflicting identities fail closed. A replaced dispatch or Worker
 epoch cannot publish into current Work.
 
+If the runtime disappears after activity, inspect the exact input and its
+delivery before taking action. A saved final answer and a completed provider
+turn can precede dispatch settlement. In that gap, read the saved answer and
+reconcile the runtime record. Do not resend the input or infer success from
+the receipt. Normal settlement still requires submission screening for
+completion-required Work and explicit CAO judgment before acceptance.
+
 `cao_get_work.worker_outputs` lists the current provider stream and streams bound
 to unresolved Boundaries, rather than repeating every past receipt. Older output
 references remain available in `cao_read_work_history` and readable by exact ID.
@@ -984,6 +1214,14 @@ output chunk; `complete=true` on a chunk is not a complete capture when
 storage. Empty, partial, withheld, unavailable, failed and interrupted capture
 states are explicit evidence, never success. Runtime diagnostics, wake
 prompts, events, and Dashboard DTOs do not carry the output text.
+
+If a verified text read raises `ValueError` during submission screening,
+treat the current evidence as unreadable. A successful dispatch can still
+settle and hand off `incomplete_evidence` to CAO. Keep the same output and
+artifact references. Defer judgment until you can read and verify the
+required evidence. Do not redispatch the assignment or infer acceptance
+from the notification. A missing dispatch settlement still requires
+reconciliation even after the artifact becomes readable.
 
 Visible output items are saved immediately without an availability wake.
 Routine progress and artifact reports remain available in history. When a failed
@@ -1087,6 +1325,37 @@ A second unfinished turn on a recovery notice can already have committed
 `wait_system`. Check the saved disposition before attempting a decision.
 When no planned deferral applies, complete the ordinary judgment this turn.
 An unbounded quiet period is not provided by this procedure.
+
+**Interpret a recovery notice before acting.** Read its exact inbox item
+and compare its source decision with the current Work. An older sealed
+“CAOが復旧対応中” prompt establishes only that a hold was recorded. New notices
+distinguish these origins.
+
+- For `supervision_recovery_incomplete`, the second decision opportunity
+  ended without disposition. Inspect the original report or execution failure.
+  Preserve the hold. A completed answer can still await CAO judgment.
+- For `worker_command_outcome_unsettled`, the requested follow-up was never
+  issued. Compare `last_unissued_followup` with the original Assignment,
+  pending execution, Delivery and effect evidence. Never resend an unknown
+  operation or infer its outcome from an inactive runtime.
+- For a recorded technical wait, check the actual launch, dispatch, activity
+  deadline or provider limit and its current diagnosis. A timeout alone
+  cannot establish a broken connection. For a reported blocker or settled
+  answer, follow the recorded resume condition and any authorized remedy.
+
+Keep processing independent reports. A live maintenance lease or unchanged
+blocker consumes no other decision's rearm slot. When a fresh decision wake
+replaces an untouched queued impact notice for the same hold, include its
+outstanding impact and the change once. From the successor's exact inbox
+instructions, match the prior Boundary ID in `cao_read_work_history` to its
+`wait_system` reason and resume condition. Compare the successor's observed
+summary and current `cao_get_work` receipts. Check the conversation before
+communicating. If the impact was already reported, give only the change.
+If both are known, stay silent. ACK and handling alone cannot establish what
+the requester heard. Recheck admission before continuing.
+A communication retry concerns the same disposition. Check what was already
+communicated, handle the exact notice and never repeat a command on that basis.
+Report recovery activity only when the action is evidenced.
 
 An unresolved current-generation Boundary with `attention_owner=cao` is a
 durable supervision obligation. It must have either one live exact-attachment

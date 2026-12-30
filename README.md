@@ -339,9 +339,11 @@ It is separate from this local quickstart. The repository includes no account,
 domain, access policy, tunnel credential, or deployed Dashboard belonging to its
 author.
 
-Use **プロジェクト** to jump to a Worker card. In **全体ゴール**, choose
-**関係図を開く** to trace dependencies and see who produces, verifies or uses
-each result. Workers without public labels appear under **未分類**.
+The Dashboard opens on **Worker一覧**. Select a Worker to see its progress
+and tasks. In **プロジェクトロードマップ**, choose a project and follow the
+paths from your current position to the agreed outcome. Select a goal to
+see its tasks and the effect of each next step. The forecast is separate
+from confirmed progress. Open **作業の履歴** to find earlier work and decisions.
 
 ### Dashboard features that need separate setup
 

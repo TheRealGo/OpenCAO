@@ -17,90 +17,93 @@
         <h2 id="bootstrap-title">ダッシュボードへのアクセスが必要です</h2>
         <p>Codexアプリから一回限りのアクセスリンクを開いてください。</p>
       </section>
+      <nav id="pages" hidden aria-label="ページ">
+        <a href="#current-workers" id="workers-tab">Worker一覧</a>
+        <a href="#project-board" id="board-tab">プロジェクトロードマップ</a>
+        <a href="#history-page" id="history-tab">作業の履歴</a>
+      </nav>
+      <div class="request-feedback">
+        <p id="request-result" role="status"></p>
+        <button id="request-dismiss" type="button" aria-label="通知を閉じる" hidden>閉じる</button>
+      </div>
+      <dialog id="request-dialog" aria-labelledby="request-title" aria-describedby="request-names">
+        <form id="request-form">
+          <h3 id="request-title">CAOへの依頼</h3>
+          <p id="request-names"></p>
+          <label for="request-choice">依頼内容</label>
+          <select id="request-choice" aria-describedby="request-help"></select>
+          <p id="request-help"></p>
+          <div id="goal-selection" role="group" aria-label="関連ワーカーの選択" hidden>
+            <button type="button" id="goal-select-all" aria-controls="goal-candidates">すべて選択</button>
+            <button type="button" id="goal-exclude-shared" aria-controls="goal-candidates">兼務を除いて選択</button>
+            <button type="button" id="goal-clear" aria-controls="goal-candidates">選択解除</button>
+            <button type="button" id="goal-recheck" hidden>最新の対象を再確認</button>
+          </div>
+          <div id="goal-candidates" hidden></div>
+          <p id="goal-count" role="status" hidden></p>
+          <label for="request-note">コメント <span id="request-required"></span></label>
+          <textarea id="request-note" placeholder="補足や希望を入力" maxlength="500"></textarea>
+          <div class="dialog-actions">
+            <button type="button" id="request-cancel">キャンセル</button>
+            <button type="submit" id="request-send">CAOへ送信</button>
+          </div>
+        </form>
+      </dialog>
+      <dialog id="goal-popup" aria-labelledby="popup-title"></dialog>
+      <section id="project-board" hidden aria-labelledby="board-title">
+        <h2 id="board-title" tabindex="-1">プロジェクトロードマップ</h2>
+        <p id="goal-result" class="reading-meta" role="status" tabindex="-1" hidden></p>
+        <section id="shared-goals" class="map-section" hidden>
+          <label>プロジェクト <select id="map-project"></select></label>
+          <p id="map-empty" role="status" hidden></p>
+          <div id="overall-goals" hidden>
+            <h3>全体ゴール</h3>
+            <div id="goal-maps"></div>
+          </div>
+        </section>
+        <a id="inbox-link" href="#goal-inbox" hidden>未整理の目標と依頼を確認</a>
+        <a id="archived-link" href="#goal-history" hidden>ゴールの履歴を開く</a>
+        <p id="empty-board" hidden>表示できる全体ゴールはありません。</p>
+      </section>
       <section id="current-workers" hidden aria-labelledby="current-workers-title">
         <aside class="overview">
           <nav aria-label="Workerの状態">
             <h2 id="current-workers-title" tabindex="-1">Worker一覧 <span id="worker-count"></span></h2>
             <div class="group-links">
-              <a id="cao-processing-link" href="#cao-processing-section" class="processing">CAOが処理中 <span id="cao-processing-count"></span></a>
-              <a id="user-confirmation-link" href="#user-confirmation-section" class="confirmation">確認待ち <span id="user-confirmation-count"></span></a>
-              <a id="stopped-or-failed-link" href="#stopped-or-failed-section" class="attention">停止・異常 <span id="stopped-or-failed-count"></span></a>
-              <a id="working-link" href="#working-section" class="working">作業中 <span id="working-count"></span></a>
               <a id="ready-link" href="#ready-section" class="ready">待機・再開可能 <span id="ready-count"></span></a>
+              <a id="working-link" href="#working-section" class="working">Worker作業中 <span id="working-count"></span></a>
+              <a id="stopped-or-failed-link" href="#stopped-or-failed-section" class="attention">停止・異常 <span id="stopped-or-failed-count"></span></a>
+              <a id="user-confirmation-link" href="#user-confirmation-section" class="confirmation">あなたの確認待ち <span id="user-confirmation-count"></span></a>
+              <a id="cao-processing-link" href="#cao-processing-section" class="processing">CAOが処理中 <span id="cao-processing-count"></span></a>
+              <a id="completed-workers-link" href="#completed-workers-section">完了 <span id="completed-workers-count"></span></a>
             </div>
             <a class="history-jump" href="#recently-completed-section">作業の履歴</a>
           </nav>
-          <div id="request-tools" hidden>
-            <button id="request-batch" type="button"></button>
-            <p class="drag-tip">カードをドラッグすると、画面下にも移動先が表示されます。ドロップ後にCAOへの依頼内容を確認できます。</p>
+          <label for="project-jump">プロジェクトへ移動</label>
+          <select id="project-jump"></select>
+          <div id="worker-actions">
+            <div id="request-tools" hidden>
+              <button id="request-batch" type="button"></button>
+              <p class="drag-tip">担当名を同じ案件の「Worker作業中」「待機・再開可能」へドラッグするか、詳細の「列へ移動」で選び、CAOへの依頼を確認します。状態は実際の処理後に変わります。</p>
+            </div>
           </div>
         </aside>
         <div class="board">
-          <div class="request-feedback">
-            <p id="request-result" role="status"></p>
-            <button id="request-dismiss" type="button" aria-label="通知を閉じる" hidden>閉じる</button>
+          <p class="reading-meta">各列は担当人数です。完了はCAOが目的達成を確認し、残作業のない担当です。詳細で内容を確認し、クローズを依頼できます。</p>
+          <div id="boards"></div>
+          <!-- Original fragment targets become the first visible project’s lanes. -->
+          <div hidden>
+            <section id="ready-section"><ul id="ready"></ul></section>
+            <section id="working-section"><ul id="working"></ul></section>
+            <section id="stopped-or-failed-section"><ul id="stopped-or-failed"></ul></section>
+            <section id="user-confirmation-section"><ul id="user-confirmation"></ul></section>
+            <section id="cao-processing-section"><ul id="cao-processing"></ul></section>
           </div>
-          <dialog id="request-dialog" aria-labelledby="request-title" aria-describedby="request-names">
-            <form id="request-form">
-              <h3 id="request-title">CAOへの依頼</h3>
-              <p id="request-names"></p>
-              <label for="request-choice">依頼内容</label>
-              <select id="request-choice" aria-describedby="request-help"></select>
-              <p id="request-help"></p>
-              <div id="goal-selection" role="group" aria-label="関連ワーカーの選択" hidden>
-                <button type="button" id="goal-select-all" aria-controls="goal-candidates">すべて選択</button>
-                <button type="button" id="goal-exclude-shared" aria-controls="goal-candidates">兼務を除いて選択</button>
-                <button type="button" id="goal-clear" aria-controls="goal-candidates">選択解除</button>
-              </div>
-              <div id="goal-candidates" hidden></div>
-              <p id="goal-count" role="status" hidden></p>
-              <label for="request-note">コメント <span id="request-required"></span></label>
-              <textarea id="request-note" placeholder="補足や希望を入力" maxlength="500"></textarea>
-              <div class="dialog-actions">
-                <button type="button" id="request-cancel">キャンセル</button>
-                <button type="submit" id="request-send">CAOへ送信</button>
-              </div>
-            </form>
-          </dialog>
-          <section id="projects" class="map-section" hidden>
-            <h3>プロジェクト</h3>
-            <div id="project-list"></div>
-          </section>
-          <section id="shared-goals" class="map-section" hidden>
-            <h3>全体ゴール</h3>
-            <div id="goal-list"></div>
-          </section>
-          <section id="cao-processing-section" class="worker-group processing" hidden
-                   aria-labelledby="cao-processing-title">
-            <h3 id="cao-processing-title">CAOが処理中</h3>
-            <p class="group-description">CAOが自動で起動し、確認または判断を進めています。</p>
-            <ul id="cao-processing"></ul>
-          </section>
-          <section id="user-confirmation-section" class="worker-group confirmation" hidden
-                   aria-labelledby="user-confirmation-title">
-            <h3 id="user-confirmation-title">あなたの確認待ち</h3>
-            <ul id="user-confirmation"></ul>
-          </section>
-          <section id="stopped-or-failed-section" class="worker-group attention" hidden
-                   aria-labelledby="stopped-or-failed-title">
-            <h3 id="stopped-or-failed-title">停止・異常</h3>
-            <ul id="stopped-or-failed"></ul>
-          </section>
-          <section id="working-section" class="worker-group working" hidden
-                   aria-labelledby="working-title">
-            <h3 id="working-title">Worker作業中</h3>
-            <ul id="working"></ul>
-          </section>
-          <section id="ready-section" class="worker-group ready" hidden
-                   aria-labelledby="ready-title">
-            <h3 id="ready-title">待機・再開可能</h3>
-            <ul id="ready"></ul>
-          </section>
           <p id="empty-current" class="empty-state" hidden>
             現在稼働中の本番Workerはありません
           </p>
         </div>
-        <div class="drop-dock" aria-hidden="true">
+        <div id="drop-dock" class="drop-dock" aria-hidden="true">
           <div id="working-drop">
             <svg viewBox="0 0 24 24" width="24" height="24" fill="currentColor">
               <path d="M6 5a1.5 1.5 0 0 1 2.25-1.3l12 7a1.5 1.5 0 0 1 0 2.6l-12 7A1.5 1.5 0 0 1 6 19Z"/>
@@ -116,49 +119,76 @@
           </div>
         </div>
       </section>
-      <section id="recently-completed-section" class="history-panel" hidden
-               aria-labelledby="recently-completed-title">
-        <div class="history-heading">
-          <div>
-            <h2 id="recently-completed-title">作業の履歴</h2>
-            <p>作業を選ぶと指示・報告・レビューを確認できます。</p>
+      <section id="history-page" hidden aria-labelledby="history-title">
+        <h2 id="history-title" tabindex="-1">作業の履歴</h2>
+        <div id="inbox-context" hidden>
+          <div id="goal-inbox" class="map-section" hidden>
+            <h3>個別目標と依頼の整理</h3>
+            <div id="goal-unplaced"></div>
           </div>
-          <button id="history-refresh" type="button" hidden>履歴を更新</button>
         </div>
-        <p id="history-status" class="reading-meta" role="status"></p>
-        <div class="history-layout">
-          <nav class="history-index" aria-label="作業を選択">
-            <label for="history-search">読み込んだ履歴を絞り込む</label>
-            <input id="history-search" type="search" placeholder="作業名・Worker名で絞り込み" autocomplete="off">
-            <p id="history-count" class="reading-meta"></p>
-            <ul id="recently-completed"></ul>
-            <p id="history-empty" class="reading-meta" hidden>該当する作業はありません。</p>
-            <button id="history-more" type="button" hidden>以前の作業を読み込む</button>
-          </nav>
-          <section id="work-reader" class="work-reader" tabindex="0" aria-label="選択した作業とやり取り">
-            <div class="reader-toolbar">
-              <p id="reader-status" class="reading-meta" role="status">作業を選ぶと記録を表示します。</p>
-              <button id="reader-older" type="button" hidden>以前のやり取りを読み込む</button>
-              <a id="reader-session" class="session-link" hidden
-                 title="CAOを動かしているMacのClaudeまたはCodexで、選択した作業の元の会話を開きます">このセッションを開く</a>
-            </div>
-            <div id="reader-content"></div>
+        <div id="project-context" hidden>
+          <section id="projects" class="map-section" hidden>
+            <h3>プロジェクト</h3>
+            <div id="project-list"></div>
           </section>
         </div>
+        <div id="goal-context" hidden>
+          <p id="restore-result" class="reading-meta" role="status" tabindex="-1" hidden></p>
+          <div id="goal-list" class="map-section"></div>
+          <section id="goal-history" class="map-section" hidden>
+            <h3>ゴールの履歴</h3>
+            <div id="archived-goals"></div>
+          </section>
+        </div>
+        <section id="recently-completed-section" class="history-panel" hidden
+                 aria-label="作業の検索と記録">
+          <div class="history-heading">
+            <p id="recently-completed-title">作業を選ぶと指示・報告・レビューを確認できます。</p>
+            <button id="history-refresh" type="button" hidden>履歴を更新</button>
+          </div>
+          <p id="history-status" class="reading-meta" role="status"></p>
+          <div class="history-layout">
+            <nav class="history-index" aria-label="作業を選択">
+              <label for="history-search">読み込んだ履歴を絞り込む</label>
+              <input id="history-search" type="search" placeholder="作業名・Worker名で絞り込み" autocomplete="off">
+              <p id="history-count" class="reading-meta"></p>
+              <ul id="recently-completed"></ul>
+              <p id="history-empty" class="reading-meta" hidden>作業の履歴はまだありません。</p>
+              <button id="history-more" type="button" hidden>以前の作業を読み込む</button>
+            </nav>
+            <section id="work-reader" class="work-reader" tabindex="0" aria-label="選択した作業とやり取り">
+              <div class="reader-toolbar">
+                <p id="reader-status" class="reading-meta" role="status">作業を選ぶと記録を表示します。</p>
+                <button id="reader-older" type="button" hidden>以前のやり取りを読み込む</button>
+                <a id="reader-session" class="session-link" hidden
+                   title="CAOを動かしているMacのClaudeまたはCodexで、選択した作業の元の会話を開きます">このセッションを開く</a>
+              </div>
+              <div id="reader-content"></div>
+            </section>
+          </div>
+        </section>
+        <div id="inactive-context" hidden>
+          <details id="inactive-section" class="history-panel" hidden>
+            <summary>停止済み・移行Worker</summary>
+            <p>過去に接続した本番Workerの履歴です。</p>
+            <div id="inactive-actions"></div>
+            <ul id="inactive-workers"></ul>
+          </details>
+        </div>
+        <div id="runtime-context" hidden>
+          <details id="runtime-section" class="technical-panel" hidden>
+            <summary>技術状態</summary>
+            <dl id="runtime-summary"></dl>
+          </details>
+        </div>
+        <div id="event-context" hidden>
+          <details id="history-section" class="technical-panel" hidden>
+            <summary>最近の変更</summary>
+            <ol id="history"></ol>
+          </details>
+        </div>
       </section>
-      <details id="inactive-section" class="history-panel" hidden>
-        <summary>停止済み・移行Worker</summary>
-        <p>過去に接続した本番Workerの履歴です。</p>
-        <ul id="inactive-workers"></ul>
-      </details>
-      <details id="runtime-section" class="technical-panel" hidden>
-        <summary>技術状態</summary>
-        <dl id="runtime-summary"></dl>
-      </details>
-      <details id="history-section" class="technical-panel" hidden>
-        <summary>最近の変更</summary>
-        <ol id="history"></ol>
-      </details>
     </main>
   </body>
 </html>

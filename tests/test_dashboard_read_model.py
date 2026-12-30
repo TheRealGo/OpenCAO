@@ -22,6 +22,7 @@ from cao_control_plane.dashboard import (
     _digest,
     build_operator_view,
 )
+from cao_control_plane.dashboard_edge import _edge_snapshot
 from cao_control_plane.dashboard_history import history_reference
 from cao_control_plane.errors import AuthorizationError, ConflictError, ValidationError
 from cao_control_plane.models import (
@@ -1001,7 +1002,7 @@ def test_supervisor_settled_completion_is_not_mislabeled_as_requester_action() -
     view = build_operator_view(
         {
             "operator_workers": [
-                worker("settled-worker", "Settled Worker"),
+                {**worker("settled-worker", "Settled Worker"), "project_label": "Alpha"},
                 worker("input-worker", "Input Worker"),
             ],
             "work_items": [
@@ -1056,6 +1057,11 @@ def test_supervisor_settled_completion_is_not_mislabeled_as_requester_action() -
     assert [item["work_title"] for item in view["recently_completed"]] == [
         "Verified result"
     ]
+    result = _edge_snapshot({"operator": view})["operator"]
+    assert result["recently_completed"][0]["project_label"] == result["ready"][0]["project_label"] == "Alpha"
+    assert result["recently_completed"][0]["history_reference"] == history_reference("work", "settled-work")
+    view["recently_completed"][0]["project_label"] = "/unsafe/location"
+    assert "project_label" not in _edge_snapshot({"operator": view})["operator"]["recently_completed"][0]
     assert view["recently_completed"][0]["completed_at"] == "2026-08-25T00:00:00Z"
 
 
@@ -2125,3 +2131,94 @@ def test_dashboard_requires_resync_for_generation_change_or_pruned_history(syste
         assert response.json()["reason"] == "cursor-pruned-or-invalid"
         invalid = client.get("/api/v1/dashboard/v1/history?after=not-a-cursor", headers=headers)
         assert invalid.status_code == 422
+
+
+def test_dashboard_disconnect_releases_only_its_commit_wait(system, monkeypatch):
+    """A real ASGI disconnect must drain the executor even with no further commits."""
+    from time import monotonic
+
+    app, token = _dashboard_app(system)
+    service = app.state.service
+    db = service.db
+    cursor = app.state.dashboard_read_model.snapshot()["cursor"]
+    interval = system["settings"].sse_heartbeat_seconds
+    assert interval == 15
+
+    async def exercise():
+        loop = asyncio.get_running_loop()
+        started = asyncio.Queue()
+        finished = asyncio.Queue()
+        wait = db.wait_for_commit
+
+        def observe(after, timeout, **kwargs):
+            mark = monotonic()
+            loop.call_soon_threadsafe(started.put_nowait, (mark, timeout))
+            try:
+                return wait(after, timeout, **kwargs)
+            finally:
+                elapsed = monotonic() - mark
+                print(f"dashboard wait {timeout}s returned after {elapsed:.3f}s")
+                loop.call_soon_threadsafe(finished.put_nowait, (mark, elapsed))
+
+        monkeypatch.setattr(db, "wait_for_commit", observe)
+
+        async def subscribe():
+            incoming = asyncio.Queue()
+            frames = asyncio.Queue()
+
+            async def send(message):
+                if message["type"] == "http.response.start":
+                    assert message["status"] == 200
+                elif message.get("body"):
+                    frames.put_nowait(message["body"])
+
+            scope = {
+                "type": "http", "asgi": {"version": "3.0", "spec_version": "2.3"},
+                "method": "GET", "scheme": "http", "http_version": "1.1",
+                "path": "/api/v1/dashboard/v1/stream", "query_string": b"",
+                "headers": [(b"host", b"localhost"), (b"authorization", f"Bearer {token}".encode()),
+                            (b"last-event-id", cursor.encode())],
+                "client": ("127.0.0.1", 1234), "server": ("localhost", 80),
+            }
+            incoming.put_nowait({"type": "http.request", "body": b"", "more_body": False})
+            task = asyncio.create_task(app(scope, incoming.get, send))
+            assert b"dashboard-synced" in await asyncio.wait_for(frames.get(), 2)
+            mark, timeout = await asyncio.wait_for(started.get(), 2)
+            assert timeout == interval
+            return incoming, task, frames, mark
+
+        async def disconnect(incoming, task, mark):
+            before = db.commit_generation()
+            begin = monotonic()
+            incoming.put_nowait({"type": "http.disconnect"})
+            await asyncio.wait_for(task, 1)
+            print(f"ASGI returned in {monotonic()-begin:.3f}s")
+            done, _ = await asyncio.wait_for(finished.get(), 1)
+            assert done == mark
+            assert db.commit_generation() == before
+
+        first, first_task, closed, mark = await subscribe()
+        second, second_task, live, other = await subscribe()
+        await disconnect(first, first_task, mark)
+        assert not second_task.done() and live.empty() and finished.empty()
+        service.create_principal(
+            service.authenticate(system["cao_token"]),
+            PrincipalCreate(name="live-viewer", role=PrincipalRole.WORKER,
+                            operator_scope="production", operator_label="Live viewer", metadata={}),
+        )
+        assert (await asyncio.wait_for(finished.get(), 1))[0] == other
+        update = await asyncio.wait_for(live.get(), 1)
+        assert b"dashboard-update" in update and b"principal.created" in update
+        assert b"dashboard-synced" in await asyncio.wait_for(live.get(), 1)
+        idle, timeout = await asyncio.wait_for(started.get(), 1)
+        assert timeout == interval
+        assert await asyncio.wait_for(live.get(), interval + 2) == b": heartbeat\n\n"
+        done, elapsed = await asyncio.wait_for(finished.get(), 1)
+        assert done == idle and elapsed >= interval
+        last, timeout = await asyncio.wait_for(started.get(), 1)
+        assert timeout == interval
+        await disconnect(second, second_task, last)
+        assert closed.empty() and live.empty() and finished.empty()
+        print("second viewer: commit, sync, heartbeat, disconnect, no extra frames")
+
+    asyncio.run(exercise())

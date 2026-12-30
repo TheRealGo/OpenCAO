@@ -12,6 +12,7 @@ try {
   await page.setContent(fs.readFileSync(root+"html","utf8").replace(/<(link|script).*$/gm,""));
   await page.addStyleTag({content:fs.readFileSync(root+"css","utf8")});
   await page.evaluate(() => {
+    history.replaceState(null, "", "#project-board");
     const card = id => ({worker_label:id,display_ref:id.repeat(64),card_ref:id.repeat(64),
       purpose_text:"abcdef".repeat(80),current_work_items:[{history_reference:id,
         instruction_text:"fixed",latest_report_text:"initial"}]});
@@ -60,7 +61,21 @@ try {
     };
   });
   await page.addScriptTag({content:fs.readFileSync(process.argv[2] || root+"js","utf8")});
-  await page.waitForFunction(()=>streams.length===1);
+  const timeout = 5000;
+  await page.waitForFunction(()=>streams.length===1, null, {timeout});
+  await page.locator("#project-board").waitFor({state:"visible",timeout});
+  // The top navigation uses pushState, which does not fire hashchange.
+  await page.locator("#workers-tab").click({timeout});
+  await page.waitForFunction(() => {
+    const list = document.getElementById("current-workers");
+    const header = document.querySelector(".page-header");
+    const visible = el => el?.checkVisibility({checkOpacity:true, checkVisibilityCSS:true})
+      && el.getBoundingClientRect().width > 0 && el.getBoundingClientRect().height > 0;
+    return document.getElementById("workers-tab")?.getAttribute("aria-current") === "page"
+      && !list?.hidden && visible(list) && visible(list.querySelector("#working .worker-card"))
+      && window.scrollY === 0 && visible(header) && header.getBoundingClientRect().top >= 0
+      && header.getBoundingClientRect().bottom <= window.innerHeight;
+  }, null, {timeout});
   const results = await page.evaluate(async () => {
     const sleep=ms=>new Promise(r=>setTimeout(r,ms));
     async function settled(){
@@ -73,7 +88,9 @@ try {
     const row=id=>document.querySelector('[data-map-key="card:'+id.repeat(64)+'"]');
     const original=row("a"), other=row("b"), box=original.querySelector("input");
     box.click();box.focus();
-    const detail=original.querySelector("details");
+    const cardDetails=original.querySelector(".worker-details");
+    cardDetails.open=true;
+    const detail=original.querySelector(".reading-disclosure");
     detail.open=true;
     const node=detail.querySelector(".reading-text").firstChild;
     node.parentElement.scrollIntoView();
@@ -84,7 +101,7 @@ try {
       change(); sync();await settled();
       const s=getSelection();
       checks[name]=[original===row("a"),node.isConnected,s.anchorNode===node && s.anchorOffset===10 &&
-        s.focusNode===node && s.focusOffset===3,document.activeElement===box,detail.open,
+        s.focusNode===node && s.focusOffset===3,document.activeElement===box,cardDetails.open && detail.open,
         box.checked && row("a").querySelector("input").checked,other===row("b")];
     }
     await step("same",()=>{});
@@ -123,14 +140,18 @@ try {
       await settled();
       checks[mode]=[reads-before,early,visible,row("b").querySelector("h4").textContent];
     }
-    row("a").querySelector(".request-start").click();
+    const move=()=>{
+      const menu=row("a").querySelector(".move-worker");
+      menu.value="start";menu.dispatchEvent(new Event("change"));
+    };
+    move();
     a.card_ref="d".repeat(64);sync();await settled();
     const form=document.querySelector("#request-form");
     const submit=()=>form.dispatchEvent(new Event("submit",{cancelable:true}));
     submit();await sleep(40);
     checks.stale=posts.length;
     document.querySelector("dialog").close();
-    row("a").querySelector(".request-start").click();
+    move();
     submit();submit();await sleep(50);
     checks.sent=posts.map(p=>p.cards[0][0]);
     const old=streams.at(-1);

@@ -34,6 +34,17 @@ _ACTIONS = {
 }
 
 
+_TECHNICAL_HOLDS = {
+    "technical_hold": "技術的な再開条件を確認",
+    "runtime_unavailable": "起動時に実行環境を利用できず",
+    "runtime_unavailable_activity": "実行環境を利用できず・記録の照合待ち",
+    "runtime_unavailable_saved_final": "回答保存済み・実行結果の確定待ち",
+    "runtime_dispatch_failed": "実行依頼の処理に失敗",
+    "worker_inactive_timeout": "担当の活動確認が期限切れ",
+    "runtime_provider_rate_limited": "提供元の利用制限を検出",
+}
+
+
 def is_supervisor_notification(kind: str, payload: Mapping[str, Any]) -> bool:
     return kind in _REPORTS or (
         kind == "system" and (bool(payload.get("boundary_id")) or payload.get("action") in _ACTIONS)
@@ -64,8 +75,21 @@ def render_notification(message: Mapping[str, Any], payload: Mapping[str, Any]) 
     status, request = _REPORTS.get(kind, _ACTIONS.get(action, (
         "CAOの対応が必要", "状況を確認し、次の対応を決めてください。",
     )))
-    if presentation.get("notice_kind") == "reported_blocker":
+    origin = presentation.get("recovery_origin")
+    if presentation.get("notice_kind") == "recovery_ready":
+        status = "状況変化・再判断待ち"
+        request = "元の停止理由と新しい根拠を照合し、続行の可否を判断してください。未報告の影響と変化だけを伝えてください。"
+    elif origin == "supervision_recovery_incomplete":
+        status = "監督判断が未完了"
+        request = "元の報告と判断記録を確認し、未報告の影響と再開条件の変化だけを伝えてください。"
+    elif origin == "worker_command_outcome_unsettled":
+        status = "実行状況が未確定・追加指示は未送信"
+        request = "元の配送と実行記録を確認し、結果不明の操作を再送せず、未報告の影響と変化だけを伝えてください。"
+    elif presentation.get("notice_kind") == "reported_blocker":
         status, request = "待機条件を記録", "報告された理由と再開条件を確認し、必要な変化を伝えてください。"
+    elif isinstance(origin, str) and origin in _TECHNICAL_HOLDS:
+        status = _TECHNICAL_HOLDS[origin]
+        request = "記録された原因と対応の実施状況を確認し、本人にまだ伝えていない影響や変化だけを伝えてください。"
     elif action == "requester_escalation" and payload.get("disposition") == "wait_system":
         status, request = "CAOが復旧対応中", "復旧を進め、停止原因・影響・再開条件のうち、本人にまだ伝えていない内容や変化を伝えてください。"
     elif presentation.get("notice_kind") == "work_pause":
