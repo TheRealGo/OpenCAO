@@ -506,6 +506,15 @@ mypy src/cao_control_plane
 python -m build
 ```
 
+Before distribution, run `python tools/check_repository_hygiene.py` in each candidate.
+The check follows imports and two separate Python hook launches. It pairs
+`runtime.dispatch` with `claude_edit.py` through `CAO_WORK_EDIT_CHECK` and
+`claude_update.inject` with `claude_update_hook.py` through `CAO_WORK_UPDATE_HOOK`.
+For a missing reference, check the environment binding and command in the
+same method. For a missing module, check the packaged sibling file. Keep
+the static patterns and `tests/test_repository_hygiene.py` in sync with launch
+changes. Hooks remain subject to reachability from an entry point.
+
 The hygiene check also rejects raw `sqlite3.connect(...)` transaction contexts
 in runtime code, tools and tests: they commit or roll back but do not close the
 connection. Use `closing(sqlite3.connect(...)) as connection, connection` when

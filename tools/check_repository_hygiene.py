@@ -28,9 +28,8 @@ def _runtime_modules() -> dict[str, Path]:
     return {path.stem: path for path in PACKAGE.glob("*.py")}
 
 
-def _local_imports(path: Path) -> set[str]:
+def _local_imports(tree: ast.Module) -> set[str]:
     imported: set[str] = set()
-    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom) and node.level == 1:
             if node.module:
@@ -44,6 +43,36 @@ def _local_imports(path: Path) -> set[str]:
     return imported
 
 
+# These scripts run in separate interpreters, so imports alone miss their edges.
+HOOK_LAUNCHES = {
+    "runtime": ("dispatch", "launch_env", "EDIT_CHECK", "EDIT_PYTHON", "claude_edit"),
+    "claude_update": ("inject", "env", "UPDATE_HOOK", "UPDATE_PYTHON", "claude_update_hook"),
+}
+
+
+def _launches_hook(tree: ast.Module, source: str) -> bool:
+    method, env, key, python, target = HOOK_LAUNCHES[source]
+    binding = f"CAO_WORK_{key}=str(Path(__file__).with_name('{target}.py'))"
+    command = f'exec "$CAO_WORK_{python}" -I -S "$CAO_WORK_{key}"'
+    for function in ast.walk(tree):
+        if not isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)) or function.name != method:
+            continue
+        bound = invoked = False
+        for node in ast.walk(function):
+            if isinstance(node, ast.Call) and ast.unparse(node.func) == f"{env}.update":
+                bound |= any(ast.unparse(arg) == binding for arg in node.keywords)
+            if isinstance(node, ast.Dict):
+                fields = {
+                    k.value: v.value
+                    for k, v in zip(node.keys, node.values, strict=True)
+                    if isinstance(k, ast.Constant) and isinstance(v, ast.Constant)
+                }
+                invoked |= fields.get("type") == "command" and fields.get("command") == command
+        if bound and invoked:
+            return True
+    return False
+
+
 def _entry_points() -> dict[str, str]:
     project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     return dict(project.get("project", {}).get("scripts", {}))
@@ -51,9 +80,22 @@ def _entry_points() -> dict[str, str]:
 
 def _python_surface_errors() -> list[str]:
     modules = _runtime_modules()
-    graph = {name: _local_imports(path) for name, path in modules.items()}
+    graph: dict[str, set[str]] = {}
     roots = {"__main__"}
     errors: list[str] = []
+    launchers: dict[str, ast.Module] = {}
+    for name, path in modules.items():
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        graph[name] = _local_imports(tree)
+        if name in HOOK_LAUNCHES:
+            launchers[name] = tree
+    for source, (*_, target) in HOOK_LAUNCHES.items():
+        if source in launchers and _launches_hook(launchers[source], source):
+            graph[source].add(target)
+        else:
+            errors.append(f"missing hook reference: {source} -> {target}")
+        if target not in modules:
+            errors.append(f"missing hook module: {source} -> {target}")
     for command, target in sorted(_entry_points().items()):
         module_name, separator, attribute = target.partition(":")
         if not separator or not attribute:
