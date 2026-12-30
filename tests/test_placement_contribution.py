@@ -398,7 +398,10 @@ def test_single_placement_and_contribution(system, tmp_path, target, changed, ac
                 reassessments=[dict(**key, decision="withdraw", reason="同名の会館条件を誤指定。")],
             )
             assert matches(withdrawn)[0]["decision"] == "withdraw"
+            assert withdrawn["revision"] == graphs[target]["revision"] + 1
+            assert withdrawn["status"] == "met"
             assert withdrawn["states"] == graphs[target]["states"]
+            assert withdrawn["observed_use"] == graphs[target]["observed_use"]
         linked = decide(
             changed,
             rev,
@@ -458,9 +461,15 @@ def test_single_placement_and_contribution(system, tmp_path, target, changed, ac
     assert counts() == (1, 1)
     expected_map = maps[other]
     if missing and target:
-        # Explicitly withdrawing the B proposal advances only the last met revision.
+        # The goal stays met, so both goal revision fields advance, not the tree.
+        (prior,) = [g for g in expected_map["goals"] if g["goal_id"] == target]
+        assert prior["revision"] == expected_map["last_met"][target] == graphs[target]["revision"]
         expected_map = {
             **expected_map,
+            "goals": [
+                {**g, "revision": withdrawn["revision"]} if g["goal_id"] == target else g
+                for g in expected_map["goals"]
+            ],
             "last_met": {**expected_map["last_met"], target: withdrawn["revision"]},
         }
         print(
@@ -471,5 +480,7 @@ def test_single_placement_and_contribution(system, tmp_path, target, changed, ac
             expected_map["last_met"],
             "states unchanged",
         )
-    assert call("project_goal_map", project_label=labels[other]) == expected_map
+    reopened_map = call("project_goal_map", project_label=labels[other])
+    assert reopened_map == expected_map
+    print(case, "reopened", reopened_map["revision"], reopened_map["goals"], counts())
     print(case, "reviewed", changed, matches(reviewed), "reopened (0,0) ->", counts())

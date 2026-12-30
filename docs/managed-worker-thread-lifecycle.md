@@ -220,6 +220,12 @@ excluded from the assigned packet.
   alone releases the hold. To correct a mistaken cross-product proposal,
   submit a `withdraw` reassessment on the proposed goal with the original
   three keys and reason only. This withdraws the link, never the Work.
+  After reconnecting, compare the withdrawn goal by `goal_id` in
+  `cao_project_goal_map` with the decision returned by `cao_decide_shared_goal`.
+  A withdrawal alone advances that goal's revision by one. If it stays
+  `met`, both its `goals` entry and `last_met` show the new revision.
+  Check the unchanged observations and use separately. The withdrawal
+  supplies no new evidence and does not revise the tree or other goals.
   Link the correct condition on the intended goal, reread its revision
   and reassess it before continuing. Check the old decision in `history`.
 * For real cooperation, specify `cooperation_reason` on the target link.
